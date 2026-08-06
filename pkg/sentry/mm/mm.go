@@ -158,6 +158,17 @@ type MemoryManager struct {
 	// maxRSS is protected by activeMu.
 	maxRSS uint64
 
+	// hasPinned is true if pages in this MemoryManager have ever been pinned
+	// by Pin. It is never cleared, even if all pinned pages are unpinned;
+	// compare Linux's MMF_HAS_PINNED.
+	//
+	// hasPinned is not saved: no page is pinned in a restored MemoryManager,
+	// since the holders of pins (e.g. nvproxy OS descriptors) are not
+	// restorable. Leaving it out also keeps the checkpoint format unchanged.
+	//
+	// hasPinned is protected by activeMu.
+	hasPinned bool `state:"nosave"`
+
 	// as is the platform.AddressSpace that pmas are mapped into. as is immutable
 	// until users becomes 0, at which point as becomes nil.
 	as platform.AddressSpace `state:"nosave"`
