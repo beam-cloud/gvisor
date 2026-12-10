@@ -17,6 +17,8 @@ package sandbox
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1629,6 +1631,19 @@ type CheckpointOpts struct {
 	SaveRestoreExecArgv        string
 	SaveRestoreExecTimeout     time.Duration
 	SaveRestoreExecContainerID string
+
+	// If BackgroundPages is true, the sandbox resumes before most of the
+	// pages file has been written, and Checkpoint returns at that point. The
+	// checkpoint is only complete once WaitBackgroundSave has succeeded for
+	// the same image path. This requires Resume, and Compression to be
+	// statefile.CompressionLevelNone.
+	BackgroundPages bool
+
+	// BackgroundPagesMemory bounds the memory that the save may cost, in
+	// bytes; see kernel.BackgroundPageSaveOpts.Memory. If it is negative, a
+	// default applies: zero if the sandbox has a memory limit, unlimited
+	// otherwise.
+	BackgroundPagesMemory int64
 }
 
 // Checkpoint sends the checkpoint call for a container in the sandbox.
@@ -1653,15 +1668,108 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 			_ = f.Close()
 		}
 	}()
+	if opts.BackgroundPages && (!opts.Resume || opts.Compression != statefile.CompressionLevelNone) {
+		return fmt.Errorf("pages can only be saved in the background by a container that is left running, to an uncompressed checkpoint")
+	}
 	if err := s.setCheckpointOptsFiles(conf, imagePath, opts, &opt); err != nil {
 		return err
 	}
 
-	if err := s.call(boot.ContMgrCheckpoint, &opt, nil); err != nil {
+	method := boot.ContMgrCheckpoint
+	if opts.BackgroundPages {
+		if !opt.HavePagesFile || opt.UseCheckpointGofer {
+			return fmt.Errorf("pages can only be saved in the background to a checkpoint in a local directory")
+		}
+		token, err := markCheckpointIncomplete(imagePath)
+		if err != nil {
+			return err
+		}
+		opt.BackgroundPages = true
+		opt.BackgroundPagesMemory = opts.BackgroundPagesMemory
+		opt.BackgroundPagesToken = token
+		method = boot.ContMgrCheckpointBackground
+	}
+
+	if err := s.call(method, &opt, nil); err != nil {
 		return fmt.Errorf("checkpointing container %q: %w", cid, err)
 	}
 	s.Checkpointed = true
 	return nil
+}
+
+// markCheckpointIncomplete renames the state file that was just created in
+// imagePath so that the checkpoint can't be restored, and returns a new token
+// that identifies the save which is to complete it; see
+// checkpointfiles.IncompleteStateFilePrefix.
+func markCheckpointIncomplete(imagePath string) (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generating background save token: %w", err)
+	}
+	token := hex.EncodeToString(b[:])
+	stateFilePath := filepath.Join(imagePath, checkpointfiles.StateFileName)
+	if err := os.Rename(stateFilePath, filepath.Join(imagePath, checkpointfiles.IncompleteStateFilePrefix+token)); err != nil {
+		return "", fmt.Errorf("marking checkpoint as incomplete: %w", err)
+	}
+	return token, nil
+}
+
+// WaitBackgroundSave waits until the checkpoint in imagePath, which was
+// started by Checkpoint with CheckpointOpts.BackgroundPages set, is complete,
+// and then makes it restorable. If cancel is true, it makes the checkpoint
+// fail instead of waiting, unless that would no longer end the save sooner.
+// The checkpoint can be restored if and only if WaitBackgroundSave has
+// returned a nil error for it.
+//
+// The result describes the save, and is not nil if the save has ended,
+// whether or not it completed the checkpoint. It is nil, with a nil error, if
+// an earlier call has already made the checkpoint restorable.
+func (s *Sandbox) WaitBackgroundSave(imagePath string, cancel bool) (*boot.BackgroundSaveResult, error) {
+	log.Debugf("Waiting for background save to %q to complete in sandbox %q, cancel: %t", imagePath, s.ID, cancel)
+	entries, err := os.ReadDir(imagePath)
+	if err != nil {
+		return nil, fmt.Errorf("reading checkpoint directory: %w", err)
+	}
+	var incomplete []string
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), checkpointfiles.IncompleteStateFilePrefix) {
+			incomplete = append(incomplete, entry.Name())
+		}
+	}
+	stateFilePath := filepath.Join(imagePath, checkpointfiles.StateFileName)
+	_, err = os.Lstat(stateFilePath)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("checking for checkpoint state file: %w", err)
+	}
+	haveStateFile := err == nil
+	switch {
+	case len(incomplete) == 0 && haveStateFile:
+		// A state file has this name only before its save begins, when it
+		// is empty, and once its checkpoint is complete.
+		log.Debugf("Checkpoint in %q is already complete", imagePath)
+		return nil, nil
+	case len(incomplete) != 1:
+		return nil, fmt.Errorf("%q contains %d incomplete checkpoints, want exactly 1", imagePath, len(incomplete))
+	case haveStateFile:
+		return nil, fmt.Errorf("%q contains both a complete and an incomplete checkpoint", imagePath)
+	}
+
+	args := boot.WaitBackgroundSaveArgs{
+		Token:  strings.TrimPrefix(incomplete[0], checkpointfiles.IncompleteStateFilePrefix),
+		Cancel: cancel,
+	}
+	var res boot.BackgroundSaveResult
+	if err := s.call(boot.ContMgrWaitBackgroundSave, &args, &res); err != nil {
+		return nil, fmt.Errorf("checkpoint in %q is incomplete: %w", imagePath, err)
+	}
+	if res.Failure != "" {
+		return &res, fmt.Errorf("checkpoint in %q is incomplete and can't be restored: %s", imagePath, res.Error)
+	}
+	// Everything has been written. Only now can the checkpoint be restored.
+	if err := os.Rename(filepath.Join(imagePath, incomplete[0]), stateFilePath); err != nil {
+		return nil, fmt.Errorf("marking checkpoint as complete: %w", err)
+	}
+	return &res, nil
 }
 
 func (s *Sandbox) setCheckpointOptsFiles(conf *config.Config, imagePath string, opts CheckpointOpts, opt *control.SaveOpts) error {

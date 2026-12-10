@@ -722,6 +722,17 @@ func (c *Container) WaitCheckpoint() error {
 	return c.Sandbox.WaitCheckpoint()
 }
 
+// WaitBackgroundSave waits for the checkpoint in imagePath, whose pages are
+// being saved in the background, to be complete; see
+// sandbox.Sandbox.WaitBackgroundSave.
+func (c *Container) WaitBackgroundSave(imagePath string, cancel bool) (*boot.BackgroundSaveResult, error) {
+	log.Debugf("Waiting for background save to complete in container, cid: %s", c.ID)
+	if !c.IsSandboxRunning() {
+		return nil, fmt.Errorf("sandbox is not running")
+	}
+	return c.Sandbox.WaitBackgroundSave(imagePath, cancel)
+}
+
 // WaitRestore waits for the Kernel to have been successfully restored.
 func (c *Container) WaitRestore() error {
 	log.Debugf("Waiting for restore to complete in container, cid: %s", c.ID)

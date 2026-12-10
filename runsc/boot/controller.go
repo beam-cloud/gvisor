@@ -34,6 +34,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/control"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/erofs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
 	"gvisor.dev/gvisor/pkg/sentry/socket/plugin"
@@ -55,6 +56,13 @@ import (
 const (
 	// ContMgrCheckpoint checkpoints a container.
 	ContMgrCheckpoint = "containerManager.Checkpoint"
+
+	// ContMgrCheckpointBackground checkpoints a container, completing the
+	// checkpoint's pages file after the sandbox has resumed. It is a separate
+	// method from ContMgrCheckpoint so that sandboxes that can't do this fail
+	// the request, rather than keeping the sandbox stopped until the whole
+	// pages file has been written.
+	ContMgrCheckpointBackground = "containerManager.CheckpointBackground"
 
 	// ContMgrCreateSubcontainer creates a sub-container.
 	ContMgrCreateSubcontainer = "containerManager.CreateSubcontainer"
@@ -109,6 +117,10 @@ const (
 
 	// ContMgrWaitCheckpoint waits for the next Kernel checkpoint to complete.
 	ContMgrWaitCheckpoint = "containerManager.WaitCheckpoint"
+
+	// ContMgrWaitBackgroundSave waits for a checkpoint that was started by
+	// ContMgrCheckpointBackground to be complete.
+	ContMgrWaitBackgroundSave = "containerManager.WaitBackgroundSave"
 
 	// ContMgrWaitRestore waits for the Kernel restore to complete.
 	ContMgrWaitRestore = "containerManager.WaitRestore"
@@ -525,7 +537,136 @@ func (cm *containerManager) ExecuteAsync(args *control.ExecArgs, pid *int32) err
 // Checkpoint pauses a sandbox and saves its state.
 func (cm *containerManager) Checkpoint(o *control.SaveOpts, _ *struct{}) error {
 	log.Debugf("containerManager.Checkpoint")
+	if o.BackgroundPages {
+		return fmt.Errorf("%s must be used to save pages in the background", ContMgrCheckpointBackground)
+	}
 	return cm.l.save(o)
+}
+
+// CheckpointBackground pauses a sandbox and saves its state, except for most
+// of the pages file, which is written after the sandbox has resumed and
+// CheckpointBackground has returned. The checkpoint is not complete until
+// WaitBackgroundSave has returned nil for o.BackgroundPagesToken.
+func (cm *containerManager) CheckpointBackground(o *control.SaveOpts, _ *struct{}) error {
+	log.Debugf("containerManager.CheckpointBackground")
+	if !o.BackgroundPages || o.BackgroundPagesToken == "" {
+		return fmt.Errorf("%s requires BackgroundPages and BackgroundPagesToken", ContMgrCheckpointBackground)
+	}
+	bg, err := cm.l.saveBackground(o)
+	if err != nil {
+		return err
+	}
+	if bg == nil {
+		// Unreachable: saving succeeded with o.BackgroundPages set.
+		return fmt.Errorf("checkpoint was saved, but not in the background")
+	}
+	log.Infof("Checkpoint is being completed by background page save %d", bg.ID)
+	return nil
+}
+
+// WaitBackgroundSaveArgs holds arguments to ContMgrWaitBackgroundSave.
+type WaitBackgroundSaveArgs struct {
+	// Token is the control.SaveOpts.BackgroundPagesToken of the checkpoint to
+	// wait for.
+	Token string `json:"token"`
+
+	// If Cancel is true, make the save fail unless it has already ended,
+	// rather than waiting for it to complete.
+	Cancel bool `json:"cancel"`
+}
+
+// Values of BackgroundSaveResult.Failure.
+const (
+	// BackgroundSaveFailureMemory means that the save was canceled because
+	// the application needed the memory that was being kept for it: the
+	// application replaced or freed more memory, before it had been written,
+	// than control.SaveOpts.BackgroundPagesMemory allowed for.
+	BackgroundSaveFailureMemory = "memory"
+
+	// BackgroundSaveFailureCanceled means that the save was canceled by
+	// WaitBackgroundSaveArgs.Cancel.
+	BackgroundSaveFailureCanceled = "canceled"
+
+	// BackgroundSaveFailureSuperseded means that the save was canceled
+	// because another save was started.
+	BackgroundSaveFailureSuperseded = "superseded"
+
+	// BackgroundSaveFailureError means that the save failed for another
+	// reason, such as an error writing the pages file.
+	BackgroundSaveFailureError = "error"
+)
+
+// BackgroundSaveResult describes a background page save that has ended.
+type BackgroundSaveResult struct {
+	// Failure is empty if the checkpoint is complete. Otherwise the
+	// checkpoint is not complete and never will be, Failure is one of the
+	// BackgroundSaveFailure constants, and Error says what happened.
+	Failure string `json:"failure,omitempty"`
+	Error   string `json:"error,omitempty"`
+
+	// StoppedBytes and BackgroundBytes are the number of bytes of pages that
+	// were to be written while the sandbox was stopped, and after it had
+	// resumed.
+	StoppedBytes    uint64 `json:"stoppedBytes"`
+	BackgroundBytes uint64 `json:"backgroundBytes"`
+
+	// ReplacedBytes is the number of bytes of pages that the application
+	// replaced or freed before they were written, which were then kept
+	// allocated only for the save. PeakHeldBytes is the largest amount of
+	// memory that was kept so at a time.
+	ReplacedBytes uint64 `json:"replacedBytes"`
+	PeakHeldBytes uint64 `json:"peakHeldBytes"`
+
+	// StoppedMillis is the time for which the sandbox was stopped to write
+	// pages. BackgroundMillis is the time for which the save continued after
+	// that.
+	StoppedMillis    int64 `json:"stoppedMillis"`
+	BackgroundMillis int64 `json:"backgroundMillis"`
+}
+
+// errBackgroundSaveCanceledByRequest is the error with which a background
+// page save fails when WaitBackgroundSaveArgs.Cancel is set.
+var errBackgroundSaveCanceledByRequest = errors.New("background page save canceled by request")
+
+// WaitBackgroundSave waits for the save that was started by
+// CheckpointBackground with the given token to end. The checkpoint is
+// complete if and only if it returns nil and res.Failure is empty.
+func (cm *containerManager) WaitBackgroundSave(args *WaitBackgroundSaveArgs, res *BackgroundSaveResult) error {
+	log.Debugf("containerManager.WaitBackgroundSave, cancel: %t", args.Cancel)
+	bg := cm.l.k.BackgroundPageSave()
+	if bg == nil || args.Token == "" || bg.Token != args.Token {
+		// Only the most recent background save can still succeed: starting
+		// a save cancels the one before it.
+		return fmt.Errorf("checkpoint is not being completed by this sandbox; it has been superseded by a later checkpoint, or was started by a different sandbox")
+	}
+	if args.Cancel {
+		bg.Cancel(errBackgroundSaveCanceledByRequest)
+	}
+	<-bg.Done()
+	stats := bg.Stats()
+	*res = BackgroundSaveResult{
+		StoppedBytes:     stats.StoppedBytes,
+		BackgroundBytes:  stats.BackgroundBytes,
+		ReplacedBytes:    stats.OrphanedBytes,
+		PeakHeldBytes:    stats.PeakOrphanBytes,
+		StoppedMillis:    stats.StoppedDuration.Milliseconds(),
+		BackgroundMillis: stats.BackgroundDuration.Milliseconds(),
+	}
+	if err := bg.Err(); err != nil {
+		res.Error = err.Error()
+		switch {
+		case errors.Is(err, pgalloc.ErrBackgroundSaveOverBudget):
+			res.Failure = BackgroundSaveFailureMemory
+		case errors.Is(err, errBackgroundSaveCanceledByRequest):
+			res.Failure = BackgroundSaveFailureCanceled
+		case errors.Is(err, kernel.ErrBackgroundPageSaveSuperseded):
+			res.Failure = BackgroundSaveFailureSuperseded
+		default:
+			res.Failure = BackgroundSaveFailureError
+		}
+	}
+	log.Debugf("containerManager.WaitBackgroundSave done, save %d: %+v", bg.ID, *res)
+	return nil
 }
 
 // PortForwardOpts contains options for port forwarding to a port in a

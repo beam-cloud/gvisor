@@ -273,15 +273,25 @@ func (s *State) SaveWithOpts(saveOpts *state.SaveOpts, execOpts *SaveRestoreExec
 	if err := preSave(s.Kernel, saveOpts, execOpts); err != nil {
 		return err
 	}
-	if err := saveOpts.Save(s.Kernel.SupervisorContext(), s.Kernel, s.Watchdog); err != nil {
+	saveErr := saveOpts.Save(s.Kernel.SupervisorContext(), s.Kernel, s.Watchdog)
+	if !saveOpts.Resume {
+		return saveErr
+	}
+	// Do this even if saving failed: the application is running again, and
+	// what preSave did to it must be undone, or it remains unusable (CUDA
+	// processes stay checkpointed, for example).
+	if err := PostResume(s.Kernel, nil); err != nil {
+		if saveErr != nil {
+			return fmt.Errorf("%w; resuming after the failed save also failed: %v", saveErr, err)
+		}
+		if bg := saveOpts.BackgroundSave; bg != nil {
+			// The caller won't learn of the background save, so don't leave
+			// it running.
+			bg.Cancel(fmt.Errorf("background page save canceled: resuming after saving failed: %w", err))
+		}
 		return err
 	}
-	if saveOpts.Resume {
-		if err := PostResume(s.Kernel, nil); err != nil {
-			return err
-		}
-	}
-	return nil
+	return saveErr
 }
 
 // preSave is called before saving the kernel.
