@@ -1678,6 +1678,14 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 
 	// Update the remote filesystem.
 	if !renamed.inode.isSynthetic() {
+		if i, ok := renamed.inode.impl.(*directfsInode); ok {
+			i.hostFileMayBeCopiedUp()
+		}
+		if exchange {
+			if i, ok := replaced.inode.impl.(*directfsInode); ok {
+				i.hostFileMayBeCopiedUp()
+			}
+		}
 		if err := oldParent.inode.rename(ctx, oldName, newParent, newName, opts.Flags); err != nil {
 			vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
 			return err

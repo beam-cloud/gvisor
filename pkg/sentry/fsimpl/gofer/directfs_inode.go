@@ -117,6 +117,13 @@ type directfsInode struct {
 	// destruction, which is synchronized with dentry.handleMu.
 	controlFD int
 
+	// controlFDMayBeStale is true if the sandbox may have made an overlayfs
+	// on the host copy this file up since controlFD was opened. controlFD's
+	// file description then still belongs to the lower layer's file: it names
+	// the right file, but must not be read through (see openHandle). It is
+	// not saved, since restore opens a new controlFD.
+	controlFDMayBeStale atomicbitops.Bool `state:"nosave"`
+
 	// controlFDLisa is a lisafs control FD on this dentry.
 	// This is used to fallback to using lisafs RPCs in the following cases:
 	// * For path-based syscalls (like connect(2) and bind(2)) on sockets.
@@ -285,11 +292,59 @@ func (i *directfsInode) openHandle(flags uint32) (handle, error) {
 		// openSpecialFile emulates blocking opens of named pipes.
 		flags |= unix.O_NONBLOCK
 	}
+	if flags == unix.O_RDONLY && i.canReadThroughControlFD() {
+		// This is the first open of nearly every file that an application
+		// reads, and duplicating the control FD is much cheaper than opening
+		// the file again: the host kernel neither resolves the magic link nor
+		// opens the file, which on an overlayfs opens the underlying file too.
+		// The handle then shares the control FD's file description, of which
+		// only the status flags and the offset could matter: O_NONBLOCK has
+		// no effect on a regular file, and nothing uses the offset of one.
+		if openFD, err := unix.Dup(i.controlFD); err == nil {
+			return handle{fd: int32(openFD)}, nil
+		}
+	}
+	if flags&unix.O_ACCMODE != unix.O_RDONLY || flags&unix.O_TRUNC != 0 {
+		i.hostFileMayBeCopiedUp()
+	}
 	openFD, err := reopenFD(i.controlFD, int(flags))
 	if err != nil {
 		return noHandle, err
 	}
 	return handle{fd: int32(openFD)}, nil
+}
+
+// canReadThroughControlFD returns true if a duplicate of controlFD can serve
+// as the handle that all read-only open file descriptions of the file share.
+func (i *directfsInode) canReadThroughControlFD() bool {
+	if i.fileType() != linux.S_IFREG {
+		return false
+	}
+	if i.fs.opts.regularFilesUseSpecialFileFD {
+		// Every open of the file must be one on the host too.
+		return false
+	}
+	if i.controlFDMayBeStale.Load() {
+		// Reads through the lower layer's file description return the right
+		// data until the file is written to, as do those of a handle that was
+		// opened before the copy up, but before Linux 6.13 overlayfs opens
+		// the upper layer's file again for each of them.
+		return false
+	}
+	// tryOpen opens the control FD of a regular file for reading unless the
+	// sentry isn't allowed to read the file.
+	fdFlags, err := unix.FcntlInt(uintptr(i.controlFD), unix.F_GETFL, 0)
+	return err == nil && fdFlags&unix.O_PATH == 0
+}
+
+// hostFileMayBeCopiedUp must be called before an operation that makes an
+// overlayfs on the host copy a lower layer's file up: a change to its
+// attributes or extended attributes, a link to it, renaming it, or opening it
+// for writing.
+func (i *directfsInode) hostFileMayBeCopiedUp() {
+	if !i.controlFDMayBeStale.Load() {
+		i.controlFDMayBeStale.Store(true)
+	}
 }
 
 // Precondition: fs.renameMu is locked.
@@ -491,6 +546,7 @@ func (i *directfsInode) prepareSetStat(ctx context.Context, stat *linux.Statx, d
 
 // Precondition: i.handleMu is locked.
 func (i *directfsInode) setStatLocked(stat *linux.Statx) (failureMask uint32, failureErr error) {
+	i.hostFileMayBeCopiedUp()
 	if stat.Mask&unix.STATX_MODE != 0 {
 		if err := i.chmod(stat.Mode &^ unix.S_IFMT); err != nil {
 			failureMask |= unix.STATX_MODE
@@ -610,6 +666,7 @@ func (i *directfsInode) setXattr(ctx context.Context, opts *vfs.SetXattrOptions,
 		}
 		return i.controlFDLisa.SetXattr(ctx, opts.Name, opts.Value, opts.Flags)
 	}
+	i.hostFileMayBeCopiedUp()
 	return unix.Fsetxattr(i.controlFD, opts.Name, []byte(opts.Value), int(opts.Flags))
 }
 
@@ -660,6 +717,7 @@ func (i *directfsInode) removeXattr(ctx context.Context, name string, d *dentry)
 		}
 		return i.controlFDLisa.RemoveXattr(ctx, name)
 	}
+	i.hostFileMayBeCopiedUp()
 	return unix.Fremovexattr(i.controlFD, name)
 }
 
@@ -803,7 +861,9 @@ func (i *directfsInode) link(target *dentry, name string, d *dentry) (*dentry, e
 	// running in a different userns. So we can't use AT_EMPTY_PATH. Link the
 	// target's magic link instead, which resolves to the target itself even
 	// when the target is a symlink.
-	targetFD := target.inode.impl.(*directfsInode).controlFD
+	targetInode := target.inode.impl.(*directfsInode)
+	targetInode.hostFileMayBeCopiedUp()
+	targetFD := targetInode.controlFD
 	if err := unix.Linkat(procSelfFD, strconv.Itoa(targetFD), i.controlFD, name, unix.AT_SYMLINK_FOLLOW); err != nil {
 		return nil, err
 	}

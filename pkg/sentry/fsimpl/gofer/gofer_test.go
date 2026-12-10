@@ -812,3 +812,196 @@ func TestCompleteRestoreDirectFSNoProcSelfFD(t *testing.T) {
 		t.Fatalf("CompleteRestore() = %v, want SetProcSelfFD error", err)
 	}
 }
+
+// TestDirectfsOpenHandle checks which host file a directfs handle is of, and
+// that only a read-only handle of a regular file shares the control FD's file
+// description, and only when nothing prevents it.
+func TestDirectfsOpenHandle(t *testing.T) {
+	ctx := contexttest.Context(t)
+	dir := t.TempDir()
+	const contents = "0123456789"
+
+	realProcSelfFD, err := unix.Open("/proc/self/fd", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("opening /proc/self/fd: %v", err)
+	}
+	defer unix.Close(realProcSelfFD)
+	prev := procSelfFD
+	defer func() { procSelfFD = prev }()
+
+	// sharesOffset returns true if a and b have the same file description.
+	sharesOffset := func(t *testing.T, a, b int) bool {
+		t.Helper()
+		const off = 3
+		if _, err := unix.Seek(a, off, unix.SEEK_SET); err != nil {
+			t.Fatalf("lseek(%d): %v", a, err)
+		}
+		got, err := unix.Seek(b, 0, unix.SEEK_CUR)
+		if err != nil {
+			t.Fatalf("lseek(%d): %v", b, err)
+		}
+		if _, err := unix.Seek(a, 0, unix.SEEK_SET); err != nil {
+			t.Fatalf("lseek(%d): %v", a, err)
+		}
+		return got == off
+	}
+
+	// An overlayfs on the host copies a file of a lower layer up for each of
+	// these, after which the control FD must not be read through. The
+	// operations themselves may fail here.
+	setStat := func(stat linux.Statx) func(*testing.T, *dentry) {
+		return func(t *testing.T, d *dentry) {
+			i := d.inode.impl.(*directfsInode)
+			i.handleMu.Lock()
+			defer i.handleMu.Unlock()
+			i.setStatLocked(&stat)
+		}
+	}
+	chmod := setStat(linux.Statx{Mask: linux.STATX_MODE, Mode: 0600})
+	chown := setStat(linux.Statx{Mask: linux.STATX_UID | linux.STATX_GID, UID: uint32(unix.Getuid()), GID: uint32(unix.Getgid())})
+	setXattr := func(t *testing.T, d *dentry) {
+		d.inode.fs.renameMu.RLock()
+		defer d.inode.fs.renameMu.RUnlock()
+		d.inode.impl.(*directfsInode).setXattr(ctx, &vfs.SetXattrOptions{Name: "user.test", Value: "value"}, d)
+	}
+	removeXattr := func(t *testing.T, d *dentry) {
+		d.inode.fs.renameMu.RLock()
+		defer d.inode.fs.renameMu.RUnlock()
+		d.inode.impl.(*directfsInode).removeXattr(ctx, "user.test", d)
+	}
+	link := func(t *testing.T, d *dentry) {
+		dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatalf("opening %q: %v", dir, err)
+		}
+		defer unix.Close(dirFD)
+		parent := &directfsInode{controlFD: dirFD}
+		// The name is taken, so that no dentry needs to be made for the link.
+		procSelfFD = realProcSelfFD
+		if _, err := parent.link(d, "taken", nil); err != unix.EEXIST {
+			t.Fatalf("link() = %v, want EEXIST", err)
+		}
+	}
+	openForWriting := func(t *testing.T, d *dentry) {
+		procSelfFD = realProcSelfFD
+		h, err := d.inode.impl.(*directfsInode).openHandle(unix.O_WRONLY)
+		if err != nil {
+			t.Fatalf("openHandle(O_WRONLY): %v", err)
+		}
+		h.close(ctx)
+	}
+	if err := unix.Mknod(dir+"/taken", linux.S_IFREG|0644, 0); err != nil {
+		t.Fatalf("creating %q: %v", dir+"/taken", err)
+	}
+
+	const controlFlags = unix.O_RDONLY | unix.O_NONBLOCK
+	for _, test := range []struct {
+		name         string
+		mode         uint32
+		controlFlags int
+		flags        uint32
+		// If perFDHandles is true, the filesystem is mounted with
+		// disable_file_handle_sharing.
+		perFDHandles bool
+		// before is called before the handle is opened.
+		before func(*testing.T, *dentry)
+		// shared is true if the handle must be a duplicate of the control FD,
+		// which also means that it must be had without procfs.
+		shared bool
+	}{
+		{name: "regular file, read-only", mode: linux.S_IFREG, controlFlags: controlFlags, flags: unix.O_RDONLY, shared: true},
+		{name: "regular file, read-only, O_PATH control FD", mode: linux.S_IFREG, controlFlags: unix.O_PATH, flags: unix.O_RDONLY},
+		{name: "regular file, read-only, handle per FD", mode: linux.S_IFREG, controlFlags: controlFlags, flags: unix.O_RDONLY, perFDHandles: true},
+		{name: "regular file, read-only, after chmod", mode: linux.S_IFREG, controlFlags: controlFlags, flags: unix.O_RDONLY, before: chmod},
+		{name: "regular file, read-only, after chown", mode: linux.S_IFREG, controlFlags: controlFlags, flags: unix.O_RDONLY, before: chown},
+		{name: "regular file, read-only, after setxattr", mode: linux.S_IFREG, controlFlags: controlFlags, flags: unix.O_RDONLY, before: setXattr},
+		{name: "regular file, read-only, after removexattr", mode: linux.S_IFREG, controlFlags: controlFlags, flags: unix.O_RDONLY, before: removeXattr},
+		{name: "regular file, read-only, after link", mode: linux.S_IFREG, controlFlags: controlFlags, flags: unix.O_RDONLY, before: link},
+		{name: "regular file, read-only, after an open for writing", mode: linux.S_IFREG, controlFlags: controlFlags, flags: unix.O_RDONLY, before: openForWriting},
+		{name: "regular file, read-write", mode: linux.S_IFREG, controlFlags: controlFlags, flags: unix.O_RDWR},
+		{name: "regular file, write-only", mode: linux.S_IFREG, controlFlags: controlFlags, flags: unix.O_WRONLY},
+		{name: "directory", mode: linux.S_IFDIR, controlFlags: controlFlags, flags: unix.O_RDONLY},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := dir
+			if test.mode == linux.S_IFREG {
+				path = dir + "/file"
+				unix.Unlink(path)
+				fileFD, err := unix.Open(path, unix.O_CREAT|unix.O_EXCL|unix.O_WRONLY|unix.O_CLOEXEC, 0644)
+				if err != nil {
+					t.Fatalf("creating %q: %v", path, err)
+				}
+				if _, err := unix.Write(fileFD, []byte(contents)); err != nil {
+					t.Fatalf("writing %q: %v", path, err)
+				}
+				unix.Close(fileFD)
+			}
+			controlFD, err := unix.Open(path, test.controlFlags|hostOpenFlags, 0)
+			if err != nil {
+				t.Fatalf("opening the control FD: %v", err)
+			}
+			defer unix.Close(controlFD)
+			var fs filesystem
+			fs.opts.regularFilesUseSpecialFileFD = test.perFDHandles
+			i := &directfsInode{
+				inode:     inode{fs: &fs, mode: atomicbitops.FromUint32(test.mode | 0644)},
+				controlFD: controlFD,
+			}
+			i.inode.impl = i
+			if test.before != nil {
+				test.before(t, &dentry{inode: &i.inode})
+			}
+
+			procSelfFD = -1
+			h, err := i.openHandle(test.flags)
+			if !test.shared {
+				if err == nil {
+					h.close(ctx)
+					t.Fatalf("openHandle(%#o) succeeded without procfs", test.flags)
+				}
+				procSelfFD = realProcSelfFD
+				h, err = i.openHandle(test.flags)
+			}
+			if err != nil {
+				t.Fatalf("openHandle(%#o): %v", test.flags, err)
+			}
+			defer h.close(ctx)
+			hostFD := int(h.fd)
+			if hostFD < 0 || hostFD == controlFD {
+				t.Fatalf("openHandle(%#o) returned FD %d; the control FD is %d", test.flags, hostFD, controlFD)
+			}
+
+			var controlStat, handleStat unix.Stat_t
+			if err := unix.Fstat(controlFD, &controlStat); err != nil {
+				t.Fatalf("fstat(control FD): %v", err)
+			}
+			if err := unix.Fstat(hostFD, &handleStat); err != nil {
+				t.Fatalf("fstat(handle): %v", err)
+			}
+			if controlStat.Dev != handleStat.Dev || controlStat.Ino != handleStat.Ino {
+				t.Errorf("handle is of file (%d, %d), control FD of (%d, %d)", handleStat.Dev, handleStat.Ino, controlStat.Dev, controlStat.Ino)
+			}
+			fdFlags, err := unix.FcntlInt(uintptr(hostFD), unix.F_GETFL, 0)
+			if err != nil {
+				t.Fatalf("fcntl(F_GETFL): %v", err)
+			}
+			if fdFlags&unix.O_PATH != 0 {
+				t.Errorf("handle is an O_PATH FD")
+			}
+			if got := uint32(fdFlags & unix.O_ACCMODE); got != test.flags {
+				t.Errorf("handle has access mode %#o, want %#o", got, test.flags)
+			}
+			if test.mode == linux.S_IFREG && test.flags != unix.O_WRONLY {
+				buf := make([]byte, len(contents))
+				if n, err := unix.Pread(hostFD, buf, 0); err != nil || string(buf[:n]) != contents {
+					t.Errorf("pread(handle) = %q, %v; want %q", buf[:n], err, contents)
+				}
+			}
+			if test.controlFlags&unix.O_PATH == 0 {
+				if got := sharesOffset(t, controlFD, hostFD); got != test.shared {
+					t.Errorf("handle shares the control FD's file description: %t, want %t", got, test.shared)
+				}
+			}
+		})
+	}
+}
