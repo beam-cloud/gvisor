@@ -98,6 +98,32 @@ func createEchoServer(path string, protocol int) (cleanup func(), err error) {
 	return cleanup, nil
 }
 
+// echoGroupGID is the group of the echo-group sockets. Any group the test
+// processes do not hold works, but it must match kEchoGroupGid in
+// test/syscalls/linux/connect_external.cc.
+const echoGroupGID = 65533
+
+// createGroupEchoServer creates an echo server that only its group may connect
+// to. As root the group is echoGroupGID, otherwise it stays the one this
+// process was created with.
+func createGroupEchoServer(path string, protocol int) (cleanup func(), err error) {
+	cleanup, err = createEchoServer(path, protocol)
+	if err != nil {
+		return nil, err
+	}
+	if os.Geteuid() == 0 {
+		if err := os.Chown(path, -1, echoGroupGID); err != nil {
+			log.Warningf("Failed to set echo(%d) socket group: %v", protocol, err)
+		}
+	}
+	// Tests that need the group restriction skip without it, which happens on a
+	// filesystem that refuses to chmod a socket.
+	if err := os.Chmod(path, 0660); err != nil {
+		log.Warningf("Failed to set echo(%d) socket mode: %v", protocol, err)
+	}
+	return cleanup, nil
+}
+
 // createEchoClient connects to the given socket and turns into an echo client.
 func createEchoClient(path string, protocol int) (cleanup func(), err error) {
 	usePacket := protocol == unix.SOCK_SEQPACKET
@@ -300,6 +326,11 @@ func createSocketTree(baseDir string, specs []socketCreatorSpec) (string, func()
 	})
 	defer cu.Clean()
 
+	// Let unprivileged test processes reach the sockets.
+	if err := os.Chmod(dir, 0755); err != nil {
+		return "", nil, fmt.Errorf("error setting mode of %q: %v", dir, err)
+	}
+
 	for _, proto := range specs {
 		protoDir := filepath.Join(dir, proto.name)
 		if err := os.Mkdir(protoDir, 0755); err != nil {
@@ -324,6 +355,7 @@ func createSocketTree(baseDir string, specs []socketCreatorSpec) (string, func()
 //
 // These are created at locations:
 //   - /stream/echo
+//   - /stream/echo-group
 //   - /stream/nonlistening
 //   - /seqpacket/echo
 //   - /seqpacket/nonlistening
@@ -335,6 +367,7 @@ func CreateBoundUDSTree(baseDir string) (string, func(), error) {
 			name:     "stream",
 			sockets: map[string]socketCreator{
 				"echo":         createEchoServer,
+				"echo-group":   createGroupEchoServer,
 				"nonlistening": createNonListeningSocket,
 			},
 		},
@@ -384,10 +417,78 @@ func CreateSocketConnectors(baseDir string) (string, func(), error) {
 
 type pipeCreator func(path string) (cleanup func(), err error)
 
+// createIdlePipe creates a pipe that no test helper opens, and next to it the
+// pipe "<path>-release", which the helper holds open. When a call
+// that blocks on the idle pipe does not return in time, the test writes a
+// byte to the release pipe. From then until cleanup, the helper keeps opening
+// the idle pipe for reading and writing, drains it and writes one byte to it.
+// This ends the blocked open, read or write, so that a failing test ends
+// instead of timing out. A test that passes never sees a peer on the idle
+// pipe, however long it takes to start.
+func createIdlePipe(path string) (func(), error) {
+	releasePath := path + "-release"
+	for _, p := range []string{path, releasePath} {
+		if err := unix.Mkfifo(p, 0644); err != nil {
+			return nil, err
+		}
+	}
+	// Opened for reading and writing, the release pipe always has a reader,
+	// so a test's O_WRONLY|O_NONBLOCK open succeeds, and a writer, so a read
+	// waits for data instead of returning EOF.
+	release, err := os.OpenFile(releasePath, os.O_RDWR, 0)
+	if err != nil {
+		return nil, err
+	}
+	stop := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		// Read returns when a test writes its request, or fails when cleanup
+		// closes the release pipe.
+		var request [1]byte
+		if _, err := release.Read(request[:]); err != nil {
+			return
+		}
+		buf := make([]byte, 1<<20)
+		for {
+			// Use unix calls: os.File would wait in the netpoller instead of
+			// returning EAGAIN.
+			fd, err := unix.Open(path, unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+			if err != nil {
+				log.Warningf("Failed to open idle pipe %q: %v", path, err)
+			} else {
+				// Read and Write fail with EAGAIN when the pipe is empty or full.
+				if _, err := unix.Read(fd, buf); err != nil && err != unix.EAGAIN {
+					log.Warningf("Failed to drain idle pipe %q: %v", path, err)
+				}
+				if _, err := unix.Write(fd, buf[:1]); err != nil && err != unix.EAGAIN {
+					log.Warningf("Failed to write to idle pipe %q: %v", path, err)
+				}
+				// Keep the pipe open long enough for a peer check that polls,
+				// as the Sentry's does every 100 ms, to see it.
+				time.Sleep(150 * time.Millisecond)
+				_ = unix.Close(fd)
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}()
+	return func() {
+		close(stop)
+		_ = release.Close()
+		<-stopped
+	}, nil
+}
+
 // CreateFifoTree creates a local tree of fifo files for use in testing:
 //
 //   - /in
 //   - /out
+//   - /idle
+//   - /idle-release
 func CreateFifoTree(baseDir string) (string, func(), error) {
 	dir, err := os.MkdirTemp(baseDir, "pipes")
 	if err != nil {
@@ -407,6 +508,9 @@ func CreateFifoTree(baseDir string) (string, func(), error) {
 		},
 		{
 			name: "out", ctor: createPipeReader,
+		},
+		{
+			name: "idle", ctor: createIdlePipe,
 		},
 	} {
 		cleanup, err := pipe.ctor(filepath.Join(dir, pipe.name))

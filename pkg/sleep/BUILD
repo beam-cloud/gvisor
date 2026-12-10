@@ -18,8 +18,9 @@ go_test(
     name = "sleep_test",
     size = "medium",
     srcs = [
+        "goroutineleak_test.go",
         "sleep_test.go",
     ],
-    library = ":sleep",
+    embed = [":sleep"],
     deps = ["//pkg/atomicbitops"],
 )

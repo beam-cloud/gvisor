@@ -65,23 +65,19 @@ package kernel
 // """
 
 import (
-	"crypto/sha256"
-	"io"
-
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
-	"gvisor.dev/gvisor/pkg/log"
-	overlay "gvisor.dev/gvisor/pkg/sentry/fsimpl/overlay"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/overlay"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/pipe"
 	"gvisor.dev/gvisor/pkg/sentry/loader"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
+	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/syserr"
-	"gvisor.dev/gvisor/pkg/usermem"
-
-	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
 )
 
 // Execve implements the execve(2) syscall by first doing these two potentially stop-requiring tasks:
@@ -111,7 +107,8 @@ func (t *Task) Execve(argv, envv []string, flags int32, pathname string, executa
 	r := runExecveAfterExecveCredsLock{
 		argv:        argv,
 		envv:        envv,
-		pathname:    pathname,
+		pathname:    pathname, // may be modified during resolution
+		execfn:      pathname, // remains unmodified
 		flags:       flags,
 		executable:  executable,
 		closeOnExec: closeOnExec,
@@ -125,7 +122,8 @@ func (t *Task) Execve(argv, envv []string, flags int32, pathname string, executa
 // +stateify savable
 type runExecveAfterExecveCredsLock struct {
 	argv, envv  []string
-	pathname    string
+	pathname    string // the mapped VFS path of the executable after resolution
+	execfn      string // the immutable original pathname passed to execve(2)
 	flags       int32
 	executable  *vfs.FileDescription
 	closeOnExec bool
@@ -222,7 +220,7 @@ func (r *runExecveAfterExecveCredsLock) execveWithImage(t *Task, newImage *TaskI
 	defer cu.Clean()
 	// We can't clearly hold kernel package locks while stat'ing executable.
 	if seccheck.Global.Enabled(seccheck.PointExecve) {
-		mask, info := getExecveSeccheckInfo(t, r.argv, r.envv, r.executable, r.pathname)
+		mask, info := execveSeccheckInfo(t, r.argv, r.envv, r.executable, r.pathname, r.execfn)
 		if err := seccheck.Global.SentToSinks(func(c seccheck.Sink) error {
 			return c.Execve(t, mask, info)
 		}); err != nil {
@@ -252,7 +250,9 @@ func (r *runExecveAfterExecveCredsLock) execveWithImage(t *Task, newImage *TaskI
 		// if they exited via _exit(2) with exit code 0." - ptrace(2)
 		for sibling := t.tg.tasks.Front(); sibling != nil; sibling = sibling.Next() {
 			if t != sibling {
-				sibling.killLocked()
+				// The list contains tasks in t.tg; checklocks cannot infer
+				// that sibling uses the signal mutex held above.
+				sibling.killLocked() // +checklocksignore
 			}
 		}
 		// The last sibling to exit will wake t.
@@ -346,9 +346,7 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	t.tg.oldRSeqCritical.Store(&OldRSeqCriticalRegion{})
 	t.tg.pidns.owner.mu.Unlock()
 
-	oldFDTable := t.fdTable
-	t.fdTable = t.fdTable.Fork(t, int32(t.fdTable.CurrentMaxFDs()))
-	oldFDTable.DecRef(t)
+	t.UnshareFdTable(int32(t.fdTable.CurrentMaxFDs()))
 
 	// Remove FDs with the CloseOnExec flag set.
 	t.fdTable.RemoveIf(t, func(_ *vfs.FileDescription, flags FDFlags) bool {
@@ -360,13 +358,13 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 
 	// Parent should not signal the now privileged task, undocumented Linux behavior.
 	if r.secureExec {
-		t.parentDeathSignal = 0
+		t.SetParentDeathSignal(0)
 	}
 
 	// Update dumpability using just the old creds, see fs/exec.c:begin_new_exec().
-	// FIXME: Account for executables that may not be read when setting dumpability below.
 	oldCreds := t.creds.Load()
-	if oldCreds.EffectiveKUID != oldCreds.RealKUID ||
+	if r.image.NotDumpable ||
+		oldCreds.EffectiveKUID != oldCreds.RealKUID ||
 		oldCreds.EffectiveKGID != oldCreds.RealKGID {
 		r.image.MemoryManager.SetDumpability(mm.NotDumpable) // suid_dumpable is not implemented
 	} else {
@@ -376,9 +374,11 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	// Lower dumpability based on cred delta, see kernel/cred.c:commit_creds().
 	if r.newCreds.EffectiveKUID != oldCreds.EffectiveKUID ||
 		r.newCreds.EffectiveKGID != oldCreds.EffectiveKGID ||
+		r.newCreds.FilesystemKUID != oldCreds.FilesystemKUID ||
+		r.newCreds.FilesystemKGID != oldCreds.FilesystemKGID ||
 		!r.newCreds.PermittedCaps.IsSubsetOf(oldCreds.PermittedCaps) {
 		r.image.MemoryManager.SetDumpability(mm.NotDumpable) // suid_dumpable is not implemented
-		t.parentDeathSignal = 0
+		t.SetParentDeathSignal(0)
 	}
 
 	// Switch to the new process.
@@ -406,10 +406,10 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 // promoteLocked makes t the leader of its thread group. If t is already the
 // thread group leader, promoteLocked is a no-op.
 //
-// Preconditions:
-//   - All other tasks in t's thread group, including the existing leader (if it
-//     is not t), have reached TaskExitZombie.
-//   - The TaskSet mutex must be locked for writing.
+// Preconditions: All other tasks in t's thread group, including the existing
+// leader (if it is not t), have reached TaskExitZombie.
+//
+// +checklocks:t.tg.pidns.owner.mu
 func (t *Task) promoteLocked() {
 	oldLeader := t.tg.leader
 	if t == oldLeader {
@@ -463,12 +463,17 @@ func (t *Task) promoteLocked() {
 	oldLeader.exitNotifyLocked(false)
 }
 
-func getExecveSeccheckInfo(t *Task, argv, env []string, executable *vfs.FileDescription, pathname string) (seccheck.FieldSet, *pb.ExecveInfo) {
+func execveSeccheckInfo(t *Task, argv, env []string, executable *vfs.FileDescription, pathname, execfn string) (seccheck.FieldSet, *pb.ExecveInfo) {
 	fields := seccheck.Global.GetFieldSet(seccheck.PointExecve)
 	info := &pb.ExecveInfo{
-		Argv: argv,
-		Env:  env,
+		Argv:   argv,
+		Env:    env,
+		Execfn: execfn,
 	}
+
+	// executable is nil if opening the binary failed early or if checked before opening.
+	// Only populate file-backed metadata (such as BinaryPath, mode, or SHA-256) when an open
+	// FileDescription is available.
 	if executable != nil {
 		info.BinaryPath = pathname
 		if fields.Local.Contains(seccheck.FieldSentryExecveBinaryInfo) {
@@ -477,8 +482,9 @@ func getExecveSeccheckInfo(t *Task, argv, env []string, executable *vfs.FileDesc
 			// never copied up from a lower layer.
 			info.BinaryOverlayfsUpper = overlay.IsCopiedUp(executable.Dentry())
 			info.BinaryOverlayfsLower = overlay.IsOnLower(executable.Dentry())
+			info.BinaryInMemfd = tmpfs.IsMemfd(executable)
 			statOpts := vfs.StatOptions{
-				Mask: linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_UID | linux.STATX_GID | linux.STATX_INO | linux.STATX_CTIME,
+				Mask: linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_UID | linux.STATX_GID | linux.STATX_INO | linux.STATX_CTIME | linux.STATX_SIZE | linux.STATX_NLINK,
 			}
 			if stat, err := executable.Stat(t, statOpts); err == nil {
 				if stat.Mask&(linux.STATX_TYPE|linux.STATX_MODE) == (linux.STATX_TYPE | linux.STATX_MODE) {
@@ -499,28 +505,28 @@ func getExecveSeccheckInfo(t *Task, argv, env []string, executable *vfs.FileDesc
 						Nsec: int64(stat.Ctime.Nsec),
 					}
 				}
+				if stat.Mask&linux.STATX_SIZE != 0 {
+					info.BinarySize = int64(stat.Size)
+				}
+				if stat.Mask&linux.STATX_NLINK != 0 {
+					info.BinaryNlink = stat.Nlink
+				}
 			}
 		}
 
-		if fields.Local.Contains(seccheck.FieldSentryExecveBinarySha256) {
-			hash := sha256.New()
-			buf := make([]byte, 1024*1024) // Read 1MB at a time.
-			dest := usermem.BytesIOSequence(buf)
-			offset := int64(0)
-
-			for {
-				if read, err := executable.PRead(t, dest, offset, vfs.ReadOptions{}); err == nil {
-					hash.Write(buf[0:read])
-					offset += read
-
-				} else if err == io.EOF {
-					hash.Write(buf[0:read])
-					info.BinarySha256 = hash.Sum(nil)
-					break
-
-				} else {
-					log.Warningf("Failed to read executable for SHA-256 hash: %v", err)
-					break
+		if fields.Local.Contains(seccheck.FieldSentryExecveBinarySHA256) || fields.Local.Contains(seccheck.FieldSentryExecveBinarySHA1) {
+			// Note: The current implementation only supports a single global ("Default")
+			// seccheck session. This is why we pull the cache directly from seccheck.Global.
+			if cache := seccheck.Global.ExecveHashCache(); cache != nil {
+				opts := cache.Opts()
+				if opts.SHA256 || opts.SHA1 {
+					hashes := resolveBinaryHashes(t, executable, cache)
+					if opts.SHA256 {
+						info.BinarySha256 = hashes.SHA256
+					}
+					if opts.SHA1 {
+						info.BinarySha1 = hashes.SHA1
+					}
 				}
 			}
 		}
@@ -530,6 +536,70 @@ func getExecveSeccheckInfo(t *Task, argv, env []string, executable *vfs.FileDesc
 		info.Stdin = execveFdInfo(t, 0)
 		info.Stdout = execveFdInfo(t, 1)
 		info.Stderr = execveFdInfo(t, 2)
+	}
+
+	if fields.Local.Contains(seccheck.FieldSentryExecvePipeProcInfo) {
+		// Check whether standard input (fd 0) or standard output (fd 1)
+		// is connected to a pipe by extracting the underlying Pipe object.
+		var pipeIn, pipeOut *pipe.Pipe
+		if fileIn := t.GetFile(0); fileIn != nil {
+			if pfd, ok := fileIn.Impl().(*pipe.VFSPipeFD); ok {
+				pipeIn = pfd.Pipe()
+			}
+			fileIn.DecRef(t)
+		}
+		if fileOut := t.GetFile(1); fileOut != nil {
+			if pfd, ok := fileOut.Impl().(*pipe.VFSPipeFD); ok {
+				pipeOut = pfd.Pipe()
+			}
+			fileOut.DecRef(t)
+		}
+
+		// Inspect sibling tasks under the same parent to find processes connected to the
+		// opposite end of stdin (pipeIn) or stdout (pipeOut).
+		if pipeIn != nil || pipeOut != nil {
+			// Only inspect the parent if pipeIn or pipeOut are present. Calling
+			// t.Parent() grabs a read lock on the PID namespace owner, which we want to avoid
+			// on the fast path if no pipes are connected.
+			if parent := t.Parent(); parent != nil {
+				for child := range parent.Children() {
+					if child == t {
+						continue
+					}
+					// Early termination: stop scanning siblings as soon as all applicable
+					// pipe peers (stdin and/or stdout) have been found or are not pipes.
+					if (pipeIn == nil || info.PipeInputProc != nil) && (pipeOut == nil || info.PipeOutputProc != nil) {
+						break
+					}
+
+					var childIn, childOut *vfs.FileDescription
+					child.WithMuLocked(func(child *Task) {
+						if fdt := child.FDTable(); fdt != nil {
+							if pipeIn != nil && info.PipeInputProc == nil {
+								childOut, _ = fdt.Get(1)
+							}
+							if pipeOut != nil && info.PipeOutputProc == nil {
+								childIn, _ = fdt.Get(0)
+							}
+						}
+					})
+					// Check if the sibling writes to t's stdin pipe via stdout (fd 1).
+					if childOut != nil {
+						if pfd, ok := childOut.Impl().(*pipe.VFSPipeFD); ok && pfd.Pipe() == pipeIn {
+							info.PipeInputProc = pipeProcInfo(child, fields.Context)
+						}
+						childOut.DecRef(t)
+					}
+					// Check if the sibling reads from t's stdout pipe via stdin (fd 0).
+					if childIn != nil {
+						if pfd, ok := childIn.Impl().(*pipe.VFSPipeFD); ok && pfd.Pipe() == pipeOut {
+							info.PipeOutputProc = pipeProcInfo(child, fields.Context)
+						}
+						childIn.DecRef(t)
+					}
+				}
+			}
+		}
 	}
 
 	if !fields.Context.Empty() {
@@ -714,4 +784,19 @@ func (t *Task) shouldStopPrivGainDueToPtracerLocked() bool {
 func (t *Task) releaseExecveCredsLocks() {
 	t.execveCredsMutexUnlock()
 	t.FSContext().allowSharing()
+}
+
+// pipeProcInfo collects Seccheck process information for a sibling task connected via a pipe.
+//
+// To avoid returning heavy strings (like argv or binary path) on every execve trace point, we only
+// populate the lightweight ContextData. A stateful seccheck client library can
+// correlate the sibling's thread_group_id and thread_group_start_time_ns with prior Execve/Clone
+// events to enrich the trace with full binary_path and argv without kernel overhead.
+func pipeProcInfo(child *Task, contextMask seccheck.FieldMask) *pb.PipeProcInfo {
+	res := &pb.PipeProcInfo{}
+	if !contextMask.Empty() {
+		res.ContextData = &pb.ContextData{}
+		LoadSeccheckData(child, contextMask, res.ContextData)
+	}
+	return res
 }

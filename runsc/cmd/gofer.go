@@ -17,10 +17,12 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"syscall"
 
 	"github.com/google/subcommands"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -29,15 +31,15 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/urpc"
-	"gvisor.dev/gvisor/runsc/boot"
 	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/container"
 	"gvisor.dev/gvisor/runsc/flag"
-	"gvisor.dev/gvisor/runsc/fsgofer"
-	"gvisor.dev/gvisor/runsc/fsgofer/extension"
-	"gvisor.dev/gvisor/runsc/fsgofer/filter"
+	fsgofer "gvisor.dev/gvisor/runsc/gofer/fs"
+	"gvisor.dev/gvisor/runsc/gofer/fs/extension"
+	"gvisor.dev/gvisor/runsc/gofer/fs/filter"
+	"gvisor.dev/gvisor/runsc/gvisorbinaries"
 	"gvisor.dev/gvisor/runsc/profile"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
@@ -75,19 +77,17 @@ var goferUdsOpenCaps = &specs.LinuxCapabilities{
 // goferSyncFDs contains file descriptors that are used for synchronization
 // of the Gofer startup process against other processes.
 type goferSyncFDs struct {
-	// chrootFD is a file descriptor that is used to wait until container
-	// filesystem related setup is done. This setup involves creating files and
-	// mounts in the Gofer process's mount namespace and needs to be done before
-	// the Gofer chroots.
-	// If this is set, this FD is the first that the Gofer waits for.
+	// chrootFD synchronizes filestore creation and NVIDIA hook mounts with runsc.
 	chrootFD int
+
 	// usernsFD is a file descriptor that is used to wait until
 	// user namespace ID mappings are established in the Gofer's userns.
-	// If this is set, this FD is the second that the Gofer waits for.
 	usernsFD int
+
 	// procMountFD is a file descriptor that has to be closed when the
 	// procfs mount isn't needed anymore. It is read by the procfs unmounter
 	// process.
+	// It is only set when re-execing is necessary.
 	// If this is set, this FD is the last that the Gofer interacts with and
 	// closes.
 	procMountFD int
@@ -176,41 +176,51 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	// Set traceback level
 	debug.SetTraceback(conf.Traceback)
 
+	// Whether this process will re-execute itself to apply credential and
+	// capability changes, rather than applying capabilities in-process.
+	// Computed before the sync FDs are consumed below.
+	willReexec := g.applyCaps && (config.CgoEnabled || g.syncFDs.usernsFD >= 0)
+
 	specFile := os.NewFile(uintptr(g.specFD), "spec file")
-	defer specFile.Close()
-	spec, err := specutils.ReadSpecFromFile(g.bundleDir, specFile, conf)
+	spec, err := specutils.ReadSpecFromFile(g.bundleDir, specFile, specutils.SpecOpts{Conf: conf})
 	if err != nil {
 		util.Fatalf("reading spec: %v", err)
 	}
-	mountHints, err := boot.NewPodMountHints(spec)
-	if err != nil {
-		util.Fatalf("parsing mount hints: %v", err)
-	}
-	rootfsHint, err := boot.NewRootfsHint(spec)
-	if err != nil {
-		util.Fatalf("parsing rootfs hint: %v", err)
-	}
-	lisafsNeeded := lisafsNeededForDirectFSSuppression(spec, mountHints, rootfsHint, g.mountConfs)
 
-	g.syncFDs.syncChroot()
 	g.syncFDs.syncUsernsForRootless(uint32(g.uid), uint32(g.gid))
 
-	goferToHostRPCSock, err := unet.NewSocket(g.goferToHostRPCFD)
-	if err != nil {
-		util.Fatalf("creating rpc socket: %v", err)
+	// Only pass the FD if the gofer will actually need it.
+	var goferToHostRPC *urpc.Client
+	var mountOpener sandboxsetup.MountOpener
+	if g.goferToHostRPCFD >= 0 {
+		goferToHostRPCSock, err := unet.NewSocket(g.goferToHostRPCFD)
+		if err != nil {
+			util.Fatalf("creating rpc socket: %v", err)
+		}
+		goferToHostRPC = urpc.NewClient(goferToHostRPCSock)
+		mountOpener = makeRPCMountOpener(goferToHostRPC)
 	}
 
-	goferToHostRPC := urpc.NewClient(goferToHostRPCSock)
-	defer goferToHostRPC.Close()
-
+	var umounter *os.File
+	spawnUnmounter := g.setUpRoot && willReexec && !conf.TestOnlyAllowRunAsCurrentUserWithoutChroot
 	if g.setUpRoot {
-		if err := sandboxsetup.SetupRootFS(spec, conf, g.mountConfs, g.devIoFD, makeRPCMountOpener(goferToHostRPC), containerID, g.bundleDir); err != nil {
+		// The /proc unmounter binary must be opened before SetupRootFS pivots
+		// away from the host filesystem.
+		if spawnUnmounter {
+			umounter = openProcUmounter()
+		}
+		if err := sandboxsetup.SetupRootFS(spec, conf, g.mountConfs, g.devIoFD, mountOpener, g.syncFDs.syncChroot, containerID, g.bundleDir); err != nil {
 			util.Fatalf("Error setting up root FS: %v", err)
 		}
-		if !conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
-			cleanupUnmounter := g.syncFDs.spawnProcUnmounter()
-			defer cleanupUnmounter()
-		}
+	}
+	// No longer needed past rootfs setup.
+	if goferToHostRPC != nil {
+		goferToHostRPC.Close()
+	}
+	if spawnUnmounter {
+		cleanupUnmounter := g.syncFDs.spawnProcUnmounter(umounter)
+		umounter.Close()
+		defer cleanupUnmounter()
 	}
 	extensionPrepare, err := extension.PrepareGofer(extension.GoferPrepareContext{
 		Spec:        spec,
@@ -220,30 +230,103 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	if err != nil {
 		util.Fatalf("preparing gofer extensions: %v", err)
 	}
-	if g.applyCaps {
+	capsToApply := goferCaps
+	if conf.GetHostUDS().AllowOpen() {
+		capsToApply = specutils.MergeCapabilities(capsToApply, goferUdsOpenCaps)
+	}
+	if g.applyCaps && willReexec {
+		if config.CgoEnabled {
+			log.Warningf("PERF: Need to re-exec in order to drop capabilities, due to cgo build. This slows down gVisor startup. Use a pure-Go gVisor build for faster startup.")
+		} else {
+			log.Infof("PERF: Re-execing. FYI, this step isn't necessary when running with root. gVisor will start up faster (and is just as secure) when started as root, as it has to do fewer hoops to get to its as-sandboxed-as-possible state.")
+		}
 		overrides := g.syncFDs.flags()
 		overrides["apply-caps"] = "false"
 		overrides["setup-root"] = "false"
+		overrides["rpc-fd"] = "-1" // Skip the `goferToHostRPCFD >= 0` branch on re-exec.
 		for key, value := range extensionPrepare.FlagOverrides {
 			overrides[key] = value
 		}
 		args := sandboxsetup.PrepareArgs(g.Name(), f, overrides)
-		capsToApply := goferCaps
-		if conf.GetHostUDS().AllowOpen() {
-			capsToApply = specutils.MergeCapabilities(capsToApply, goferUdsOpenCaps)
-		}
 		util.Fatalf("setCapsAndCallSelf(%v, %v): %v", args, capsToApply, sandboxsetup.SetCapsAndCallSelf(args, capsToApply))
+		// Prevent the specFile finalizer from closing specFD before re-exec.
+		runtime.KeepAlive(specFile)
 		panic("unreachable")
 	}
-
-	// This can't happen until after setCapsAndCallSelf(), since otherwise the
-	// re-executed gofer may reuse goferToHostRPCFD's file descriptor for an
-	// unrelated file.
-	goferToHostRPC.Close()
+	// No re-exec from here on out. Close specFile so the spec memfd is not
+	// held open inside the chroot for the lifetime of the container.
+	if err := specFile.Close(); err != nil {
+		util.Fatalf("closing specFile: %v", err)
+	}
 
 	// Start profiling. This will be a noop if no profiling arguments were passed.
+	// This *must* happen while procfs is still mounted (need `/proc/self/maps`).
 	profileOpts := profile.MakeOpts(&g.profileFDs, conf.ProfileGCInterval)
 	g.stopProfiling = profile.Start(profileOpts)
+
+	// Find what path is going to be served by this gofer.
+	root := spec.Root.Path
+	if !conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
+		root = "/root"
+	}
+
+	// Resolve mount points paths, then replace mounts from our spec and send the
+	// mount list over to the sandbox, so they are both in sync.
+	//
+	// Note that all mount points have been mounted in the proper location in
+	// setupRootFS().
+	resolved, err := sandboxsetup.ResolveMounts(conf, spec.Mounts, root, g.mountConfs)
+	if err != nil {
+		util.Fatalf("Failure to resolve mounts: %v", err)
+	}
+	if err := specutils.ApplyResolvedMounts(spec, g.mountConfs, resolved); err != nil {
+		util.Fatalf("Failure to apply resolved mounts: %v", err)
+	}
+	go func() {
+		if err := sandboxsetup.WriteMounts(g.mountsFD, resolved); err != nil {
+			panic(fmt.Sprintf("Failed to write mounts: %v", err))
+		}
+	}()
+
+	specutils.LogSpecDebug(spec, conf.OCISeccomp)
+
+	// fsgofer should run with a umask of 0, because we want to preserve file
+	// modes exactly as sent by the sandbox, which will have applied its own umask.
+	unix.Umask(0)
+
+	// Open `/proc/self/fd` (needs procfs).
+	procFDPath := sandboxsetup.ProcFDBindMount
+	if conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
+		procFDPath = "/proc/self/fd"
+	}
+	if err := fsgofer.OpenProcSelfFD(procFDPath); err != nil {
+		util.Fatalf("failed to open /proc/self/fd: %v", err)
+	}
+
+	canSetGroups := specutils.SetgroupsAllowed()
+
+	// Look up our own caps (needs procfs).
+	var resolvedCaps *sandboxsetup.ResolvedThreadCaps
+	if g.applyCaps {
+		var err error
+		resolvedCaps, err = sandboxsetup.ResolveThreadCaps(capsToApply, nil)
+		if err != nil {
+			util.Fatalf("resolving capabilities: %v", err)
+		}
+	}
+
+	// Unmount procfs.
+	if g.setUpRoot && !conf.TestOnlyAllowRunAsCurrentUserWithoutChroot && g.syncFDs.procMountFD < 0 {
+		sandboxsetup.UmountProcInProcess()
+	} else {
+		g.syncFDs.unmountProcfs()
+	}
+
+	if g.applyCaps {
+		if err := resolvedCaps.Apply(nil); err != nil {
+			util.Fatalf("applying caps to all threads: %v", err)
+		}
+	}
 
 	// At this point we won't re-execute, so it's safe to limit via rlimits. Any
 	// limit >= 0 works. If the limit is lower than the current number of open
@@ -262,45 +345,6 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		}
 	}
 
-	// Find what path is going to be served by this gofer.
-	root := spec.Root.Path
-	if !conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
-		root = "/root"
-	}
-
-	// Resolve mount points paths, then replace mounts from our spec and send the
-	// mount list over to the sandbox, so they are both in sync.
-	//
-	// Note that all mount points have been mounted in the proper location in
-	// setupRootFS().
-	cleanMounts, err := sandboxsetup.ResolveMounts(conf, spec.Mounts, root, g.mountConfs)
-	if err != nil {
-		util.Fatalf("Failure to resolve mounts: %v", err)
-	}
-	spec.Mounts = cleanMounts
-	go func() {
-		if err := sandboxsetup.WriteMounts(g.mountsFD, cleanMounts); err != nil {
-			panic(fmt.Sprintf("Failed to write mounts: %v", err))
-		}
-	}()
-
-	specutils.LogSpecDebug(spec, conf.OCISeccomp)
-
-	// fsgofer should run with a umask of 0, because we want to preserve file
-	// modes exactly as sent by the sandbox, which will have applied its own umask.
-	unix.Umask(0)
-
-	procFDPath := sandboxsetup.ProcFDBindMount
-	if conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
-		procFDPath = "/proc/self/fd"
-	}
-	if err := fsgofer.OpenProcSelfFD(procFDPath); err != nil {
-		util.Fatalf("failed to open /proc/self/fd: %v", err)
-	}
-
-	// procfs isn't needed anymore.
-	g.syncFDs.unmountProcfs()
-
 	if err := unix.Chroot(root); err != nil {
 		util.Fatalf("failed to chroot to %q: %v", root, err)
 	}
@@ -309,20 +353,49 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	}
 	log.Infof("Process chroot'd to %q", root)
 
+	// Drop all supplementary groups (syscall.Setgroups applies to every thread)
+	// so that an application with none matches ours and connects to host
+	// sockets without a dedicated thread. If that is not permitted, e.g. rootless
+	// with a non-zero sandbox UID, keep them and stop offering
+	// ConnectWithGroups, whose per-thread setgroups(2) would fail the same way.
+	if canSetGroups && conf.GetHostUDS().AllowOpen() {
+		switch err := syscall.Setgroups(nil); err {
+		case nil:
+		case unix.EPERM:
+			log.Warningf("Not permitted to drop supplementary groups, keeping them and not offering ConnectWithGroups")
+			canSetGroups = false
+		default:
+			util.Fatalf("dropping supplementary groups: %v", err)
+		}
+	}
+
 	ruid := unix.Getuid()
 	euid := unix.Geteuid()
 	rgid := unix.Getgid()
 	egid := unix.Getegid()
-	log.Debugf("Process running as uid=%d euid=%d gid=%d egid=%d", ruid, euid, rgid, egid)
+	groups, err := unix.Getgroups()
+	if err != nil {
+		util.Fatalf("reading supplementary groups: %v", err)
+	}
+	log.Debugf("Process running as uid=%d euid=%d gid=%d egid=%d groups=%v canSetGroups=%t", ruid, euid, rgid, egid, groups, canSetGroups)
+
+	cfgs := g.connectionConfigs(spec, root)
 
 	// Initialize filters.
+	procSelfFD := fsgofer.ProcSelfFD()
+	if procSelfFD < 0 {
+		util.Fatalf("procSelfFD is not open")
+	}
+	hasExtensions := len(extension.Registered()) > 0
+	hostFS, udsCreateEnabled := goferFilterAccess(conf.DirectFS, conf.GetHostUDS().AllowCreate(), hasExtensions, cfgs)
 	opts := filter.Options{
 		UDSOpenEnabled:   conf.GetHostUDS().AllowOpen(),
-		UDSCreateEnabled: conf.GetHostUDS().AllowCreate(),
+		UDSCreateEnabled: udsCreateEnabled,
 		ProfileEnabled:   profileOpts.Enabled(),
-		DirectFS:         conf.DirectFS,
-		LisafsNeeded:     lisafsNeeded,
+		HostFS:           hostFS,
+		ProcSelfFD:       uint32(procSelfFD),
 		CgoEnabled:       config.CgoEnabled,
+		VendorSyscalls:   filter.HostVendorSyscalls(),
 	}
 	for _, e := range extension.Registered() {
 		opts.ExtraRules = append(opts.ExtraRules, e.SeccompRules())
@@ -331,16 +404,101 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		util.Fatalf("installing seccomp filters: %v", err)
 	}
 
-	return g.serve(spec, conf, root, ruid, euid, rgid, egid)
+	udsCreateNarrowed := conf.GetHostUDS().AllowCreate() && !udsCreateEnabled
+	return g.serve(spec, conf, cfgs, hostFS, udsCreateNarrowed, ruid, euid, rgid, egid, groups, canSetGroups)
 }
 
-func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, root string, ruid int, euid int, rgid int, egid int) subcommands.ExitStatus {
-	type connectionConfig struct {
-		sock      *unet.Socket
-		mountPath string
-		readonly  bool
-		mount     *specs.Mount
+// connectionConfig is the configuration of a lisafs connection.
+type connectionConfig struct {
+	ioFD             int
+	mountPath        string
+	readonly         bool
+	nonDir           bool
+	suppressDirectFS bool
+	mount            *specs.Mount
+	// devGofer is true only for the dev gofer connection, which serves
+	// host device files to the sentry's device proxies (e.g. nvproxy). A
+	// container mount whose destination happens to be "/dev" is not a dev
+	// gofer connection.
+	devGofer bool
+}
+
+// hostFSAccess returns the access to the host filesystem that the gofer needs
+// to serve the lisafs file RPCs of the given connections.
+func hostFSAccess(cfgs []connectionConfig, hasExtensions bool) filter.HostFSAccess {
+	if len(cfgs) == 0 {
+		return filter.HostFSNone
 	}
+	if hasExtensions {
+		// An extension can serve a connection in its own way.
+		return filter.HostFSReadWrite
+	}
+	access := filter.HostFSReadOnly
+	for _, cfg := range cfgs {
+		// The lisafs server rejects an RPC that changes a file on a
+		// read-only connection.
+		if cfg.readonly {
+			continue
+		}
+		if cfg.devGofer {
+			return filter.HostFSReadWrite
+		}
+		// The lisafs server makes, renames and removes files only in a
+		// directory, and it opens the parent directory of a symlink to
+		// change its timestamps. ResolveMounts resolves symlinks and
+		// sets nonDir only when the target exists and is not a
+		// directory.
+		if !cfg.nonDir {
+			return filter.HostFSReadWrite
+		}
+		access = filter.HostFSReadWriteExistingFiles
+	}
+	return access
+}
+
+// goferFilterAccess returns the host filesystem seccomp level and whether
+// host UDS creation syscalls are needed for the gofer's connections.
+func goferFilterAccess(directFS, allowUDSCreate, hasExtensions bool, cfgs []connectionConfig) (filter.HostFSAccess, bool) {
+	lisafsCfgs := cfgs
+	if directFS {
+		lisafsCfgs = nil
+		for _, cfg := range cfgs {
+			if cfg.suppressDirectFS {
+				lisafsCfgs = append(lisafsCfgs, cfg)
+			}
+		}
+	}
+	hostFS := hostFSAccess(lisafsCfgs, hasExtensions)
+	udsCreate := allowUDSCreate
+	if udsCreate {
+		// BindAt requires a writable directory. Under directfs, the Sentry
+		// still delegates BindAt to the gofer on any writable connection, so
+		// inspect all connections rather than only lisafsCfgs.
+		udsHostFS := hostFS
+		if directFS {
+			udsHostFS = hostFSAccess(cfgs, hasExtensions)
+		}
+		if udsHostFS < filter.HostFSReadWrite {
+			udsCreate = false
+		}
+	}
+	return hostFS, udsCreate
+}
+
+// rejectDirOrSymlinkRoot reports whether connection cfg must reject a
+// directory or symlink mount root at Mount time to prevent a TOCTOU mismatch
+// with the gofer's narrowed seccomp filter.
+func rejectDirOrSymlinkRoot(cfg connectionConfig, directFS bool, hostFS filter.HostFSAccess, udsCreateNarrowed bool) bool {
+	if cfg.readonly || cfg.devGofer {
+		return false
+	}
+	return ((!directFS || cfg.suppressDirectFS) && hostFS < filter.HostFSReadWrite) || udsCreateNarrowed
+}
+
+// connectionConfigs returns the configuration of each lisafs connection of
+// the gofer. root is the path of the root mount before the gofer changed its
+// root directory.
+func (g *Gofer) connectionConfigs(spec *specs.Spec, root string) []connectionConfig {
 	cfgs := make([]connectionConfig, 0, len(spec.Mounts)+1)
 
 	ioFDs := g.ioFDs
@@ -348,9 +506,10 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, root string, ruid i
 	if rootfsConf.ShouldUseLisafs() {
 		// Start with root mount, then add any other additional mount as needed.
 		cfgs = append(cfgs, connectionConfig{
-			sock:      sandboxsetup.NewSocket(ioFDs[0]),
-			mountPath: "/", // fsgofer process is always chroot()ed. So serve root.
-			readonly:  spec.Root.Readonly || rootfsConf.ShouldUseOverlayfs(),
+			ioFD:             ioFDs[0],
+			mountPath:        "/", // fsgofer process is always chroot()ed. So serve root.
+			readonly:         (spec.Root != nil && spec.Root.Readonly) || rootfsConf.ShouldUseOverlayfs(),
+			suppressDirectFS: rootfsConf.SuppressDirectFS,
 		})
 		log.Infof("Serving %q mapped to %q on FD %d (ro: %t)", "/", root, ioFDs[0], cfgs[0].readonly)
 		ioFDs = ioFDs[1:]
@@ -378,10 +537,12 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, root string, ruid i
 		ioFDs = ioFDs[1:]
 		readonly := specutils.IsReadonlyMount(m.Options) || mountConf.ShouldUseOverlayfs()
 		cfgs = append(cfgs, connectionConfig{
-			sock:      sandboxsetup.NewSocket(ioFD),
-			mountPath: m.Destination,
-			readonly:  readonly,
-			mount:     m,
+			ioFD:             ioFD,
+			mountPath:        m.Destination,
+			readonly:         readonly,
+			nonDir:           mountConf.NonDir,
+			suppressDirectFS: mountConf.SuppressDirectFS,
+			mount:            m,
 		})
 		log.Infof("Serving %q mapped on FD %d (ro: %t)", m.Destination, ioFD, readonly)
 	}
@@ -392,30 +553,50 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, root string, ruid i
 
 	if g.devIoFD >= 0 {
 		cfgs = append(cfgs, connectionConfig{
-			sock:      sandboxsetup.NewSocket(g.devIoFD),
+			ioFD:      g.devIoFD,
 			mountPath: "/dev",
+			devGofer:  true,
 		})
 		log.Infof("Serving /dev mapped on FD %d (ro: false)", g.devIoFD)
 	}
+	return cfgs
+}
 
+// serve serves the given lisafs connections until all of them are closed.
+func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, cfgs []connectionConfig, hostFS filter.HostFSAccess, udsCreateNarrowed bool, ruid int, euid int, rgid int, egid int, groups []int, canSetGroups bool) subcommands.ExitStatus {
 	// These are global fsgofer configurations.
 	fsgoferConf := &fsgofer.Config{
 		HostUDS:            conf.GetHostUDS(),
 		HostFifo:           conf.HostFifo,
+		CharDevicePolicy:   conf.CharacterDevicePolicy,
+		InodeNumbers:       conf.InodeNumbers,
 		DonateMountPointFD: conf.DirectFS,
 		RUID:               ruid,
 		EUID:               euid,
 		RGID:               rgid,
 		EGID:               egid,
+		Groups:             groups,
+		CanSetGroups:       canSetGroups,
 	}
+	narrowFsgoferConf := *fsgoferConf
+	narrowFsgoferConf.RejectDirOrSymlinkRoot = true
+	// The dev gofer connection exists to open host device files on behalf of
+	// the sentry's device proxies (e.g. nvproxy), which mediate all
+	// application I/O on the resulting FDs. --character-device-policy governs
+	// devices that the sandboxed application could open directly through a
+	// gofer mount, not this connection, so character device opens are always
+	// allowed here.
+	devGoferConf := *fsgoferConf
+	devGoferConf.DeviceGofer = true
+	devGoferConf.CharDevicePolicy = config.CharDevPassthrough
 
 	// Create the server and start connections.
 	server := lisafs.NewServer()
 	for _, cfg := range cfgs {
 		var connImpl lisafs.ConnectionImpl
 		var connOpts lisafs.ConnectionOpts
-		// /dev is always served by the stock fsgofer.
-		if cfg.mountPath != "/dev" {
+		// The dev gofer connection is always served by the stock fsgofer.
+		if !cfg.devGofer {
 			for _, e := range extension.Registered() {
 				impl, opts, err := e.TryHandleMount(spec, cfg.mount, cfg.mountPath, cfg.readonly)
 				if err != nil {
@@ -424,18 +605,25 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, root string, ruid i
 				if impl != nil {
 					connImpl = impl
 					connOpts = opts
-					log.Infof("Serving %q via extension %s on FD %d", cfg.mountPath, e.Name(), cfg.sock.FD())
+					log.Infof("Serving %q via extension %s on FD %d", cfg.mountPath, e.Name(), cfg.ioFD)
 					break
 				}
 			}
 		}
 		if connImpl == nil {
-			connImpl = fsgofer.NewConnectionImpl(fsgoferConf)
+			connConf := fsgoferConf
+			if cfg.devGofer {
+				connConf = &devGoferConf
+			} else if rejectDirOrSymlinkRoot(cfg, conf.DirectFS, hostFS, udsCreateNarrowed) {
+				connConf = &narrowFsgoferConf
+			}
+			connImpl = fsgofer.NewConnectionImpl(connConf)
 			connOpts = fsgofer.ConnectionOpts(cfg.readonly)
 		}
-		conn, err := server.CreateConnection(cfg.sock, cfg.mountPath, connOpts, connImpl)
+		sock := sandboxsetup.NewSocket(cfg.ioFD)
+		conn, err := server.CreateConnection(sock, cfg.mountPath, connOpts, connImpl)
 		if err != nil {
-			util.Fatalf("starting connection on FD %d for gofer mount failed: %v", cfg.sock.FD(), err)
+			util.Fatalf("starting connection on FD %d for gofer mount failed: %v", cfg.ioFD, err)
 		}
 		server.StartConnection(conn)
 	}
@@ -446,33 +634,6 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, root string, ruid i
 		g.stopProfiling()
 	}
 	return subcommands.ExitSuccess
-}
-
-// lisafsNeededForDirectFSSuppression returns true if this gofer serves a mount
-// that suppresses directfs and therefore still needs LisaFS syscalls.
-func lisafsNeededForDirectFSSuppression(spec *specs.Spec, mountHints *boot.PodMountHints, rootfsHint *boot.RootfsHint, mountConfs []specutils.GoferMountConf) bool {
-	if len(mountConfs) > 0 && mountConfs[0].ShouldUseLisafs() &&
-		rootfsHint != nil && rootfsHint.SuppressDirectFS {
-		return true
-	}
-	if mountHints == nil {
-		return false
-	}
-	mountIdx := 1 // First mount config is the root.
-	for _, m := range spec.Mounts {
-		if !specutils.HasMountConfig(m) {
-			continue
-		}
-		mountConf := mountConfs[mountIdx]
-		mountIdx++
-		if !mountConf.ShouldUseLisafs() {
-			continue
-		}
-		if hint := mountHints.FindMount(m.Source); hint != nil && hint.SuppressDirectFS {
-			return true
-		}
-	}
-	return false
 }
 
 // makeRPCMountOpener returns a MountOpener that opens mount sources via the
@@ -493,7 +654,7 @@ func makeRPCMountOpener(goferToHostRPC *urpc.Client) sandboxsetup.MountOpener {
 
 // setFlags sets sync FD flags on the given FlagSet.
 func (g *goferSyncFDs) setFlags(f *flag.FlagSet) {
-	f.IntVar(&g.chrootFD, "sync-chroot-fd", -1, "file descriptor that the gofer waits on until container filesystem setup is done")
+	f.IntVar(&g.chrootFD, "sync-chroot-fd", -1, "socket on which the gofer waits for filestore setup and signals rootfs readiness for the NVIDIA hook")
 	f.IntVar(&g.usernsFD, "sync-userns-fd", -1, "file descriptor the gofer waits on until userns mappings are set up")
 	f.IntVar(&g.procMountFD, "proc-mount-sync-fd", -1, "file descriptor that the gofer writes to when /proc isn't needed anymore and can be unmounted")
 }
@@ -508,20 +669,32 @@ func (g *goferSyncFDs) flags() map[string]string {
 	}
 }
 
-// spawnProcMounter executes the /proc unmounter process.
-// It returns a function to wait on the proc unmounter process, which
-// should be called (via defer) in case of errors in order to clean up the
-// unmounter process properly.
-// When procfs is no longer needed, `unmountProcfs` should be called.
-func (g *goferSyncFDs) spawnProcUnmounter() func() {
+// openProcUmounter opens the /proc unmounter sidecar binary with O_PATH,
+// which is sufficient to exec it.
+func openProcUmounter() *os.File {
+	b := &gvisorbinaries.ProcUmounter
+	p, err := b.Path()
+	if err != nil {
+		util.Fatalf("sidecar %q not usable: %v", b.Name, err)
+	}
+	f, err := os.OpenFile(p, unix.O_PATH, 0)
+	if err != nil {
+		util.Fatalf("cannot open %q: %v", p, err)
+	}
+	return f
+}
+
+// spawnProcUnmounter executes the /proc unmounter process from the binary
+// `umounter`, for gofers that will re-exec and would lose the capability to
+// umount /proc on their own.
+// It returns a function to clean up the unmounter process, which
+// should be called (via defer) in case of errors.
+func (g *goferSyncFDs) spawnProcUnmounter(umounter *os.File) func() {
 	if g.procMountFD != -1 {
 		util.Fatalf("procMountFD is set")
 	}
-	// /proc is umounted from a forked process, because the
-	// current one may re-execute itself without capabilities.
-	cmd, w := sandboxsetup.ExecProcUmounter()
-	// Clear FD_CLOEXEC. This process may be re-executed. procMountFD
-	// should remain open.
+	cmd, w := sandboxsetup.ExecProcUmounter(umounter)
+	// Clear FD_CLOEXEC so procMountFD survives re-exec.
 	if _, _, errno := unix.RawSyscall(unix.SYS_FCNTL, w.Fd(), unix.F_SETFD, 0); errno != 0 {
 		util.Fatalf("error clearing CLOEXEC: %v", errno)
 	}
@@ -534,7 +707,7 @@ func (g *goferSyncFDs) spawnProcUnmounter() func() {
 }
 
 // unmountProcfs signals the proc unmounter process that procfs is no longer
-// needed.
+// needed. No-op when no unmounter process was spawned.
 func (g *goferSyncFDs) unmountProcfs() {
 	if g.procMountFD < 0 {
 		return
@@ -553,40 +726,27 @@ func (g *goferSyncFDs) syncUsernsForRootless(uid, gid uint32) {
 	if g.usernsFD < 0 {
 		return
 	}
-	syncUsernsForRootless(g.usernsFD, uid, gid)
+	sandboxsetup.SyncUsernsForRootless(g.usernsFD, uid, gid)
 	g.usernsFD = -1
 }
 
-// syncUsernsForRootless waits on usernsFD to be closed and then sets
-// UID/GID to uid/gid. Note that this function calls runtime.LockOSThread().
-//
-// Postcondition: All callers must re-exec themselves after this returns.
-func syncUsernsForRootless(fd int, uid uint32, gid uint32) {
-	if err := sandboxsetup.WaitForFD(fd, "userns sync FD"); err != nil {
-		util.Fatalf("failed to sync on userns FD: %v", err)
-	}
-
-	// SETUID changes UID on the current system thread, so we have
-	// to re-execute current binary.
-	runtime.LockOSThread()
-	if _, _, errno := unix.RawSyscall(unix.SYS_SETUID, uintptr(uid), 0, 0); errno != 0 {
-		util.Fatalf("failed to set UID: %v", errno)
-	}
-	if _, _, errno := unix.RawSyscall(unix.SYS_SETGID, uintptr(gid), 0, 0); errno != 0 {
-		util.Fatalf("failed to set GID: %v", errno)
-	}
-}
-
-// syncChroot waits on chrootFD to be closed.
-// Used for synchronization during container filesystem setup which is done
-// from the non-gofer process.
-// This function is a no-op if chrootFD is -1.
-func (g *goferSyncFDs) syncChroot() {
+// syncChroot signals when the rootfs is ready for the NVIDIA toolkit, if
+// requested, and waits for runsc to finish opening the filestores.
+func (g *goferSyncFDs) syncChroot(gpuHook bool) error {
 	if g.chrootFD < 0 {
-		return
+		return nil
 	}
-	if err := sandboxsetup.WaitForFD(g.chrootFD, "chroot sync FD"); err != nil {
-		util.Fatalf("failed to sync on chroot FD: %v", err)
-	}
+	f := os.NewFile(uintptr(g.chrootFD), "chroot sync FD")
+	defer f.Close()
 	g.chrootFD = -1
+	var msg [1]byte
+	if gpuHook {
+		if _, err := f.Write(msg[:]); err != nil {
+			return fmt.Errorf("signaling gofer rootfs readiness: %w", err)
+		}
+	}
+	if _, err := io.ReadFull(f, msg[:]); err != nil {
+		return fmt.Errorf("waiting for runsc to finish filesystem setup: %w", err)
+	}
+	return nil
 }

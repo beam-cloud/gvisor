@@ -17,6 +17,7 @@ package cgroupfs
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -143,7 +144,7 @@ type controller interface {
 
 	// Charge charges a controller for a particular resource. The implementation
 	// should panic if passed a resource type they do not control.
-	Charge(t *kernel.Task, d *kernfs.Dentry, res kernel.CgroupResourceType, value int64) error
+	Charge(t *kernel.Task, res kernel.CgroupResourceType, value int64) error
 }
 
 // cgroupInode implements kernel.CgroupImpl and kernfs.Inode.
@@ -329,11 +330,11 @@ func (c *cgroupInode) CgroupFromControlFileFD(fd *vfs.FileDescription) kernel.Cg
 // matching controller is present in this directory, the call silently
 // succeeds. The caller should call Charge on all hierarchies to ensure any
 // matching controller across the entire system is charged.
-func (c *cgroupInode) Charge(t *kernel.Task, d *kernfs.Dentry, ctlType kernel.CgroupControllerType, res kernel.CgroupResourceType, value int64) error {
+func (c *cgroupInode) Charge(t *kernel.Task, ctlType kernel.CgroupControllerType, res kernel.CgroupResourceType, value int64) error {
 	c.fs.tasksMu.RLock()
 	defer c.fs.tasksMu.RUnlock()
 	if ctl, ok := c.controllers[ctlType]; ok {
-		return ctl.Charge(t, d, res, value)
+		return ctl.Charge(t, res, value)
 	}
 	return nil
 }
@@ -442,6 +443,9 @@ func (d *cgroupProcsData) Write(ctx context.Context, fd *vfs.FileDescription, sr
 	if err != nil {
 		return n, err
 	}
+	if tgid < 0 || tgid > math.MaxInt32 {
+		return 0, linuxerr.EINVAL
+	}
 
 	t := kernel.TaskFromContext(ctx)
 	currPidns := t.ThreadGroup().PIDNamespace()
@@ -490,6 +494,9 @@ func (d *tasksData) Write(ctx context.Context, fd *vfs.FileDescription, src user
 	if err != nil {
 		return n, err
 	}
+	if tid < 0 || tid > math.MaxInt32 {
+		return 0, linuxerr.EINVAL
+	}
 
 	t := kernel.TaskFromContext(ctx)
 	currPidns := t.ThreadGroup().PIDNamespace()
@@ -534,7 +541,7 @@ func parseInt64FromString(ctx context.Context, src usermem.IOSequence) (val, len
 func copyScratchBufferFromContext(ctx context.Context, size int) []byte {
 	t := kernel.TaskFromContext(ctx)
 	if t != nil {
-		return t.CopyScratchBuffer(hostarch.PageSize)
+		return t.CopyScratchBuffer(int(hostarch.PageSize))
 	}
 	// Not on task context.
 	return make([]byte, hostarch.PageSize)
@@ -567,6 +574,6 @@ func (*controllerStateless) AbortMigrate(t *kernel.Task, src controller) {}
 type controllerNoResource struct{}
 
 // Charge implements controller.Charge.
-func (*controllerNoResource) Charge(t *kernel.Task, d *kernfs.Dentry, res kernel.CgroupResourceType, value int64) error {
+func (*controllerNoResource) Charge(_ *kernel.Task, res kernel.CgroupResourceType, value int64) error {
 	panic(fmt.Sprintf("cgroupfs: Attempted to charge a controller with unknown resource %v for value %v", res, value))
 }

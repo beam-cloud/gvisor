@@ -14,6 +14,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/capability.h>
 #include <linux/sched.h>
 #include <sched.h>
 #include <signal.h>
@@ -29,6 +30,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <ios>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -39,6 +42,7 @@
 #include "test/util/logging.h"
 #include "test/util/memory_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
 
@@ -466,7 +470,9 @@ TEST(CloneTest, NewUserMountNamespace) {
       << "status = " << status;
 }
 
-// Clone with CLONE_SETTLS and a non-canonical TLS address is rejected.
+#if defined(__x86_64__)
+// Clone with CLONE_SETTLS and a non-canonical TLS address is rejected only on
+// x86-64 due to canonical address checks.
 TEST(CloneTest, NonCanonicalTLS) {
   constexpr uintptr_t kNonCanonical = 1ull << 63;
 
@@ -478,21 +484,11 @@ TEST(CloneTest, NonCanonicalTLS) {
   // long clone(unsigned long flags, void *stack,
   //            int *parent_tid, int *child_tid,
   //            unsigned long tls);
-  //
-  // While on arm64, the order of the last two arguments is reversed:
-  // long clone(unsigned long flags, void *stack,
-  //            int *parent_tid, unsigned long tls,
-  //            int *child_tid);
-#if defined(__x86_64__)
   EXPECT_THAT(syscall(__NR_clone, SIGCHLD | CLONE_SETTLS, &stack, nullptr,
                       nullptr, kNonCanonical),
               SyscallFailsWithErrno(EPERM));
-#elif defined(__aarch64__) || defined(__riscv)
-  EXPECT_THAT(syscall(__NR_clone, SIGCHLD | CLONE_SETTLS, &stack, nullptr,
-                      kNonCanonical, nullptr),
-              SyscallFailsWithErrno(EPERM));
-#endif
 }
+#endif
 
 #ifndef SYS_clone3
 #define SYS_clone3 435
@@ -727,6 +723,54 @@ TEST(CloneTest, Clone3ClearSighandIncompatible) {
   ca.flags = CLONE_CLEAR_SIGHAND | CLONE_SIGHAND | CLONE_VM;
   ca.exit_signal = SIGCHLD;
   EXPECT_THAT(clone3(&ca, sizeof(ca)), SyscallFailsWithErrno(EINVAL));
+}
+
+// CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWNET, CLONE_NEWUTS and CLONE_NEWIPC
+// require CAP_SYS_ADMIN in the caller's user namespace.
+TEST(CloneTest, Clone3NewNamespaceWithoutCapSysAdmin) {
+  AutoCapability cap(CAP_SYS_ADMIN, false);
+  for (uint64_t flag :
+       {CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWNET, CLONE_NEWUTS, CLONE_NEWIPC}) {
+    clone_args ca = {};
+    ca.flags = flag;
+    ca.exit_signal = SIGCHLD;
+    int ret = clone3(&ca, sizeof(ca));
+    if (ret == 0) {
+      _exit(0);
+    }
+    int err = errno;
+    if (ret > 0) {
+      waitpid(ret, nullptr, 0);
+    }
+    EXPECT_EQ(ret, -1) << "flag = " << std::hex << flag;
+    EXPECT_EQ(err, EPERM) << "flag = " << std::hex << flag;
+  }
+}
+
+// With CLONE_NEWUSER, the new user namespace is created first and the child
+// has CAP_SYS_ADMIN in it, so the caller does not need CAP_SYS_ADMIN for the
+// other CLONE_NEW* flags.
+TEST(CloneTest, Clone3NewUserAndNewNamespaceWithoutCapSysAdmin) {
+  AutoCapability cap(CAP_SYS_ADMIN, false);
+  if (!ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace())) {
+    GTEST_SKIP() << "Cannot create a user namespace without CAP_SYS_ADMIN";
+  }
+  for (uint64_t flag : {CLONE_NEWNS, CLONE_NEWPID}) {
+    clone_args ca = {};
+    ca.flags = CLONE_NEWUSER | flag;
+    ca.exit_signal = SIGCHLD;
+    int child_pid;
+    ASSERT_THAT(child_pid = clone3(&ca, sizeof(ca)), SyscallSucceeds())
+        << "flag = " << std::hex << flag;
+    if (child_pid == 0) {
+      _exit(0);
+    }
+    int status;
+    ASSERT_THAT(waitpid(child_pid, &status, 0),
+                SyscallSucceedsWithValue(child_pid));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        << "status = " << status;
+  }
 }
 
 }  // namespace

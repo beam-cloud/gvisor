@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -9,11 +9,13 @@ go_library(
     name = "testutil",
     testonly = 1,
     srcs = [
+        "perf.go",
         "sh.go",
         "testutil.go",
         "testutil_runfiles.go",
         "tree.go",
     ],
+    importpath = "gvisor.dev/gvisor/pkg/test/testutil",
     visibility = ["//:sandbox"],
     deps = [
         "//pkg/rand",
@@ -24,6 +26,20 @@ go_library(
         "@com_github_cenkalti_backoff//:go_default_library",
         "@com_github_creack_pty//:go_default_library",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
+)
+
+go_test(
+    name = "testutil_test",
+    size = "small",
+    srcs = [
+        "perf_test.go",
+        "testutil_test.go",
+    ],
+    embed = [":testutil"],
+    deps = [
+        "//pkg/sync",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

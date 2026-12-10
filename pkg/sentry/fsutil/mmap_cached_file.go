@@ -62,28 +62,64 @@ type MmapCachedFile struct {
 	// mappings maps chunk start offsets to mappings of those chunks.
 	// +checklocks:mapsMu
 	mappings map[uint64]mapping `state:"nosave"`
+
+	// oldMappings holds superseded chunk mappings until the chunk's reference
+	// count reaches zero, preserving address validity for previously returned
+	// internal mappings.
+	//
+	// Chunk reference counts include references held by application mappings
+	// (see AddMapping), so an old mapping can stay in oldMappings for as long
+	// as the application maps the chunk, even if no internal user holds its
+	// address. Each old mapping uses chunkSize() bytes of sentry address
+	// space and one host VMA, and holds a reference on the file description
+	// that it maps. The number of old mappings for a chunk is bounded:
+	// forEachMappingBlockLocked adds at most one when it makes the chunk's
+	// mapping writable, and RegenerateMappings adds one for each call, which
+	// only occurs when the mapped file description changes.
+	//
+	// +checklocks:mapsMu
+	oldMappings map[uint64]oldMapping `state:"nosave"`
 }
 
-const (
-	// TODO: In addition to compounding the repeated remapping problem
-	// described in MmapCachedFile.DecRef, this small chunk size may contribute
-	// to host VMA exhaustion. Consider increasing chunkShift. (But note that
-	// larger values of chunkShift increase the speed with which applications
-	// can consume sentry's address space, since only one byte per chunk needs
-	// to be touched to cause the whole chunk to be mapped.)
-	chunkShift = hostarch.HugePageShift
-	chunkSize  = 1 << chunkShift
-	chunkMask  = chunkSize - 1
-)
+// chunkShift returns the binary log of the chunk size, which is the huge page
+// size. It is not a constant since the huge page size is only known at runtime
+// on some architectures.
+//
+// TODO: In addition to compounding the repeated remapping problem
+// described in MmapCachedFile.DecRef, this small chunk size may contribute
+// to host VMA exhaustion. Consider increasing chunkShift. (But note that
+// larger values of chunkShift increase the speed with which applications
+// can consume sentry's address space, since only one byte per chunk needs
+// to be touched to cause the whole chunk to be mapped.)
+func chunkShift() uint {
+	return hostarch.HugePageShift
+}
+
+// chunkSize returns the size of a chunk.
+func chunkSize() uint64 {
+	return 1 << chunkShift()
+}
+
+// chunkMask returns chunkSize() - 1.
+func chunkMask() uint64 {
+	return chunkSize() - 1
+}
 
 func pagesInChunk(fr memmap.FileRange, chunkStart uint64) int64 {
-	return int64(fr.Intersect(memmap.FileRange{chunkStart, chunkStart + chunkSize}).Length() / hostarch.PageSize)
+	return int64(fr.Intersect(memmap.FileRange{Start: chunkStart, End: chunkStart + chunkSize()}).Length() >> hostarch.PageShift)
 }
 
 // +stateify savable
 type mapping struct {
 	addr     uintptr
 	writable bool
+}
+
+// oldMapping stores superseded chunk mapping addresses. The first address is
+// stored inline in addr, and additional addresses are appended to more.
+type oldMapping struct {
+	addr uintptr
+	more []uintptr
 }
 
 // SetFD implements MmapFile.SetFD.
@@ -149,7 +185,7 @@ func (f *MmapCachedFile) incRefUnaccounted(fr memmap.FileRange) {
 	if f.refs == nil {
 		f.refs = make(map[uint64]int64)
 	}
-	chunkStart := fr.Start &^ chunkMask
+	chunkStart := fr.Start &^ chunkMask()
 	for {
 		refs := f.refs[chunkStart]
 		pgs := pagesInChunk(fr, chunkStart)
@@ -158,7 +194,7 @@ func (f *MmapCachedFile) incRefUnaccounted(fr memmap.FileRange) {
 			panic(fmt.Sprintf("fsutil.MmapCachedFile.IncRef(%v): adding %d page references to chunk %#x, which has %d page references", fr, pgs, chunkStart, refs))
 		}
 		f.refs[chunkStart] = refs + pgs
-		chunkStart += chunkSize
+		chunkStart += chunkSize()
 		if chunkStart >= fr.End || chunkStart == 0 {
 			break
 		}
@@ -189,7 +225,7 @@ func (f *MmapCachedFile) RemoveMapping(ar hostarch.AddrRange, offset uint64) {
 //
 // +checklocks:f.refsMu
 func (f *MmapCachedFile) decRefUnaccounted(fr memmap.FileRange) {
-	chunkStart := fr.Start &^ chunkMask
+	chunkStart := fr.Start &^ chunkMask()
 	for {
 		refs := f.refs[chunkStart]
 		pgs := pagesInChunk(fr, chunkStart)
@@ -211,7 +247,7 @@ func (f *MmapCachedFile) decRefUnaccounted(fr memmap.FileRange) {
 		case refs < pgs:
 			panic(fmt.Sprintf("fsutil.MmapCachedFile.DecRef(%v): removing %d page references from chunk %#x, which has %d page references", fr, pgs, chunkStart, refs))
 		}
-		chunkStart += chunkSize
+		chunkStart += chunkSize()
 		if chunkStart >= fr.End || chunkStart == 0 {
 			break
 		}
@@ -221,22 +257,60 @@ func (f *MmapCachedFile) decRefUnaccounted(fr memmap.FileRange) {
 	}
 }
 
+// unmapAndRemove unmaps m and all old mappings of the chunk at chunkStart,
+// and removes them from f.mappings and f.oldMappings.
+//
 // Preconditions:
 //   - f.mappings[chunkStart] == m.
 //
 // +checklocks:f.mapsMu
 func (f *MmapCachedFile) unmapAndRemove(chunkStart uint64, m mapping) {
-	if _, _, errno := unix.Syscall(unix.SYS_MUNMAP, m.addr, chunkSize, 0); errno != 0 {
-		// This leaks address space and is unexpected, but is otherwise
-		// harmless, so complain but don't panic.
-		log.Warningf("fsutil.MmapCachedFile: failed to unmap mapping %#x for chunk %#x: %v", m.addr, chunkStart, errno)
+	unmapCachedMapping(chunkStart, m.addr)
+	if len(f.oldMappings) != 0 {
+		if om, ok := f.oldMappings[chunkStart]; ok {
+			unmapCachedMapping(chunkStart, om.addr)
+			for _, addr := range om.more {
+				unmapCachedMapping(chunkStart, addr)
+			}
+			delete(f.oldMappings, chunkStart)
+			if len(f.oldMappings) == 0 {
+				f.oldMappings = nil
+			}
+		}
 	}
 	delete(f.mappings, chunkStart)
 }
 
+// unmapCachedMapping unmaps the mapping of the chunk at chunkStart that starts
+// at addr.
+func unmapCachedMapping(chunkStart uint64, addr uintptr) {
+	if _, _, errno := unix.Syscall(unix.SYS_MUNMAP, addr, uintptr(chunkSize()), 0); errno != 0 {
+		// This leaks address space and is unexpected, but is otherwise
+		// harmless, so complain but don't panic.
+		log.Warningf("fsutil.MmapCachedFile: failed to unmap mapping %#x for chunk %#x: %v", addr, chunkStart, errno)
+	}
+}
+
+// retainOldMappingLocked adds addr, a superseded mapping of the chunk at
+// chunkStart, to f.oldMappings. The mapping stays valid until the chunk's
+// reference count reaches zero.
+//
+// +checklocks:f.mapsMu
+func (f *MmapCachedFile) retainOldMappingLocked(chunkStart uint64, addr uintptr) {
+	if f.oldMappings == nil {
+		f.oldMappings = make(map[uint64]oldMapping)
+	}
+	if om, ok := f.oldMappings[chunkStart]; ok {
+		om.more = append(om.more, addr)
+		f.oldMappings[chunkStart] = om
+		return
+	}
+	f.oldMappings[chunkStart] = oldMapping{addr: addr}
+}
+
 // MapInternal implements memmap.File.MapInternal.
 func (f *MmapCachedFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
-	chunks := ((fr.End + chunkMask) >> chunkShift) - (fr.Start >> chunkShift)
+	chunks := ((fr.End + chunkMask()) >> chunkShift()) - (fr.Start >> chunkShift())
 	f.mapsMu.Lock()
 	defer f.mapsMu.Unlock()
 	if chunks == 1 {
@@ -264,7 +338,7 @@ func (f *MmapCachedFile) forEachMappingBlockLocked(fr memmap.FileRange, write bo
 	if write {
 		prot |= unix.PROT_WRITE
 	}
-	chunkStart := fr.Start &^ chunkMask
+	chunkStart := fr.Start &^ chunkMask()
 	if f.mappings == nil {
 		f.mappings = make(map[uint64]mapping)
 	}
@@ -274,7 +348,7 @@ func (f *MmapCachedFile) forEachMappingBlockLocked(fr memmap.FileRange, write bo
 			addr, _, errno := unix.Syscall6(
 				unix.SYS_MMAP,
 				0,
-				chunkSize,
+				uintptr(chunkSize()),
 				uintptr(prot),
 				unix.MAP_SHARED,
 				uintptr(fd),
@@ -285,30 +359,49 @@ func (f *MmapCachedFile) forEachMappingBlockLocked(fr memmap.FileRange, write bo
 			m = mapping{addr, write}
 			f.mappings[chunkStart] = m
 		} else if write && !m.writable {
-			addr, _, errno := unix.Syscall6(
-				unix.SYS_MMAP,
+			// Upgrade permissions in place with mprotect when the existing VMA
+			// has VM_MAYWRITE. Unlike mmap with MAP_FIXED, mprotect does not
+			// unmap m.addr if it fails.
+			_, _, errno := unix.Syscall(
+				unix.SYS_MPROTECT,
 				m.addr,
-				chunkSize,
-				uintptr(prot),
-				unix.MAP_SHARED|unix.MAP_FIXED,
-				uintptr(fd),
-				uintptr(chunkStart))
+				uintptr(chunkSize()),
+				uintptr(prot))
+			if errno == unix.EACCES {
+				// m.addr may have been mapped from a read-only file description
+				// before f.fd was replaced via dup3, leaving the VMA without
+				// VM_MAYWRITE. Allocate a new writable mapping without
+				// MAP_FIXED and keep m.addr valid until all references drop.
+				var addr uintptr
+				addr, _, errno = unix.Syscall6(
+					unix.SYS_MMAP,
+					0,
+					uintptr(chunkSize()),
+					uintptr(prot),
+					unix.MAP_SHARED,
+					uintptr(fd),
+					uintptr(chunkStart))
+				if errno == 0 {
+					f.retainOldMappingLocked(chunkStart, m.addr)
+					m.addr = addr
+				}
+			}
 			if errno != 0 {
 				return errno
 			}
-			m = mapping{addr, write}
+			m.writable = true
 			f.mappings[chunkStart] = m
 		}
 		var startOff uint64
 		if chunkStart < fr.Start {
 			startOff = fr.Start - chunkStart
 		}
-		endOff := uint64(chunkSize)
-		if chunkStart+chunkSize > fr.End {
+		endOff := chunkSize()
+		if chunkStart+chunkSize() > fr.End {
 			endOff = fr.End - chunkStart
 		}
-		fn(unsafeBlockFromMapping(m.addr, chunkSize).TakeFirst64(endOff).DropFirst64(startOff))
-		chunkStart += chunkSize
+		fn(unsafeBlockFromMapping(m.addr, int(chunkSize())).TakeFirst64(endOff).DropFirst64(startOff))
+		chunkStart += chunkSize()
 		if chunkStart >= fr.End || chunkStart == 0 {
 			break
 		}
@@ -316,39 +409,75 @@ func (f *MmapCachedFile) forEachMappingBlockLocked(fr memmap.FileRange, write bo
 	return nil
 }
 
-// RegenerateMappings must be called when the file description mapped by f
-// changes, to replace existing mappings of the previous file description.
+// RegenerateMappings stages replacement mappings from newFD while holding
+// f.mapsMu, invokes replaceFD to replace the underlying file descriptor, and
+// publishes the staged mappings if both succeed.
+//
+// RegenerateMappings does not change previously returned internal mappings.
+// They remain valid until their page references are released, but they
+// continue to map the previous file description. If the previous and new file
+// descriptions are not coherent, callers must invalidate cached internal
+// mappings (for example, by invalidating memmap translations) to make users
+// switch to the new file description.
+//
+// RegenerateMappings creates all new mappings before it replaces the existing
+// ones, so it temporarily uses twice the address space and host VMAs. If
+// staging or replaceFD fails, staged mappings are unmapped and f's mappings
+// remain unchanged on the previous file description.
 //
 // Preconditions:
 //   - f.MappableRelease() is not called concurrently with, or before,
 //     f.RegenerateMappings().
-func (f *MmapCachedFile) RegenerateMappings() error {
-	fd := f.fd.Load()
-	if fd < 0 {
-		// No previous call to f.MapInternal() can have succeeded.
-		return nil
+//   - newFD refers to the replacement host file description.
+//   - replaceFD != nil.
+func (f *MmapCachedFile) RegenerateMappings(newFD int, replaceFD func() error) error {
+	if newFD < 0 {
+		return unix.EBADF
 	}
 
 	f.mapsMu.Lock()
 	defer f.mapsMu.Unlock()
 
+	if f.fd.Load() < 0 || len(f.mappings) == 0 {
+		return replaceFD()
+	}
+
+	newMappings := make(map[uint64]mapping, len(f.mappings))
+	unmapStaged := func() {
+		for start, nm := range newMappings {
+			unmapCachedMapping(start, nm.addr)
+		}
+	}
 	for chunkStart, m := range f.mappings {
 		prot := unix.PROT_READ
 		if m.writable {
 			prot |= unix.PROT_WRITE
 		}
-		_, _, errno := unix.Syscall6(
+		addr, _, errno := unix.Syscall6(
 			unix.SYS_MMAP,
-			m.addr,
-			chunkSize,
+			0,
+			uintptr(chunkSize()),
 			uintptr(prot),
-			unix.MAP_SHARED|unix.MAP_FIXED,
-			uintptr(fd),
+			unix.MAP_SHARED,
+			uintptr(newFD),
 			uintptr(chunkStart))
 		if errno != 0 {
+			unmapStaged()
 			return errno
 		}
+		newMappings[chunkStart] = mapping{addr, m.writable}
 	}
+	if err := replaceFD(); err != nil {
+		unmapStaged()
+		return err
+	}
+	if f.oldMappings == nil {
+		f.oldMappings = make(map[uint64]oldMapping, len(f.mappings))
+	}
+	for chunkStart, m := range f.mappings {
+		f.retainOldMappingLocked(chunkStart, m.addr)
+	}
+	f.mappings = newMappings
 	return nil
 }
 

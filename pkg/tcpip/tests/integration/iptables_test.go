@@ -18,9 +18,12 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checker"
@@ -64,10 +67,10 @@ const (
 )
 
 var (
-	srcAddrV4 = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x01"))
-	dstAddrV4 = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x02"))
-	srcAddrV6 = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"))
-	dstAddrV6 = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02"))
+	srcAddrV4 = netip.AddrFrom4([4]byte{10, 0, 0, 1})
+	dstAddrV4 = netip.AddrFrom4([4]byte{10, 0, 0, 2})
+	srcAddrV6 = netip.MustParseAddr("a00::1")
+	dstAddrV6 = netip.MustParseAddr("a00::2")
 )
 
 func genStackV6(t *testing.T) (*stack.Stack, *channel.Endpoint) {
@@ -83,7 +86,7 @@ func genStackV6(t *testing.T) (*stack.Stack, *channel.Endpoint) {
 	}
 	protocolAddr := tcpip.ProtocolAddress{
 		Protocol:          header.IPv6ProtocolNumber,
-		AddressWithPrefix: dstAddrV6.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(dstAddrV6),
 	}
 	if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr, err)
@@ -104,7 +107,7 @@ func genStackV4(t *testing.T) (*stack.Stack, *channel.Endpoint) {
 	}
 	protocolAddr := tcpip.ProtocolAddress{
 		Protocol:          header.IPv4ProtocolNumber,
-		AddressWithPrefix: dstAddrV4.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(dstAddrV4),
 	}
 	if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr, err)
@@ -385,7 +388,7 @@ func TestIPTableWritePackets(t *testing.T) {
 		dropPackets   = 3
 	)
 
-	udpHdr := func(hdr []byte, srcAddr, dstAddr tcpip.Address, srcPort, dstPort uint16) {
+	udpHdr := func(hdr []byte, srcAddr, dstAddr netip.Addr, srcPort, dstPort uint16) {
 		u := header.UDP(hdr)
 		u.Encode(&header.UDPFields{
 			SrcPort: srcPort,
@@ -402,7 +405,7 @@ func TestIPTableWritePackets(t *testing.T) {
 		setupFilter         func(*testing.T, *stack.Stack)
 		genPacket           func(*stack.Route) stack.PacketBufferList
 		proto               tcpip.NetworkProtocolNumber
-		remoteAddr          tcpip.Address
+		remoteAddr          netip.Addr
 		expectSent          uint64
 		expectOutputDropped uint64
 	}{
@@ -602,14 +605,14 @@ func TestIPTableWritePackets(t *testing.T) {
 			}
 			protocolAddrV6 := tcpip.ProtocolAddress{
 				Protocol:          header.IPv6ProtocolNumber,
-				AddressWithPrefix: srcAddrV6.WithPrefix(),
+				AddressWithPrefix: tcpip.FullPrefix(srcAddrV6),
 			}
 			if err := s.AddProtocolAddress(nicID, protocolAddrV6, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddrV6, err)
 			}
 			protocolAddrV4 := tcpip.ProtocolAddress{
 				Protocol:          header.IPv4ProtocolNumber,
-				AddressWithPrefix: srcAddrV4.WithPrefix(),
+				AddressWithPrefix: tcpip.FullPrefix(srcAddrV4),
 			}
 			if err := s.AddProtocolAddress(nicID, protocolAddrV4, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddrV4, err)
@@ -628,7 +631,7 @@ func TestIPTableWritePackets(t *testing.T) {
 
 			test.setupFilter(t, s)
 
-			r, err := s.FindRoute(nicID, tcpip.Address{}, test.remoteAddr, test.proto, false)
+			r, err := s.FindRoute(nicID, netip.Addr{}, test.remoteAddr, test.proto, false)
 			if err != nil {
 				t.Fatalf("FindRoute(%d, '', %s, %d, false): %s", nicID, test.remoteAddr, test.proto, err)
 			}
@@ -662,15 +665,15 @@ var (
 	ipv6GlobalMulticastAddr = testutil.MustParse6("ff0e::a")
 )
 
-func rxICMPv4EchoReply(e *channel.Endpoint, src, dst tcpip.Address) {
+func rxICMPv4EchoReply(e *channel.Endpoint, src, dst netip.Addr) {
 	utils.RxICMPv4EchoReply(e, src, dst, ttl)
 }
 
-func rxICMPv6EchoReply(e *channel.Endpoint, src, dst tcpip.Address) {
+func rxICMPv6EchoReply(e *channel.Endpoint, src, dst netip.Addr) {
 	utils.RxICMPv6EchoReply(e, src, dst, ttl)
 }
 
-func forwardedICMPv4EchoReplyChecker(t *testing.T, v *buffer.View, src, dst tcpip.Address) {
+func forwardedICMPv4EchoReplyChecker(t *testing.T, v *buffer.View, src, dst netip.Addr) {
 	checker.IPv4(t, v,
 		checker.SrcAddr(src),
 		checker.DstAddr(dst),
@@ -679,7 +682,7 @@ func forwardedICMPv4EchoReplyChecker(t *testing.T, v *buffer.View, src, dst tcpi
 			checker.ICMPv4Type(header.ICMPv4EchoReply)))
 }
 
-func forwardedICMPv6EchoReplyChecker(t *testing.T, v *buffer.View, src, dst tcpip.Address) {
+func forwardedICMPv6EchoReplyChecker(t *testing.T, v *buffer.View, src, dst netip.Addr) {
 	checker.IPv6(t, v,
 		checker.SrcAddr(src),
 		checker.DstAddr(dst),
@@ -727,8 +730,8 @@ func TestForwardingHook(t *testing.T) {
 		name             string
 		netProto         tcpip.NetworkProtocolNumber
 		local            bool
-		srcAddr, dstAddr tcpip.Address
-		rx               func(*channel.Endpoint, tcpip.Address, tcpip.Address)
+		srcAddr, dstAddr netip.Addr
+		rx               func(*channel.Endpoint, netip.Addr, netip.Addr)
 		checker          func(*testing.T, *buffer.View)
 	}{
 		{
@@ -736,10 +739,10 @@ func TestForwardingHook(t *testing.T) {
 			netProto: ipv4.ProtocolNumber,
 			local:    false,
 			srcAddr:  utils.RemoteIPv4Addr,
-			dstAddr:  utils.Ipv4Addr2.AddressWithPrefix.Address,
+			dstAddr:  utils.Ipv4Addr2.AddressWithPrefix.Addr(),
 			rx:       rxICMPv4EchoReply,
 			checker: func(t *testing.T, v *buffer.View) {
-				forwardedICMPv4EchoReplyChecker(t, v, utils.RemoteIPv4Addr, utils.Ipv4Addr2.AddressWithPrefix.Address)
+				forwardedICMPv4EchoReplyChecker(t, v, utils.RemoteIPv4Addr, utils.Ipv4Addr2.AddressWithPrefix.Addr())
 			},
 		},
 		{
@@ -747,7 +750,7 @@ func TestForwardingHook(t *testing.T) {
 			netProto: ipv4.ProtocolNumber,
 			local:    true,
 			srcAddr:  utils.RemoteIPv4Addr,
-			dstAddr:  utils.Ipv4Addr.Address,
+			dstAddr:  utils.Ipv4Addr.Addr(),
 			rx:       rxICMPv4EchoReply,
 		},
 		{
@@ -755,10 +758,10 @@ func TestForwardingHook(t *testing.T) {
 			netProto: ipv6.ProtocolNumber,
 			local:    false,
 			srcAddr:  utils.RemoteIPv6Addr,
-			dstAddr:  utils.Ipv6Addr2.AddressWithPrefix.Address,
+			dstAddr:  utils.Ipv6Addr2.AddressWithPrefix.Addr(),
 			rx:       rxICMPv6EchoReply,
 			checker: func(t *testing.T, v *buffer.View) {
-				forwardedICMPv6EchoReplyChecker(t, v, utils.RemoteIPv6Addr, utils.Ipv6Addr2.AddressWithPrefix.Address)
+				forwardedICMPv6EchoReplyChecker(t, v, utils.RemoteIPv6Addr, utils.Ipv6Addr2.AddressWithPrefix.Addr())
 			},
 		},
 		{
@@ -766,7 +769,7 @@ func TestForwardingHook(t *testing.T) {
 			netProto: ipv6.ProtocolNumber,
 			local:    true,
 			srcAddr:  utils.RemoteIPv6Addr,
-			dstAddr:  utils.Ipv6Addr.Address,
+			dstAddr:  utils.Ipv6Addr.Addr(),
 			rx:       rxICMPv6EchoReply,
 		},
 	}
@@ -864,14 +867,14 @@ func TestForwardingHook(t *testing.T) {
 
 					protocolAddrV4 := tcpip.ProtocolAddress{
 						Protocol:          ipv4.ProtocolNumber,
-						AddressWithPrefix: utils.Ipv4Addr.Address.WithPrefix(),
+						AddressWithPrefix: tcpip.FullPrefix(utils.Ipv4Addr.Addr()),
 					}
 					if err := s.AddProtocolAddress(nicID2, protocolAddrV4, stack.AddressProperties{}); err != nil {
 						t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID2, protocolAddrV4, err)
 					}
 					protocolAddrV6 := tcpip.ProtocolAddress{
 						Protocol:          ipv6.ProtocolNumber,
-						AddressWithPrefix: utils.Ipv6Addr.Address.WithPrefix(),
+						AddressWithPrefix: tcpip.FullPrefix(utils.Ipv6Addr.Addr()),
 					}
 					if err := s.AddProtocolAddress(nicID2, protocolAddrV6, stack.AddressProperties{}); err != nil {
 						t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID2, protocolAddrV6, err)
@@ -980,11 +983,11 @@ func TestFilteringEchoPacketsWithLocalForwarding(t *testing.T) {
 			name:     "IPv4",
 			netProto: ipv4.ProtocolNumber,
 			rx: func(e *channel.Endpoint) {
-				utils.RxICMPv4EchoRequest(e, utils.RemoteIPv4Addr, utils.Ipv4Addr2.AddressWithPrefix.Address, ttl)
+				utils.RxICMPv4EchoRequest(e, utils.RemoteIPv4Addr, utils.Ipv4Addr2.AddressWithPrefix.Addr(), ttl)
 			},
 			checker: func(t *testing.T, v *buffer.View) {
 				checker.IPv4(t, v,
-					checker.SrcAddr(utils.Ipv4Addr2.AddressWithPrefix.Address),
+					checker.SrcAddr(utils.Ipv4Addr2.AddressWithPrefix.Addr()),
 					checker.DstAddr(utils.RemoteIPv4Addr),
 					checker.ICMPv4(
 						checker.ICMPv4Type(header.ICMPv4EchoReply)))
@@ -994,11 +997,11 @@ func TestFilteringEchoPacketsWithLocalForwarding(t *testing.T) {
 			name:     "IPv6",
 			netProto: ipv6.ProtocolNumber,
 			rx: func(e *channel.Endpoint) {
-				utils.RxICMPv6EchoRequest(e, utils.RemoteIPv6Addr, utils.Ipv6Addr2.AddressWithPrefix.Address, ttl)
+				utils.RxICMPv6EchoRequest(e, utils.RemoteIPv6Addr, utils.Ipv6Addr2.AddressWithPrefix.Addr(), ttl)
 			},
 			checker: func(t *testing.T, v *buffer.View) {
 				checker.IPv6(t, v,
-					checker.SrcAddr(utils.Ipv6Addr2.AddressWithPrefix.Address),
+					checker.SrcAddr(utils.Ipv6Addr2.AddressWithPrefix.Addr()),
 					checker.DstAddr(utils.RemoteIPv6Addr),
 					checker.ICMPv6(
 						checker.ICMPv6Type(header.ICMPv6EchoReply)))
@@ -1251,7 +1254,7 @@ func setupSNAT(t *testing.T, s *stack.Stack, netProto tcpip.NetworkProtocolNumbe
 		target)
 }
 
-func setupTwiceNAT(t *testing.T, s *stack.Stack, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber, dnatAddr tcpip.Address, dnatTarget, snatTarget stack.Target) {
+func setupTwiceNAT(t *testing.T, s *stack.Stack, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber, dnatAddr netip.Addr, dnatTarget, snatTarget stack.Target) {
 	t.Helper()
 
 	ipv6 := netProto == ipv6.ProtocolNumber
@@ -1314,14 +1317,14 @@ func setupTwiceNAT(t *testing.T, s *stack.Stack, netProto tcpip.NetworkProtocolN
 
 type natType struct {
 	name     string
-	setupNAT func(_ *testing.T, _ *stack.Stack, _ tcpip.NetworkProtocolNumber, _ tcpip.TransportProtocolNumber, snatAddr, dnatAddr tcpip.Address, dnatPort uint16)
+	setupNAT func(_ *testing.T, _ *stack.Stack, _ tcpip.NetworkProtocolNumber, _ tcpip.TransportProtocolNumber, snatAddr, dnatAddr netip.Addr, dnatPort uint16)
 }
 
 var (
 	snatTypes = []natType{
 		{
 			name: "SNAT",
-			setupNAT: func(t *testing.T, s *stack.Stack, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber, snatAddr, _ tcpip.Address, _ uint16) {
+			setupNAT: func(t *testing.T, s *stack.Stack, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber, snatAddr, _ netip.Addr, _ uint16) {
 				t.Helper()
 
 				setupSNAT(t, s, netProto, transProto, &stack.SNATTarget{NetworkProtocol: netProto, Addr: snatAddr, ChangeAddress: true, ChangePort: true})
@@ -1329,7 +1332,7 @@ var (
 		},
 		{
 			name: "Masquerade",
-			setupNAT: func(t *testing.T, s *stack.Stack, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber, _, _ tcpip.Address, _ uint16) {
+			setupNAT: func(t *testing.T, s *stack.Stack, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber, _, _ netip.Addr, _ uint16) {
 				t.Helper()
 
 				setupSNAT(t, s, netProto, transProto, &stack.MasqueradeTarget{NetworkProtocol: netProto})
@@ -1339,7 +1342,7 @@ var (
 
 	dnatTarget = natType{
 		name: "DNAT",
-		setupNAT: func(t *testing.T, s *stack.Stack, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber, _, dnatAddr tcpip.Address, dnatPort uint16) {
+		setupNAT: func(t *testing.T, s *stack.Stack, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber, _, dnatAddr netip.Addr, dnatPort uint16) {
 			t.Helper()
 
 			setupDNAT(t, s, netProto, transProto, &stack.DNATTarget{NetworkProtocol: netProto, Addr: dnatAddr, Port: dnatPort, ChangeAddress: true, ChangePort: true})
@@ -1349,7 +1352,7 @@ var (
 	dnatTypes = []natType{
 		{
 			name: "Redirect",
-			setupNAT: func(t *testing.T, s *stack.Stack, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber, _, _ tcpip.Address, dnatPort uint16) {
+			setupNAT: func(t *testing.T, s *stack.Stack, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber, _, _ netip.Addr, dnatPort uint16) {
 				t.Helper()
 
 				setupDNAT(t, s, netProto, transProto, &stack.RedirectTarget{NetworkProtocol: netProto, Port: dnatPort})
@@ -1361,7 +1364,7 @@ var (
 	twiceNATTypes = []natType{
 		{
 			name: "DNAT-Masquerade",
-			setupNAT: func(t *testing.T, s *stack.Stack, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber, snatAddr, dnatAddr tcpip.Address, dnatPort uint16) {
+			setupNAT: func(t *testing.T, s *stack.Stack, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber, snatAddr, dnatAddr netip.Addr, dnatPort uint16) {
 				t.Helper()
 
 				setupTwiceNAT(t, s, netProto, transProto, dnatAddr, &stack.DNATTarget{NetworkProtocol: netProto, Addr: dnatAddr, Port: dnatPort, ChangeAddress: true, ChangePort: true}, &stack.MasqueradeTarget{NetworkProtocol: netProto})
@@ -1369,7 +1372,7 @@ var (
 		},
 		{
 			name: "DNAT-SNAT",
-			setupNAT: func(t *testing.T, s *stack.Stack, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber, snatAddr, dnatAddr tcpip.Address, dnatPort uint16) {
+			setupNAT: func(t *testing.T, s *stack.Stack, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber, snatAddr, dnatAddr netip.Addr, dnatPort uint16) {
 				t.Helper()
 
 				setupTwiceNAT(t, s, netProto, transProto, dnatAddr, &stack.DNATTarget{NetworkProtocol: netProto, Addr: dnatAddr, Port: dnatPort, ChangeAddress: true, ChangePort: true}, &stack.SNATTarget{NetworkProtocol: netProto, Addr: snatAddr, ChangeAddress: true, ChangePort: true})
@@ -1381,7 +1384,7 @@ var (
 func TestNATEcho(t *testing.T) {
 	const ident = 1
 
-	v4EchoPkt := func(srcAddr, dstAddr tcpip.Address, reply bool) []byte {
+	v4EchoPkt := func(srcAddr, dstAddr netip.Addr, reply bool) []byte {
 		icmpType := header.ICMPv4Echo
 		if reply {
 			icmpType = header.ICMPv4EchoReply
@@ -1390,7 +1393,7 @@ func TestNATEcho(t *testing.T) {
 		return icmpv4Packet(srcAddr, dstAddr, icmpType, ident)
 	}
 
-	checkV4EchoPkt := func(t *testing.T, v *buffer.View, srcAddr, dstAddr tcpip.Address, reply bool) {
+	checkV4EchoPkt := func(t *testing.T, v *buffer.View, srcAddr, dstAddr netip.Addr, reply bool) {
 		t.Helper()
 
 		icmpType := header.ICMPv4Echo
@@ -1408,7 +1411,7 @@ func TestNATEcho(t *testing.T) {
 		)
 	}
 
-	v6EchoPkt := func(srcAddr, dstAddr tcpip.Address, reply bool) []byte {
+	v6EchoPkt := func(srcAddr, dstAddr netip.Addr, reply bool) []byte {
 		icmpType := header.ICMPv6EchoRequest
 		if reply {
 			icmpType = header.ICMPv6EchoReply
@@ -1417,7 +1420,7 @@ func TestNATEcho(t *testing.T) {
 		return icmpv6Packet(srcAddr, dstAddr, icmpType, ident)
 	}
 
-	checkV6EchoPkt := func(t *testing.T, v *buffer.View, srcAddr, dstAddr tcpip.Address, reply bool) {
+	checkV6EchoPkt := func(t *testing.T, v *buffer.View, srcAddr, dstAddr netip.Addr, reply bool) {
 		t.Helper()
 
 		icmpType := header.ICMPv6EchoRequest
@@ -1437,16 +1440,16 @@ func TestNATEcho(t *testing.T) {
 	type natTypeTest struct {
 		name                                   string
 		natTypes                               []natType
-		requestSrc, requestDst                 tcpip.Address
-		expectedRequestSrc, expectedRequestDst tcpip.Address
+		requestSrc, requestDst                 netip.Addr
+		expectedRequestSrc, expectedRequestDst netip.Addr
 	}
 
 	tests := []struct {
 		name         string
 		netProto     tcpip.NetworkProtocolNumber
 		transProto   tcpip.TransportProtocolNumber
-		echoPkt      func(srcAddr, dstAddr tcpip.Address, reply bool) []byte
-		checkEchoPkt func(t *testing.T, v *buffer.View, srcAddr, dstAddr tcpip.Address, reply bool)
+		echoPkt      func(srcAddr, dstAddr netip.Addr, reply bool) []byte
+		checkEchoPkt func(t *testing.T, v *buffer.View, srcAddr, dstAddr netip.Addr, reply bool)
 
 		natTypes []natTypeTest
 	}{
@@ -1461,26 +1464,26 @@ func TestNATEcho(t *testing.T) {
 				{
 					name:               "SNAT",
 					natTypes:           snatTypes,
-					requestSrc:         utils.Host2IPv4Addr.AddressWithPrefix.Address,
-					requestDst:         utils.Host1IPv4Addr.AddressWithPrefix.Address,
-					expectedRequestSrc: utils.RouterNIC1IPv4Addr.AddressWithPrefix.Address,
-					expectedRequestDst: utils.Host1IPv4Addr.AddressWithPrefix.Address,
+					requestSrc:         utils.Host2IPv4Addr.AddressWithPrefix.Addr(),
+					requestDst:         utils.Host1IPv4Addr.AddressWithPrefix.Addr(),
+					expectedRequestSrc: utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr(),
+					expectedRequestDst: utils.Host1IPv4Addr.AddressWithPrefix.Addr(),
 				},
 				{
 					name:               "DNAT",
 					natTypes:           []natType{dnatTarget},
-					requestSrc:         utils.Host2IPv4Addr.AddressWithPrefix.Address,
-					requestDst:         utils.RouterNIC2IPv4Addr.AddressWithPrefix.Address,
-					expectedRequestSrc: utils.Host2IPv4Addr.AddressWithPrefix.Address,
-					expectedRequestDst: utils.Host1IPv4Addr.AddressWithPrefix.Address,
+					requestSrc:         utils.Host2IPv4Addr.AddressWithPrefix.Addr(),
+					requestDst:         utils.RouterNIC2IPv4Addr.AddressWithPrefix.Addr(),
+					expectedRequestSrc: utils.Host2IPv4Addr.AddressWithPrefix.Addr(),
+					expectedRequestDst: utils.Host1IPv4Addr.AddressWithPrefix.Addr(),
 				},
 				{
 					name:               "Twice-NAT",
 					natTypes:           twiceNATTypes,
-					requestSrc:         utils.Host2IPv4Addr.AddressWithPrefix.Address,
-					requestDst:         utils.RouterNIC2IPv4Addr.AddressWithPrefix.Address,
-					expectedRequestSrc: utils.RouterNIC1IPv4Addr.AddressWithPrefix.Address,
-					expectedRequestDst: utils.Host1IPv4Addr.AddressWithPrefix.Address,
+					requestSrc:         utils.Host2IPv4Addr.AddressWithPrefix.Addr(),
+					requestDst:         utils.RouterNIC2IPv4Addr.AddressWithPrefix.Addr(),
+					expectedRequestSrc: utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr(),
+					expectedRequestDst: utils.Host1IPv4Addr.AddressWithPrefix.Addr(),
 				},
 			},
 		},
@@ -1495,26 +1498,26 @@ func TestNATEcho(t *testing.T) {
 				{
 					name:               "SNAT",
 					natTypes:           snatTypes,
-					requestSrc:         utils.Host2IPv6Addr.AddressWithPrefix.Address,
-					requestDst:         utils.Host1IPv6Addr.AddressWithPrefix.Address,
-					expectedRequestSrc: utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address,
-					expectedRequestDst: utils.Host1IPv6Addr.AddressWithPrefix.Address,
+					requestSrc:         utils.Host2IPv6Addr.AddressWithPrefix.Addr(),
+					requestDst:         utils.Host1IPv6Addr.AddressWithPrefix.Addr(),
+					expectedRequestSrc: utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr(),
+					expectedRequestDst: utils.Host1IPv6Addr.AddressWithPrefix.Addr(),
 				},
 				{
 					name:               "DNAT",
 					natTypes:           []natType{dnatTarget},
-					requestSrc:         utils.Host2IPv6Addr.AddressWithPrefix.Address,
-					requestDst:         utils.RouterNIC2IPv6Addr.AddressWithPrefix.Address,
-					expectedRequestSrc: utils.Host2IPv6Addr.AddressWithPrefix.Address,
-					expectedRequestDst: utils.Host1IPv6Addr.AddressWithPrefix.Address,
+					requestSrc:         utils.Host2IPv6Addr.AddressWithPrefix.Addr(),
+					requestDst:         utils.RouterNIC2IPv6Addr.AddressWithPrefix.Addr(),
+					expectedRequestSrc: utils.Host2IPv6Addr.AddressWithPrefix.Addr(),
+					expectedRequestDst: utils.Host1IPv6Addr.AddressWithPrefix.Addr(),
 				},
 				{
 					name:               "Twice-NAT",
 					natTypes:           twiceNATTypes,
-					requestSrc:         utils.Host2IPv6Addr.AddressWithPrefix.Address,
-					requestDst:         utils.RouterNIC2IPv6Addr.AddressWithPrefix.Address,
-					expectedRequestSrc: utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address,
-					expectedRequestDst: utils.Host1IPv6Addr.AddressWithPrefix.Address,
+					requestSrc:         utils.Host2IPv6Addr.AddressWithPrefix.Addr(),
+					requestDst:         utils.RouterNIC2IPv6Addr.AddressWithPrefix.Addr(),
+					expectedRequestSrc: utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr(),
+					expectedRequestDst: utils.Host1IPv6Addr.AddressWithPrefix.Addr(),
 				},
 			},
 		},
@@ -1586,10 +1589,10 @@ func TestNAT(t *testing.T) {
 		serverEP          tcpip.Endpoint
 		serverAddr        tcpip.FullAddress
 		serverReadableCH  chan struct{}
-		serverConnectAddr tcpip.Address
+		serverConnectAddr netip.Addr
 
 		clientEP          tcpip.Endpoint
-		clientAddr        tcpip.Address
+		clientAddr        netip.Addr
 		clientReadableCH  chan struct{}
 		clientConnectAddr tcpip.FullAddress
 	}
@@ -1645,10 +1648,10 @@ func TestNAT(t *testing.T) {
 
 				listenerStack := host1Stack
 				serverAddr := tcpip.FullAddress{
-					Addr: utils.Host1IPv4Addr.AddressWithPrefix.Address,
+					Addr: utils.Host1IPv4Addr.AddressWithPrefix.Addr(),
 					Port: listenPort,
 				}
-				serverConnectAddr := utils.RouterNIC1IPv4Addr.AddressWithPrefix.Address
+				serverConnectAddr := utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr()
 				clientConnectPort := serverAddr.Port
 				ep1, ep1WECH := newEP(t, listenerStack, proto, ipv4.ProtocolNumber)
 				ep2, ep2WECH := newEP(t, host2Stack, proto, ipv4.ProtocolNumber)
@@ -1659,10 +1662,10 @@ func TestNAT(t *testing.T) {
 					serverConnectAddr: serverConnectAddr,
 
 					clientEP:         ep2,
-					clientAddr:       utils.Host2IPv4Addr.AddressWithPrefix.Address,
+					clientAddr:       utils.Host2IPv4Addr.AddressWithPrefix.Addr(),
 					clientReadableCH: ep2WECH,
 					clientConnectAddr: tcpip.FullAddress{
-						Addr: utils.Host1IPv4Addr.AddressWithPrefix.Address,
+						Addr: utils.Host1IPv4Addr.AddressWithPrefix.Addr(),
 						Port: clientConnectPort,
 					},
 				}
@@ -1679,10 +1682,10 @@ func TestNAT(t *testing.T) {
 				// to the router.
 				listenerStack := routerStack
 				serverAddr := tcpip.FullAddress{
-					Addr: utils.RouterNIC2IPv4Addr.AddressWithPrefix.Address,
+					Addr: utils.RouterNIC2IPv4Addr.AddressWithPrefix.Addr(),
 					Port: listenPort,
 				}
-				serverConnectAddr := utils.Host2IPv4Addr.AddressWithPrefix.Address
+				serverConnectAddr := utils.Host2IPv4Addr.AddressWithPrefix.Addr()
 				// DNAT will update the destination port to what the server is
 				// bound to.
 				clientConnectPort := serverAddr.Port + 1
@@ -1695,10 +1698,10 @@ func TestNAT(t *testing.T) {
 					serverConnectAddr: serverConnectAddr,
 
 					clientEP:         ep2,
-					clientAddr:       utils.Host2IPv4Addr.AddressWithPrefix.Address,
+					clientAddr:       utils.Host2IPv4Addr.AddressWithPrefix.Addr(),
 					clientReadableCH: ep2WECH,
 					clientConnectAddr: tcpip.FullAddress{
-						Addr: utils.Host1IPv4Addr.AddressWithPrefix.Address,
+						Addr: utils.Host1IPv4Addr.AddressWithPrefix.Addr(),
 						Port: clientConnectPort,
 					},
 				}
@@ -1713,10 +1716,10 @@ func TestNAT(t *testing.T) {
 
 				listenerStack := host1Stack
 				serverAddr := tcpip.FullAddress{
-					Addr: utils.Host1IPv4Addr.AddressWithPrefix.Address,
+					Addr: utils.Host1IPv4Addr.AddressWithPrefix.Addr(),
 					Port: listenPort,
 				}
-				serverConnectAddr := utils.RouterNIC1IPv4Addr.AddressWithPrefix.Address
+				serverConnectAddr := utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr()
 				clientConnectPort := serverAddr.Port
 				ep1, ep1WECH := newEP(t, listenerStack, proto, ipv4.ProtocolNumber)
 				ep2, ep2WECH := newEP(t, host2Stack, proto, ipv4.ProtocolNumber)
@@ -1727,10 +1730,10 @@ func TestNAT(t *testing.T) {
 					serverConnectAddr: serverConnectAddr,
 
 					clientEP:         ep2,
-					clientAddr:       utils.Host2IPv4Addr.AddressWithPrefix.Address,
+					clientAddr:       utils.Host2IPv4Addr.AddressWithPrefix.Addr(),
 					clientReadableCH: ep2WECH,
 					clientConnectAddr: tcpip.FullAddress{
-						Addr: utils.RouterNIC2IPv4Addr.AddressWithPrefix.Address,
+						Addr: utils.RouterNIC2IPv4Addr.AddressWithPrefix.Addr(),
 						Port: clientConnectPort,
 					},
 				}
@@ -1745,10 +1748,10 @@ func TestNAT(t *testing.T) {
 
 				listenerStack := host1Stack
 				serverAddr := tcpip.FullAddress{
-					Addr: utils.Host1IPv6Addr.AddressWithPrefix.Address,
+					Addr: utils.Host1IPv6Addr.AddressWithPrefix.Addr(),
 					Port: listenPort,
 				}
-				serverConnectAddr := utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address
+				serverConnectAddr := utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr()
 				clientConnectPort := serverAddr.Port
 				ep1, ep1WECH := newEP(t, listenerStack, proto, ipv6.ProtocolNumber)
 				ep2, ep2WECH := newEP(t, host2Stack, proto, ipv6.ProtocolNumber)
@@ -1759,10 +1762,10 @@ func TestNAT(t *testing.T) {
 					serverConnectAddr: serverConnectAddr,
 
 					clientEP:         ep2,
-					clientAddr:       utils.Host2IPv6Addr.AddressWithPrefix.Address,
+					clientAddr:       utils.Host2IPv6Addr.AddressWithPrefix.Addr(),
 					clientReadableCH: ep2WECH,
 					clientConnectAddr: tcpip.FullAddress{
-						Addr: utils.Host1IPv6Addr.AddressWithPrefix.Address,
+						Addr: utils.Host1IPv6Addr.AddressWithPrefix.Addr(),
 						Port: clientConnectPort,
 					},
 				}
@@ -1779,10 +1782,10 @@ func TestNAT(t *testing.T) {
 				// to the router.
 				listenerStack := routerStack
 				serverAddr := tcpip.FullAddress{
-					Addr: utils.RouterNIC2IPv6Addr.AddressWithPrefix.Address,
+					Addr: utils.RouterNIC2IPv6Addr.AddressWithPrefix.Addr(),
 					Port: listenPort,
 				}
-				serverConnectAddr := utils.Host2IPv6Addr.AddressWithPrefix.Address
+				serverConnectAddr := utils.Host2IPv6Addr.AddressWithPrefix.Addr()
 				// DNAT will update the destination port to what the server is
 				// bound to.
 				clientConnectPort := serverAddr.Port + 1
@@ -1795,10 +1798,10 @@ func TestNAT(t *testing.T) {
 					serverConnectAddr: serverConnectAddr,
 
 					clientEP:         ep2,
-					clientAddr:       utils.Host2IPv6Addr.AddressWithPrefix.Address,
+					clientAddr:       utils.Host2IPv6Addr.AddressWithPrefix.Addr(),
 					clientReadableCH: ep2WECH,
 					clientConnectAddr: tcpip.FullAddress{
-						Addr: utils.Host1IPv6Addr.AddressWithPrefix.Address,
+						Addr: utils.Host1IPv6Addr.AddressWithPrefix.Addr(),
 						Port: clientConnectPort,
 					},
 				}
@@ -1813,10 +1816,10 @@ func TestNAT(t *testing.T) {
 
 				listenerStack := host1Stack
 				serverAddr := tcpip.FullAddress{
-					Addr: utils.Host1IPv6Addr.AddressWithPrefix.Address,
+					Addr: utils.Host1IPv6Addr.AddressWithPrefix.Addr(),
 					Port: listenPort,
 				}
-				serverConnectAddr := utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address
+				serverConnectAddr := utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr()
 				clientConnectPort := serverAddr.Port
 				ep1, ep1WECH := newEP(t, listenerStack, proto, ipv6.ProtocolNumber)
 				ep2, ep2WECH := newEP(t, host2Stack, proto, ipv6.ProtocolNumber)
@@ -1827,10 +1830,10 @@ func TestNAT(t *testing.T) {
 					serverConnectAddr: serverConnectAddr,
 
 					clientEP:         ep2,
-					clientAddr:       utils.Host2IPv6Addr.AddressWithPrefix.Address,
+					clientAddr:       utils.Host2IPv6Addr.AddressWithPrefix.Addr(),
 					clientReadableCH: ep2WECH,
 					clientConnectAddr: tcpip.FullAddress{
-						Addr: utils.RouterNIC2IPv6Addr.AddressWithPrefix.Address,
+						Addr: utils.RouterNIC2IPv6Addr.AddressWithPrefix.Addr(),
 						Port: clientConnectPort,
 					},
 				}
@@ -1885,7 +1888,7 @@ func TestNAT(t *testing.T) {
 					if err != nil {
 						t.Fatalf("ep.Accept(_): %s", err)
 					}
-					if diff := cmp.Diff(clientAddr, addr, checker.IgnoreCmpPath(
+					if diff := cmp.Diff(clientAddr, addr, cmpopts.EquateComparable(netip.Addr{}), checker.IgnoreCmpPath(
 						"NIC",
 					)); diff != "" {
 						t.Errorf("accepted address mismatch (-want +got):\n%s", diff)
@@ -1995,7 +1998,7 @@ func TestNAT(t *testing.T) {
 								if subTest.needRemoteAddr {
 									readResult.RemoteAddr = expectedFrom
 								}
-								if diff := cmp.Diff(readResult, res, checker.IgnoreCmpPath(
+								if diff := cmp.Diff(readResult, res, cmpopts.EquateComparable(netip.Addr{}), checker.IgnoreCmpPath(
 									"ControlMessages",
 									"RemoteAddr.NIC",
 								)); diff != "" {
@@ -2029,7 +2032,7 @@ func TestNAT(t *testing.T) {
 	}
 }
 
-func encodeIPv4Header(v []byte, totalLen int, transProto tcpip.TransportProtocolNumber, srcAddr, dstAddr tcpip.Address) {
+func encodeIPv4Header(v []byte, totalLen int, transProto tcpip.TransportProtocolNumber, srcAddr, dstAddr netip.Addr) {
 	ip := header.IPv4(v)
 	ip.Encode(&header.IPv4Fields{
 		TotalLength: uint16(totalLen),
@@ -2041,7 +2044,7 @@ func encodeIPv4Header(v []byte, totalLen int, transProto tcpip.TransportProtocol
 	ip.SetChecksum(^ip.CalculateChecksum())
 }
 
-func encodeIPv6Header(v []byte, payloadLen int, transProto tcpip.TransportProtocolNumber, srcAddr, dstAddr tcpip.Address) {
+func encodeIPv6Header(v []byte, payloadLen int, transProto tcpip.TransportProtocolNumber, srcAddr, dstAddr netip.Addr) {
 	ip := header.IPv6(v)
 	ip.Encode(&header.IPv6Fields{
 		PayloadLength:     uint16(payloadLen),
@@ -2052,7 +2055,7 @@ func encodeIPv6Header(v []byte, payloadLen int, transProto tcpip.TransportProtoc
 	})
 }
 
-func udpv4Packet(srcAddr, dstAddr tcpip.Address, srcPort, dstPort uint16, dataSize int) []byte {
+func udpv4Packet(srcAddr, dstAddr netip.Addr, srcPort, dstPort uint16, dataSize int) []byte {
 	udpSize := header.UDPMinimumSize + dataSize
 	hdr := prependable.New(header.IPv4MinimumSize + udpSize)
 	udp := header.UDP(hdr.Prepend(udpSize))
@@ -2076,7 +2079,7 @@ func udpv4Packet(srcAddr, dstAddr tcpip.Address, srcPort, dstPort uint16, dataSi
 	return hdr.View()
 }
 
-func tcpv4Packet(srcAddr, dstAddr tcpip.Address, srcPort, dstPort uint16, dataSize int) []byte {
+func tcpv4Packet(srcAddr, dstAddr netip.Addr, srcPort, dstPort uint16, dataSize int) []byte {
 	tcpSize := header.TCPMinimumSize + dataSize
 	hdr := prependable.New(header.IPv4MinimumSize + tcpSize)
 	tcp := header.TCP(hdr.Prepend(tcpSize))
@@ -2100,7 +2103,7 @@ func tcpv4Packet(srcAddr, dstAddr tcpip.Address, srcPort, dstPort uint16, dataSi
 	return hdr.View()
 }
 
-func icmpv4Packet(srcAddr, dstAddr tcpip.Address, icmpType header.ICMPv4Type, ident uint16) []byte {
+func icmpv4Packet(srcAddr, dstAddr netip.Addr, icmpType header.ICMPv4Type, ident uint16) []byte {
 	hdr := prependable.New(header.IPv4MinimumSize + header.ICMPv4MinimumSize)
 	icmp := header.ICMPv4(hdr.Prepend(header.ICMPv4MinimumSize))
 	icmp.SetType(icmpType)
@@ -2117,7 +2120,7 @@ func icmpv4Packet(srcAddr, dstAddr tcpip.Address, icmpType header.ICMPv4Type, id
 	return hdr.View()
 }
 
-func udpv6Packet(srcAddr, dstAddr tcpip.Address, srcPort, dstPort uint16, dataSize int) []byte {
+func udpv6Packet(srcAddr, dstAddr netip.Addr, srcPort, dstPort uint16, dataSize int) []byte {
 	udpSize := header.UDPMinimumSize + dataSize
 	hdr := prependable.New(header.IPv6MinimumSize + udpSize)
 	udp := header.UDP(hdr.Prepend(udpSize))
@@ -2141,7 +2144,7 @@ func udpv6Packet(srcAddr, dstAddr tcpip.Address, srcPort, dstPort uint16, dataSi
 	return hdr.View()
 }
 
-func tcpv6Packet(srcAddr, dstAddr tcpip.Address, srcPort, dstPort uint16, dataSize int) []byte {
+func tcpv6Packet(srcAddr, dstAddr netip.Addr, srcPort, dstPort uint16, dataSize int) []byte {
 	tcpSize := header.TCPMinimumSize + dataSize
 	hdr := prependable.New(header.IPv6MinimumSize + tcpSize)
 	tcp := header.TCP(hdr.Prepend(tcpSize))
@@ -2165,7 +2168,7 @@ func tcpv6Packet(srcAddr, dstAddr tcpip.Address, srcPort, dstPort uint16, dataSi
 	return hdr.View()
 }
 
-func icmpv6Packet(srcAddr, dstAddr tcpip.Address, icmpType header.ICMPv6Type, ident uint16) []byte {
+func icmpv6Packet(srcAddr, dstAddr netip.Addr, icmpType header.ICMPv6Type, ident uint16) []byte {
 	hdr := prependable.New(header.IPv6MinimumSize + header.ICMPv6MinimumSize)
 	icmp := header.ICMPv6(hdr.Prepend(header.ICMPv6MinimumSize))
 	icmp.SetType(icmpType)
@@ -2209,7 +2212,7 @@ func TestNATICMPError(t *testing.T) {
 	tests := []struct {
 		name            string
 		netProto        tcpip.NetworkProtocolNumber
-		host1Addr       tcpip.Address
+		host1Addr       netip.Addr
 		icmpError       func(*testing.T, []byte, uint8) []byte
 		decrementTTL    func([]byte)
 		checkNATedError func(*testing.T, *buffer.View, []byte, uint8)
@@ -2220,7 +2223,7 @@ func TestNATICMPError(t *testing.T) {
 		{
 			name:      "IPv4",
 			netProto:  ipv4.ProtocolNumber,
-			host1Addr: utils.Host1IPv4Addr.AddressWithPrefix.Address,
+			host1Addr: utils.Host1IPv4Addr.AddressWithPrefix.Addr(),
 			icmpError: func(t *testing.T, original []byte, icmpType uint8) []byte {
 				hdr := prependable.New(header.IPv4MinimumSize + header.ICMPv4MinimumSize + len(original))
 				if n := copy(hdr.Prepend(len(original)), original); n != len(original) {
@@ -2234,8 +2237,8 @@ func TestNATICMPError(t *testing.T) {
 					hdr.Prepend(header.IPv4MinimumSize),
 					hdr.UsedLength(),
 					header.ICMPv4ProtocolNumber,
-					utils.Host1IPv4Addr.AddressWithPrefix.Address,
-					utils.RouterNIC1IPv4Addr.AddressWithPrefix.Address,
+					utils.Host1IPv4Addr.AddressWithPrefix.Addr(),
+					utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr(),
 				)
 				return hdr.View()
 			},
@@ -2247,8 +2250,8 @@ func TestNATICMPError(t *testing.T) {
 			},
 			checkNATedError: func(t *testing.T, v *buffer.View, original []byte, icmpType uint8) {
 				checker.IPv4(t, v,
-					checker.SrcAddr(utils.RouterNIC2IPv4Addr.AddressWithPrefix.Address),
-					checker.DstAddr(utils.Host2IPv4Addr.AddressWithPrefix.Address),
+					checker.SrcAddr(utils.RouterNIC2IPv4Addr.AddressWithPrefix.Addr()),
+					checker.DstAddr(utils.Host2IPv4Addr.AddressWithPrefix.Addr()),
 					checker.ICMPv4(
 						checker.ICMPv4Type(header.ICMPv4Type(icmpType)),
 						checker.ICMPv4Checksum(),
@@ -2261,12 +2264,12 @@ func TestNATICMPError(t *testing.T) {
 					name:  "UDP",
 					proto: header.UDPProtocolNumber,
 					buf: func() []byte {
-						return udpv4Packet(utils.Host2IPv4Addr.AddressWithPrefix.Address, utils.RouterNIC2IPv4Addr.AddressWithPrefix.Address, srcPort, dstPort, dataSize)
+						return udpv4Packet(utils.Host2IPv4Addr.AddressWithPrefix.Addr(), utils.RouterNIC2IPv4Addr.AddressWithPrefix.Addr(), srcPort, dstPort, dataSize)
 					}(),
 					checkNATed: func(t *testing.T, v *buffer.View) {
 						checker.IPv4(t, v,
-							checker.SrcAddr(utils.RouterNIC1IPv4Addr.AddressWithPrefix.Address),
-							checker.DstAddr(utils.Host1IPv4Addr.AddressWithPrefix.Address),
+							checker.SrcAddr(utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr()),
+							checker.DstAddr(utils.Host1IPv4Addr.AddressWithPrefix.Addr()),
 							checker.UDP(
 								checker.SrcPort(srcPort),
 								checker.DstPort(dstPort),
@@ -2278,12 +2281,12 @@ func TestNATICMPError(t *testing.T) {
 					name:  "TCP",
 					proto: header.TCPProtocolNumber,
 					buf: func() []byte {
-						return tcpv4Packet(utils.Host2IPv4Addr.AddressWithPrefix.Address, utils.RouterNIC2IPv4Addr.AddressWithPrefix.Address, srcPort, dstPort, dataSize)
+						return tcpv4Packet(utils.Host2IPv4Addr.AddressWithPrefix.Addr(), utils.RouterNIC2IPv4Addr.AddressWithPrefix.Addr(), srcPort, dstPort, dataSize)
 					}(),
 					checkNATed: func(t *testing.T, v *buffer.View) {
 						checker.IPv4(t, v,
-							checker.SrcAddr(utils.RouterNIC1IPv4Addr.AddressWithPrefix.Address),
-							checker.DstAddr(utils.Host1IPv4Addr.AddressWithPrefix.Address),
+							checker.SrcAddr(utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr()),
+							checker.DstAddr(utils.Host1IPv4Addr.AddressWithPrefix.Addr()),
 							checker.TCP(
 								checker.SrcPort(srcPort),
 								checker.DstPort(dstPort),
@@ -2323,7 +2326,7 @@ func TestNATICMPError(t *testing.T) {
 		{
 			name:      "IPv6",
 			netProto:  ipv6.ProtocolNumber,
-			host1Addr: utils.Host1IPv6Addr.AddressWithPrefix.Address,
+			host1Addr: utils.Host1IPv6Addr.AddressWithPrefix.Addr(),
 			icmpError: func(t *testing.T, original []byte, icmpType uint8) []byte {
 				payloadLen := header.ICMPv6MinimumSize + len(original)
 				hdr := prependable.New(header.IPv6MinimumSize + payloadLen)
@@ -2335,15 +2338,15 @@ func TestNATICMPError(t *testing.T) {
 				icmp.SetChecksum(0)
 				icmp.SetChecksum(header.ICMPv6Checksum(header.ICMPv6ChecksumParams{
 					Header: icmp,
-					Src:    utils.Host1IPv6Addr.AddressWithPrefix.Address,
-					Dst:    utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address,
+					Src:    utils.Host1IPv6Addr.AddressWithPrefix.Addr(),
+					Dst:    utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr(),
 				}))
 				encodeIPv6Header(
 					hdr.Prepend(header.IPv6MinimumSize),
 					payloadLen,
 					header.ICMPv6ProtocolNumber,
-					utils.Host1IPv6Addr.AddressWithPrefix.Address,
-					utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address,
+					utils.Host1IPv6Addr.AddressWithPrefix.Addr(),
+					utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr(),
 				)
 				return hdr.View()
 			},
@@ -2353,8 +2356,8 @@ func TestNATICMPError(t *testing.T) {
 			},
 			checkNATedError: func(t *testing.T, v *buffer.View, original []byte, icmpType uint8) {
 				checker.IPv6(t, v,
-					checker.SrcAddr(utils.RouterNIC2IPv6Addr.AddressWithPrefix.Address),
-					checker.DstAddr(utils.Host2IPv6Addr.AddressWithPrefix.Address),
+					checker.SrcAddr(utils.RouterNIC2IPv6Addr.AddressWithPrefix.Addr()),
+					checker.DstAddr(utils.Host2IPv6Addr.AddressWithPrefix.Addr()),
 					checker.ICMPv6(
 						checker.ICMPv6Type(header.ICMPv6Type(icmpType)),
 						checker.ICMPv6Payload(original),
@@ -2366,12 +2369,12 @@ func TestNATICMPError(t *testing.T) {
 					name:  "UDP",
 					proto: header.UDPProtocolNumber,
 					buf: func() []byte {
-						return udpv6Packet(utils.Host2IPv6Addr.AddressWithPrefix.Address, utils.RouterNIC2IPv6Addr.AddressWithPrefix.Address, srcPort, dstPort, dataSize)
+						return udpv6Packet(utils.Host2IPv6Addr.AddressWithPrefix.Addr(), utils.RouterNIC2IPv6Addr.AddressWithPrefix.Addr(), srcPort, dstPort, dataSize)
 					}(),
 					checkNATed: func(t *testing.T, v *buffer.View) {
 						checker.IPv6(t, v,
-							checker.SrcAddr(utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address),
-							checker.DstAddr(utils.Host1IPv6Addr.AddressWithPrefix.Address),
+							checker.SrcAddr(utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr()),
+							checker.DstAddr(utils.Host1IPv6Addr.AddressWithPrefix.Addr()),
 							checker.UDP(
 								checker.SrcPort(srcPort),
 								checker.DstPort(dstPort),
@@ -2383,12 +2386,12 @@ func TestNATICMPError(t *testing.T) {
 					name:  "TCP",
 					proto: header.TCPProtocolNumber,
 					buf: func() []byte {
-						return tcpv6Packet(utils.Host2IPv6Addr.AddressWithPrefix.Address, utils.RouterNIC2IPv6Addr.AddressWithPrefix.Address, srcPort, dstPort, dataSize)
+						return tcpv6Packet(utils.Host2IPv6Addr.AddressWithPrefix.Addr(), utils.RouterNIC2IPv6Addr.AddressWithPrefix.Addr(), srcPort, dstPort, dataSize)
 					}(),
 					checkNATed: func(t *testing.T, v *buffer.View) {
 						checker.IPv6(t, v,
-							checker.SrcAddr(utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address),
-							checker.DstAddr(utils.Host1IPv6Addr.AddressWithPrefix.Address),
+							checker.SrcAddr(utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr()),
+							checker.DstAddr(utils.Host1IPv6Addr.AddressWithPrefix.Addr()),
 							checker.TCP(
 								checker.SrcPort(srcPort),
 								checker.DstPort(dstPort),
@@ -2633,7 +2636,7 @@ func TestSNATHandlePortOrIdentConflicts(t *testing.T) {
 	type transportTypeTest struct {
 		name                 string
 		proto                tcpip.TransportProtocolNumber
-		buf                  func(tcpip.Address, uint16) []byte
+		buf                  func(netip.Addr, uint16) []byte
 		checkNATed           func(*testing.T, *buffer.View, uint16, bool, portOrIdentRange)
 		srcPortOrIdentRanges []srcPortOrIdentRangeTest
 	}
@@ -2656,30 +2659,30 @@ func TestSNATHandlePortOrIdentConflicts(t *testing.T) {
 	tests := []struct {
 		name           string
 		netProto       tcpip.NetworkProtocolNumber
-		routerNIC1Addr tcpip.Address
-		srcAddrs       []tcpip.Address
+		routerNIC1Addr netip.Addr
+		srcAddrs       []netip.Addr
 		transportTypes []transportTypeTest
 	}{
 		{
 			name:           "IPv4",
 			netProto:       ipv4.ProtocolNumber,
-			routerNIC1Addr: utils.RouterNIC1IPv4Addr.AddressWithPrefix.Address,
-			srcAddrs: []tcpip.Address{
-				utils.Ipv4Addr1.AddressWithPrefix.Address,
-				utils.Ipv4Addr2.AddressWithPrefix.Address,
-				utils.Ipv4Addr3.AddressWithPrefix.Address,
+			routerNIC1Addr: utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr(),
+			srcAddrs: []netip.Addr{
+				utils.Ipv4Addr1.AddressWithPrefix.Addr(),
+				utils.Ipv4Addr2.AddressWithPrefix.Addr(),
+				utils.Ipv4Addr3.AddressWithPrefix.Addr(),
 			},
 			transportTypes: []transportTypeTest{
 				{
 					name:  "UDP",
 					proto: header.UDPProtocolNumber,
-					buf: func(srcAddr tcpip.Address, srcPort uint16) []byte {
-						return udpv4Packet(srcAddr, utils.Host1IPv4Addr.AddressWithPrefix.Address, srcPort, dstPort, 0 /* dataSize */)
+					buf: func(srcAddr netip.Addr, srcPort uint16) []byte {
+						return udpv4Packet(srcAddr, utils.Host1IPv4Addr.AddressWithPrefix.Addr(), srcPort, dstPort, 0 /* dataSize */)
 					},
 					checkNATed: func(t *testing.T, v *buffer.View, originalSrcPort uint16, firstPacket bool, expectedRange portOrIdentRange) {
 						checker.IPv4(t, v,
-							checker.SrcAddr(utils.RouterNIC1IPv4Addr.AddressWithPrefix.Address),
-							checker.DstAddr(utils.Host1IPv4Addr.AddressWithPrefix.Address),
+							checker.SrcAddr(utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr()),
+							checker.DstAddr(utils.Host1IPv4Addr.AddressWithPrefix.Addr()),
 							checker.UDP(
 								checker.DstPort(dstPort),
 							),
@@ -2694,13 +2697,13 @@ func TestSNATHandlePortOrIdentConflicts(t *testing.T) {
 				{
 					name:  "TCP",
 					proto: header.TCPProtocolNumber,
-					buf: func(srcAddr tcpip.Address, srcPort uint16) []byte {
-						return tcpv4Packet(srcAddr, utils.Host1IPv4Addr.AddressWithPrefix.Address, srcPort, dstPort, 0 /* dataSize */)
+					buf: func(srcAddr netip.Addr, srcPort uint16) []byte {
+						return tcpv4Packet(srcAddr, utils.Host1IPv4Addr.AddressWithPrefix.Addr(), srcPort, dstPort, 0 /* dataSize */)
 					},
 					checkNATed: func(t *testing.T, v *buffer.View, originalSrcPort uint16, firstPacket bool, expectedRange portOrIdentRange) {
 						checker.IPv4(t, v,
-							checker.SrcAddr(utils.RouterNIC1IPv4Addr.AddressWithPrefix.Address),
-							checker.DstAddr(utils.Host1IPv4Addr.AddressWithPrefix.Address),
+							checker.SrcAddr(utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr()),
+							checker.DstAddr(utils.Host1IPv4Addr.AddressWithPrefix.Addr()),
 							checker.TCP(
 								checker.DstPort(dstPort),
 							),
@@ -2715,13 +2718,13 @@ func TestSNATHandlePortOrIdentConflicts(t *testing.T) {
 				{
 					name:  "ICMP Echo",
 					proto: header.ICMPv4ProtocolNumber,
-					buf: func(srcAddr tcpip.Address, ident uint16) []byte {
-						return icmpv4Packet(srcAddr, utils.Host1IPv4Addr.AddressWithPrefix.Address, header.ICMPv4Echo, ident)
+					buf: func(srcAddr netip.Addr, ident uint16) []byte {
+						return icmpv4Packet(srcAddr, utils.Host1IPv4Addr.AddressWithPrefix.Addr(), header.ICMPv4Echo, ident)
 					},
 					checkNATed: func(t *testing.T, v *buffer.View, originalIdent uint16, firstPacket bool, expectedRange portOrIdentRange) {
 						checker.IPv4(t, v,
-							checker.SrcAddr(utils.RouterNIC1IPv4Addr.AddressWithPrefix.Address),
-							checker.DstAddr(utils.Host1IPv4Addr.AddressWithPrefix.Address),
+							checker.SrcAddr(utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr()),
+							checker.DstAddr(utils.Host1IPv4Addr.AddressWithPrefix.Addr()),
 							checker.ICMPv4(
 								checker.ICMPv4Type(header.ICMPv4Echo),
 								checker.ICMPv4Checksum(),
@@ -2739,23 +2742,23 @@ func TestSNATHandlePortOrIdentConflicts(t *testing.T) {
 		{
 			name:           "IPv6",
 			netProto:       ipv6.ProtocolNumber,
-			routerNIC1Addr: utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address,
-			srcAddrs: []tcpip.Address{
-				utils.Ipv6Addr1.AddressWithPrefix.Address,
-				utils.Ipv6Addr2.AddressWithPrefix.Address,
-				utils.Ipv6Addr2.AddressWithPrefix.Address,
+			routerNIC1Addr: utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr(),
+			srcAddrs: []netip.Addr{
+				utils.Ipv6Addr1.AddressWithPrefix.Addr(),
+				utils.Ipv6Addr2.AddressWithPrefix.Addr(),
+				utils.Ipv6Addr2.AddressWithPrefix.Addr(),
 			},
 			transportTypes: []transportTypeTest{
 				{
 					name:  "UDP",
 					proto: header.UDPProtocolNumber,
-					buf: func(srcAddr tcpip.Address, srcPort uint16) []byte {
-						return udpv6Packet(srcAddr, utils.Host1IPv6Addr.AddressWithPrefix.Address, srcPort, dstPort, 0 /* dataSize */)
+					buf: func(srcAddr netip.Addr, srcPort uint16) []byte {
+						return udpv6Packet(srcAddr, utils.Host1IPv6Addr.AddressWithPrefix.Addr(), srcPort, dstPort, 0 /* dataSize */)
 					},
 					checkNATed: func(t *testing.T, v *buffer.View, originalSrcPort uint16, firstPacket bool, expectedRange portOrIdentRange) {
 						checker.IPv6(t, v,
-							checker.SrcAddr(utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address),
-							checker.DstAddr(utils.Host1IPv6Addr.AddressWithPrefix.Address),
+							checker.SrcAddr(utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr()),
+							checker.DstAddr(utils.Host1IPv6Addr.AddressWithPrefix.Addr()),
 							checker.UDP(
 								checker.DstPort(dstPort),
 							),
@@ -2770,13 +2773,13 @@ func TestSNATHandlePortOrIdentConflicts(t *testing.T) {
 				{
 					name:  "TCP",
 					proto: header.TCPProtocolNumber,
-					buf: func(srcAddr tcpip.Address, srcPort uint16) []byte {
-						return tcpv6Packet(srcAddr, utils.Host1IPv6Addr.AddressWithPrefix.Address, srcPort, dstPort, 0 /* dataSize */)
+					buf: func(srcAddr netip.Addr, srcPort uint16) []byte {
+						return tcpv6Packet(srcAddr, utils.Host1IPv6Addr.AddressWithPrefix.Addr(), srcPort, dstPort, 0 /* dataSize */)
 					},
 					checkNATed: func(t *testing.T, v *buffer.View, originalSrcPort uint16, firstPacket bool, expectedRange portOrIdentRange) {
 						checker.IPv6(t, v,
-							checker.SrcAddr(utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address),
-							checker.DstAddr(utils.Host1IPv6Addr.AddressWithPrefix.Address),
+							checker.SrcAddr(utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr()),
+							checker.DstAddr(utils.Host1IPv6Addr.AddressWithPrefix.Addr()),
 							checker.TCP(
 								checker.DstPort(dstPort),
 							),
@@ -2791,13 +2794,13 @@ func TestSNATHandlePortOrIdentConflicts(t *testing.T) {
 				{
 					name:  "ICMP Echo",
 					proto: header.ICMPv6ProtocolNumber,
-					buf: func(srcAddr tcpip.Address, ident uint16) []byte {
-						return icmpv6Packet(srcAddr, utils.Host1IPv6Addr.AddressWithPrefix.Address, header.ICMPv6EchoRequest, ident)
+					buf: func(srcAddr netip.Addr, ident uint16) []byte {
+						return icmpv6Packet(srcAddr, utils.Host1IPv6Addr.AddressWithPrefix.Addr(), header.ICMPv6EchoRequest, ident)
 					},
 					checkNATed: func(t *testing.T, v *buffer.View, originalIdent uint16, firstPacket bool, expectedRange portOrIdentRange) {
 						checker.IPv6(t, v,
-							checker.SrcAddr(utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address),
-							checker.DstAddr(utils.Host1IPv6Addr.AddressWithPrefix.Address),
+							checker.SrcAddr(utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr()),
+							checker.DstAddr(utils.Host1IPv6Addr.AddressWithPrefix.Addr()),
 							checker.ICMPv6(
 								checker.ICMPv6Type(header.ICMPv6EchoRequest),
 							),
@@ -2815,17 +2818,17 @@ func TestSNATHandlePortOrIdentConflicts(t *testing.T) {
 
 	natTypes := []struct {
 		name   string
-		target func(tcpip.NetworkProtocolNumber, tcpip.Address) stack.Target
+		target func(tcpip.NetworkProtocolNumber, netip.Addr) stack.Target
 	}{
 		{
 			name: "Masquerade",
-			target: func(netProto tcpip.NetworkProtocolNumber, _ tcpip.Address) stack.Target {
+			target: func(netProto tcpip.NetworkProtocolNumber, _ netip.Addr) stack.Target {
 				return &stack.MasqueradeTarget{NetworkProtocol: netProto}
 			},
 		},
 		{
 			name: "SNAT",
-			target: func(netProto tcpip.NetworkProtocolNumber, addr tcpip.Address) stack.Target {
+			target: func(netProto tcpip.NetworkProtocolNumber, addr netip.Addr) stack.Target {
 				return &stack.SNATTarget{NetworkProtocol: netProto, Addr: addr, ChangeAddress: true, ChangePort: true}
 			},
 		},
@@ -2986,10 +2989,10 @@ func TestSNATLocallyGeneratedTrafficPorts(t *testing.T) {
 	}
 	ipt.ForceReplaceTable(stack.NATID, table, false /* ipv6 */)
 
-	routerNIC2Addr := utils.RouterNIC2IPv4Addr.AddressWithPrefix.Address
-	ep1Addr := utils.Host1IPv4Addr.AddressWithPrefix.Address
+	routerNIC2Addr := utils.RouterNIC2IPv4Addr.AddressWithPrefix.Addr()
+	ep1Addr := utils.Host1IPv4Addr.AddressWithPrefix.Addr()
 	var ep1Port uint16 = 1234
-	ep2Addr := utils.Host2IPv4Addr.AddressWithPrefix.Address
+	ep2Addr := utils.Host2IPv4Addr.AddressWithPrefix.Addr()
 	var ep2Port uint16 = 2345
 
 	// Inject an incoming packet on NIC1 destined to an address that will be
@@ -3124,6 +3127,7 @@ func TestSNATLocallyGeneratedTrafficPorts(t *testing.T) {
 			Total: 0,
 		},
 		res,
+		cmpopts.EquateComparable(netip.Addr{}),
 		checker.IgnoreCmpPath("ControlMessages"),
 	); diff != "" {
 		t.Errorf("ep.Read: unexpected result (-want +got):\n%s", diff)
@@ -3136,17 +3140,17 @@ func TestLocallyRoutedPackets(t *testing.T) {
 	tests := []struct {
 		name     string
 		netProto tcpip.NetworkProtocolNumber
-		addr     tcpip.Address
+		addr     netip.Addr
 	}{
 		{
 			name:     "IPv4",
 			netProto: ipv4.ProtocolNumber,
-			addr:     utils.Host1IPv4Addr.AddressWithPrefix.Address,
+			addr:     utils.Host1IPv4Addr.AddressWithPrefix.Addr(),
 		},
 		{
 			name:     "IPv6",
 			netProto: ipv6.ProtocolNumber,
-			addr:     utils.Host1IPv6Addr.AddressWithPrefix.Address,
+			addr:     utils.Host1IPv6Addr.AddressWithPrefix.Addr(),
 		},
 	}
 
@@ -3163,7 +3167,7 @@ func TestLocallyRoutedPackets(t *testing.T) {
 			}
 			protocolAddr := tcpip.ProtocolAddress{
 				Protocol:          test.netProto,
-				AddressWithPrefix: test.addr.WithPrefix(),
+				AddressWithPrefix: tcpip.FullPrefix(test.addr),
 			}
 			if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr, err)
@@ -3171,7 +3175,7 @@ func TestLocallyRoutedPackets(t *testing.T) {
 
 			s.SetRouteTable([]tcpip.Route{
 				{
-					Destination: protocolAddr.AddressWithPrefix.Subnet(),
+					Destination: protocolAddr.AddressWithPrefix.Masked(),
 					NIC:         nicID,
 				},
 			})
@@ -3236,6 +3240,7 @@ func TestLocallyRoutedPackets(t *testing.T) {
 					Total: len(data),
 				},
 				res,
+				cmpopts.EquateComparable(netip.Addr{}),
 				checker.IgnoreCmpPath("ControlMessages"),
 			); diff != "" {
 				t.Errorf("ep.Read: unexpected result (-want +got):\n%s", diff)
@@ -3282,10 +3287,10 @@ func (m *icmpv6Matcher) Match(_ stack.Hook, pkt *stack.PacketBuffer, _, _ string
 func TestRejectWith(t *testing.T) {
 	type natHook struct {
 		hook    stack.Hook
-		dstAddr tcpip.Address
+		dstAddr netip.Addr
 		matcher stack.Matcher
 
-		errorICMPDstAddr tcpip.Address
+		errorICMPDstAddr netip.Addr
 		errorICMPPayload []byte
 	}
 
@@ -3295,19 +3300,19 @@ func TestRejectWith(t *testing.T) {
 		errorICMPCode uint8
 	}
 
-	rxICMPv4EchoRequest := func(dst tcpip.Address) []byte {
-		return utils.ICMPv4Echo(utils.Host1IPv4Addr.AddressWithPrefix.Address, dst, ttl, header.ICMPv4Echo)
+	rxICMPv4EchoRequest := func(dst netip.Addr) []byte {
+		return utils.ICMPv4Echo(utils.Host1IPv4Addr.AddressWithPrefix.Addr(), dst, ttl, header.ICMPv4Echo)
 	}
 
-	rxICMPv6EchoRequest := func(dst tcpip.Address) []byte {
-		return utils.ICMPv6Echo(utils.Host1IPv6Addr.AddressWithPrefix.Address, dst, ttl, header.ICMPv6EchoRequest)
+	rxICMPv6EchoRequest := func(dst netip.Addr) []byte {
+		return utils.ICMPv6Echo(utils.Host1IPv6Addr.AddressWithPrefix.Addr(), dst, ttl, header.ICMPv6EchoRequest)
 	}
 
 	tests := []struct {
 		name              string
 		netProto          tcpip.NetworkProtocolNumber
-		rxICMPEchoRequest func(tcpip.Address) []byte
-		icmpChecker       func(*testing.T, *buffer.View, tcpip.Address, uint8, uint8, []byte)
+		rxICMPEchoRequest func(netip.Addr) []byte
+		icmpChecker       func(*testing.T, *buffer.View, netip.Addr, uint8, uint8, []byte)
 
 		natHooks []natHook
 
@@ -3320,11 +3325,11 @@ func TestRejectWith(t *testing.T) {
 			netProto:          header.IPv4ProtocolNumber,
 			rxICMPEchoRequest: rxICMPv4EchoRequest,
 
-			icmpChecker: func(t *testing.T, v *buffer.View, dstAddr tcpip.Address, icmpType, icmpCode uint8, origPayload []byte) {
+			icmpChecker: func(t *testing.T, v *buffer.View, dstAddr netip.Addr, icmpType, icmpCode uint8, origPayload []byte) {
 				t.Helper()
 
 				checker.IPv4(t, v,
-					checker.SrcAddr(utils.RouterNIC1IPv4Addr.AddressWithPrefix.Address),
+					checker.SrcAddr(utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr()),
 					checker.DstAddr(dstAddr),
 					checker.ICMPv4(
 						checker.ICMPv4Checksum(),
@@ -3337,24 +3342,24 @@ func TestRejectWith(t *testing.T) {
 			natHooks: []natHook{
 				{
 					hook:             stack.Input,
-					dstAddr:          utils.RouterNIC1IPv4Addr.AddressWithPrefix.Address,
+					dstAddr:          utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr(),
 					matcher:          &icmpv4Matcher{icmpType: header.ICMPv4Echo},
-					errorICMPDstAddr: utils.Host1IPv4Addr.AddressWithPrefix.Address,
-					errorICMPPayload: rxICMPv4EchoRequest(utils.RouterNIC1IPv4Addr.AddressWithPrefix.Address),
+					errorICMPDstAddr: utils.Host1IPv4Addr.AddressWithPrefix.Addr(),
+					errorICMPPayload: rxICMPv4EchoRequest(utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr()),
 				},
 				{
 					hook:             stack.Forward,
-					dstAddr:          utils.Host2IPv4Addr.AddressWithPrefix.Address,
+					dstAddr:          utils.Host2IPv4Addr.AddressWithPrefix.Addr(),
 					matcher:          &icmpv4Matcher{icmpType: header.ICMPv4Echo},
-					errorICMPDstAddr: utils.Host1IPv4Addr.AddressWithPrefix.Address,
-					errorICMPPayload: rxICMPv4EchoRequest(utils.Host2IPv4Addr.AddressWithPrefix.Address),
+					errorICMPDstAddr: utils.Host1IPv4Addr.AddressWithPrefix.Addr(),
+					errorICMPPayload: rxICMPv4EchoRequest(utils.Host2IPv4Addr.AddressWithPrefix.Addr()),
 				},
 				{
 					hook:             stack.Output,
-					dstAddr:          utils.RouterNIC1IPv4Addr.AddressWithPrefix.Address,
+					dstAddr:          utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr(),
 					matcher:          &icmpv4Matcher{icmpType: header.ICMPv4EchoReply},
-					errorICMPDstAddr: utils.RouterNIC1IPv4Addr.AddressWithPrefix.Address,
-					errorICMPPayload: utils.ICMPv4Echo(utils.RouterNIC1IPv4Addr.AddressWithPrefix.Address, utils.Host1IPv4Addr.AddressWithPrefix.Address, ttl, header.ICMPv4EchoReply),
+					errorICMPDstAddr: utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr(),
+					errorICMPPayload: utils.ICMPv4Echo(utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr(), utils.Host1IPv4Addr.AddressWithPrefix.Addr(), ttl, header.ICMPv4EchoReply),
 				},
 			},
 			rejectTarget: func(t *testing.T, netProto stack.NetworkProtocol, rejectWith int) stack.Target {
@@ -3407,11 +3412,11 @@ func TestRejectWith(t *testing.T) {
 			netProto:          header.IPv6ProtocolNumber,
 			rxICMPEchoRequest: rxICMPv6EchoRequest,
 
-			icmpChecker: func(t *testing.T, v *buffer.View, dstAddr tcpip.Address, icmpType, icmpCode uint8, origPayload []byte) {
+			icmpChecker: func(t *testing.T, v *buffer.View, dstAddr netip.Addr, icmpType, icmpCode uint8, origPayload []byte) {
 				t.Helper()
 
 				checker.IPv6(t, v,
-					checker.SrcAddr(utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address),
+					checker.SrcAddr(utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr()),
 					checker.DstAddr(dstAddr),
 					checker.ICMPv6(
 						checker.ICMPv6Type(header.ICMPv6Type(icmpType)),
@@ -3423,24 +3428,24 @@ func TestRejectWith(t *testing.T) {
 			natHooks: []natHook{
 				{
 					hook:             stack.Input,
-					dstAddr:          utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address,
+					dstAddr:          utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr(),
 					matcher:          &icmpv6Matcher{icmpType: header.ICMPv6EchoRequest},
-					errorICMPDstAddr: utils.Host1IPv6Addr.AddressWithPrefix.Address,
-					errorICMPPayload: rxICMPv6EchoRequest(utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address),
+					errorICMPDstAddr: utils.Host1IPv6Addr.AddressWithPrefix.Addr(),
+					errorICMPPayload: rxICMPv6EchoRequest(utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr()),
 				},
 				{
 					hook:             stack.Forward,
-					dstAddr:          utils.Host2IPv6Addr.AddressWithPrefix.Address,
+					dstAddr:          utils.Host2IPv6Addr.AddressWithPrefix.Addr(),
 					matcher:          &icmpv6Matcher{icmpType: header.ICMPv6EchoRequest},
-					errorICMPDstAddr: utils.Host1IPv6Addr.AddressWithPrefix.Address,
-					errorICMPPayload: rxICMPv6EchoRequest(utils.Host2IPv6Addr.AddressWithPrefix.Address),
+					errorICMPDstAddr: utils.Host1IPv6Addr.AddressWithPrefix.Addr(),
+					errorICMPPayload: rxICMPv6EchoRequest(utils.Host2IPv6Addr.AddressWithPrefix.Addr()),
 				},
 				{
 					hook:             stack.Output,
-					dstAddr:          utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address,
+					dstAddr:          utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr(),
 					matcher:          &icmpv6Matcher{icmpType: header.ICMPv6EchoReply},
-					errorICMPDstAddr: utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address,
-					errorICMPPayload: utils.ICMPv6Echo(utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address, utils.Host1IPv6Addr.AddressWithPrefix.Address, ttl, header.ICMPv6EchoReply),
+					errorICMPDstAddr: utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr(),
+					errorICMPPayload: utils.ICMPv6Echo(utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr(), utils.Host1IPv6Addr.AddressWithPrefix.Addr(), ttl, header.ICMPv6EchoReply),
 				},
 			},
 			rejectTarget: func(t *testing.T, netProto stack.NetworkProtocol, rejectWith int) stack.Target {
@@ -3550,19 +3555,19 @@ func TestRejectWithTCPReset(t *testing.T) {
 	tests := []struct {
 		name       string
 		netProto   tcpip.NetworkProtocolNumber
-		srcAddr    tcpip.Address
-		dstAddr    tcpip.Address
+		srcAddr    netip.Addr
+		dstAddr    netip.Addr
 		rejectWith int
-		genTCP     func(src, dst tcpip.Address) *stack.PacketBuffer
+		genTCP     func(src, dst netip.Addr) *stack.PacketBuffer
 		wantReset  bool
 	}{
 		{
 			name:       "IPv4",
 			netProto:   header.IPv4ProtocolNumber,
-			srcAddr:    utils.Host1IPv4Addr.AddressWithPrefix.Address,
-			dstAddr:    utils.RouterNIC1IPv4Addr.AddressWithPrefix.Address,
+			srcAddr:    utils.Host1IPv4Addr.AddressWithPrefix.Addr(),
+			dstAddr:    utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr(),
 			rejectWith: int(stack.RejectIPv4WithTCPReset),
-			genTCP: func(src, dst tcpip.Address) *stack.PacketBuffer {
+			genTCP: func(src, dst netip.Addr) *stack.PacketBuffer {
 				return genTCP4WithOpts(tcpOpts{
 					srcAddr:    src,
 					dstAddr:    dst,
@@ -3577,10 +3582,10 @@ func TestRejectWithTCPReset(t *testing.T) {
 		{
 			name:       "IPv6",
 			netProto:   header.IPv6ProtocolNumber,
-			srcAddr:    utils.Host1IPv6Addr.AddressWithPrefix.Address,
-			dstAddr:    utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address,
+			srcAddr:    utils.Host1IPv6Addr.AddressWithPrefix.Addr(),
+			dstAddr:    utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr(),
 			rejectWith: int(stack.RejectIPv6WithTCPReset),
-			genTCP: func(src, dst tcpip.Address) *stack.PacketBuffer {
+			genTCP: func(src, dst netip.Addr) *stack.PacketBuffer {
 				return genTCP6WithOpts(tcpOpts{
 					srcAddr:    src,
 					dstAddr:    dst,
@@ -3595,10 +3600,10 @@ func TestRejectWithTCPReset(t *testing.T) {
 		{
 			name:       "IPv6 First Fragment",
 			netProto:   header.IPv6ProtocolNumber,
-			srcAddr:    utils.Host1IPv6Addr.AddressWithPrefix.Address,
-			dstAddr:    utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address,
+			srcAddr:    utils.Host1IPv6Addr.AddressWithPrefix.Addr(),
+			dstAddr:    utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr(),
 			rejectWith: int(stack.RejectIPv6WithTCPReset),
-			genTCP: func(src, dst tcpip.Address) *stack.PacketBuffer {
+			genTCP: func(src, dst netip.Addr) *stack.PacketBuffer {
 				return genTCP6WithOpts(tcpOpts{
 					srcAddr:    src,
 					dstAddr:    dst,
@@ -3614,10 +3619,10 @@ func TestRejectWithTCPReset(t *testing.T) {
 		{
 			name:       "IPv6 Subsequent Fragment",
 			netProto:   header.IPv6ProtocolNumber,
-			srcAddr:    utils.Host1IPv6Addr.AddressWithPrefix.Address,
-			dstAddr:    utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address,
+			srcAddr:    utils.Host1IPv6Addr.AddressWithPrefix.Addr(),
+			dstAddr:    utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr(),
 			rejectWith: int(stack.RejectIPv6WithTCPReset),
-			genTCP: func(src, dst tcpip.Address) *stack.PacketBuffer {
+			genTCP: func(src, dst netip.Addr) *stack.PacketBuffer {
 				return genTCP6WithOpts(tcpOpts{
 					srcAddr:        src,
 					dstAddr:        dst,
@@ -3634,10 +3639,10 @@ func TestRejectWithTCPReset(t *testing.T) {
 		{
 			name:       "IPv4 Subsequent Fragment",
 			netProto:   header.IPv4ProtocolNumber,
-			srcAddr:    utils.Host1IPv4Addr.AddressWithPrefix.Address,
-			dstAddr:    utils.RouterNIC1IPv4Addr.AddressWithPrefix.Address,
+			srcAddr:    utils.Host1IPv4Addr.AddressWithPrefix.Addr(),
+			dstAddr:    utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr(),
 			rejectWith: int(stack.RejectIPv4WithTCPReset),
-			genTCP: func(src, dst tcpip.Address) *stack.PacketBuffer {
+			genTCP: func(src, dst netip.Addr) *stack.PacketBuffer {
 				return genTCP4WithOpts(tcpOpts{
 					srcAddr:        src,
 					dstAddr:        dst,
@@ -3738,6 +3743,152 @@ func TestRejectWithTCPReset(t *testing.T) {
 	}
 }
 
+var _ stack.Matcher = (*tcpDestinationPortMatcher)(nil)
+
+type tcpDestinationPortMatcher struct {
+	port uint16
+}
+
+func (*tcpDestinationPortMatcher) Name() string {
+	return "tcpDestinationPortMatcher"
+}
+
+func (m *tcpDestinationPortMatcher) Match(_ stack.Hook, pkt *stack.PacketBuffer, _, _ string) (matches, hotdrop bool) {
+	tcp := header.TCP(pkt.TransportHeader().Slice())
+	if len(tcp) < header.TCPMinimumSize {
+		return false, true
+	}
+
+	return tcp.DestinationPort() == m.port, false
+}
+
+func TestRejectResetsConnect(t *testing.T) {
+	const port = 12345
+
+	tests := []struct {
+		name     string
+		netProto tcpip.NetworkProtocolNumber
+		addr     netip.Prefix
+		hook     stack.Hook
+	}{
+		{
+			name:     "IPv4 Input",
+			netProto: ipv4.ProtocolNumber,
+			addr:     utils.Ipv4Addr,
+			hook:     stack.Input,
+		},
+		{
+			name:     "IPv4 Output",
+			netProto: ipv4.ProtocolNumber,
+			addr:     utils.Ipv4Addr,
+			hook:     stack.Output,
+		},
+		{
+			name:     "IPv6 Input",
+			netProto: ipv6.ProtocolNumber,
+			addr:     utils.Ipv6Addr,
+			hook:     stack.Input,
+		},
+		{
+			name:     "IPv6 Output",
+			netProto: ipv6.ProtocolNumber,
+			addr:     utils.Ipv6Addr,
+			hook:     stack.Output,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+			})
+			defer s.Destroy()
+
+			if err := s.CreateNIC(nicID, loopback.New()); err != nil {
+				t.Fatalf("CreateNIC(%d, _) = %s", nicID, err)
+			}
+			protocolAddr := tcpip.ProtocolAddress{
+				Protocol:          test.netProto,
+				AddressWithPrefix: test.addr,
+			}
+			if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr, err)
+			}
+			s.SetRouteTable([]tcpip.Route{
+				{
+					Destination: test.addr.Masked(),
+					NIC:         nicID,
+				},
+			})
+
+			ipv6 := test.netProto == ipv6.ProtocolNumber
+			ipt := s.IPTables()
+			filter := ipt.GetTable(stack.FilterID, ipv6)
+			ruleIdx := filter.BuiltinChains[test.hook]
+			filter.Rules[ruleIdx].Filter = stack.IPHeaderFilter{
+				Protocol:      header.TCPProtocolNumber,
+				CheckProtocol: true,
+			}
+			filter.Rules[ruleIdx].Matchers = []stack.Matcher{&tcpDestinationPortMatcher{port: port}}
+			netInst := s.NetworkProtocolInstance(test.netProto)
+			if ipv6 {
+				filter.Rules[ruleIdx].Target = &stack.RejectIPv6Target{
+					Handler:    netInst.(stack.RejectIPv6WithHandler),
+					RejectWith: stack.RejectIPv6WithTCPReset,
+				}
+			} else {
+				filter.Rules[ruleIdx].Target = &stack.RejectIPv4Target{
+					Handler:    netInst.(stack.RejectIPv4WithHandler),
+					RejectWith: stack.RejectIPv4WithTCPReset,
+				}
+			}
+			filter.Rules[ruleIdx+1].Target = &stack.AcceptTarget{}
+			ipt.ForceReplaceTable(stack.FilterID, filter, ipv6)
+
+			var listenerWQ waiter.Queue
+			listenerEP, err := s.NewEndpoint(tcp.ProtocolNumber, test.netProto, &listenerWQ)
+			if err != nil {
+				t.Fatalf("s.NewEndpoint(%d, %d, _): %s", tcp.ProtocolNumber, test.netProto, err)
+			}
+			defer listenerEP.Close()
+			if err := listenerEP.Bind(tcpip.FullAddress{Port: port}); err != nil {
+				t.Fatalf("listenerEP.Bind(%d): %s", port, err)
+			}
+			if err := listenerEP.Listen(1); err != nil {
+				t.Fatalf("listenerEP.Listen(1): %s", err)
+			}
+
+			var wq waiter.Queue
+			we, ch := waiter.NewChannelEntry(waiter.WritableEvents | waiter.EventErr)
+			wq.EventRegister(&we)
+			defer wq.EventUnregister(&we)
+			ep, err := s.NewEndpoint(tcp.ProtocolNumber, test.netProto, &wq)
+			if err != nil {
+				t.Fatalf("s.NewEndpoint(%d, %d, _): %s", tcp.ProtocolNumber, test.netProto, err)
+			}
+			defer ep.Close()
+
+			connectAddr := tcpip.FullAddress{Addr: test.addr.Addr(), Port: port}
+			if err := ep.Connect(connectAddr); err != nil {
+				if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
+					t.Fatalf("ep.Connect(%#v): %s", connectAddr, err)
+				}
+			}
+			select {
+			case <-ch:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for ep.Connect(%#v) to be refused", connectAddr)
+			}
+			if err := ep.LastError(); err == nil {
+				t.Errorf("got ep.LastError() = nil, want = %s", &tcpip.ErrConnectionRefused{})
+			} else if _, ok := err.(*tcpip.ErrConnectionRefused); !ok {
+				t.Errorf("got ep.LastError() = %s, want = %s", err, &tcpip.ErrConnectionRefused{})
+			}
+		})
+	}
+}
+
 // TestInvalidTransportHeader tests that bad transport headers (with a bad
 // length/offset field) don't panic.
 func TestInvalidTransportHeader(t *testing.T) {
@@ -3818,8 +3969,8 @@ type tcpOpts struct {
 	seq            uint32
 	ack            uint32
 	checksum       *uint16
-	srcAddr        tcpip.Address
-	dstAddr        tcpip.Address
+	srcAddr        netip.Addr
+	dstAddr        netip.Addr
 	pktSize        int
 	dataOffset     uint8
 	fragmentOffset uint16
@@ -3984,4 +4135,244 @@ func genUDP6(offset int8) *stack.PacketBuffer {
 
 	buf := buffer.MakeWithData(append([]byte{}, hdr.View()...))
 	return stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buf})
+}
+
+func TestMasqueradePortRange(t *testing.T) {
+	const (
+		srcPort    = 6000
+		dstPort    = 5432
+		mappedPort = 5000
+	)
+
+	tests := []struct {
+		name       string
+		netProto   tcpip.NetworkProtocolNumber
+		transProto tcpip.TransportProtocolNumber
+		buf        []byte
+		check      func(*testing.T, *buffer.View)
+	}{
+		{
+			name:       "IPv4 UDP",
+			netProto:   ipv4.ProtocolNumber,
+			transProto: header.UDPProtocolNumber,
+			buf:        udpv4Packet(utils.Host2IPv4Addr.AddressWithPrefix.Addr(), utils.Host1IPv4Addr.AddressWithPrefix.Addr(), srcPort, dstPort, 0 /* dataSize */),
+			check: func(t *testing.T, v *buffer.View) {
+				checker.IPv4(t, v,
+					checker.SrcAddr(utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr()),
+					checker.UDP(checker.SrcPort(mappedPort), checker.DstPort(dstPort)),
+				)
+			},
+		},
+		{
+			name:       "IPv4 TCP",
+			netProto:   ipv4.ProtocolNumber,
+			transProto: header.TCPProtocolNumber,
+			buf:        tcpv4Packet(utils.Host2IPv4Addr.AddressWithPrefix.Addr(), utils.Host1IPv4Addr.AddressWithPrefix.Addr(), srcPort, dstPort, 0 /* dataSize */),
+			check: func(t *testing.T, v *buffer.View) {
+				checker.IPv4(t, v,
+					checker.SrcAddr(utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr()),
+					checker.TCP(checker.SrcPort(mappedPort), checker.DstPort(dstPort)),
+				)
+			},
+		},
+		{
+			name:       "IPv6 UDP",
+			netProto:   ipv6.ProtocolNumber,
+			transProto: header.UDPProtocolNumber,
+			buf:        udpv6Packet(utils.Host2IPv6Addr.AddressWithPrefix.Addr(), utils.Host1IPv6Addr.AddressWithPrefix.Addr(), srcPort, dstPort, 4 /* dataSize */),
+			check: func(t *testing.T, v *buffer.View) {
+				checker.IPv6WithExtHdr(t, v,
+					checker.SrcAddr(utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr()),
+					checker.UDP(checker.SrcPort(mappedPort), checker.DstPort(dstPort), func(t *testing.T, transport header.Transport) {
+						t.Helper()
+						udp := transport.(header.UDP)
+						if !udp.IsChecksumValid(utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr(), utils.Host1IPv6Addr.AddressWithPrefix.Addr(), checksum.Checksum(udp.Payload(), 0)) {
+							t.Errorf("invalid UDP checksum: %#x", udp.Checksum())
+						}
+					}),
+				)
+			},
+		},
+		{
+			name:       "IPv6 TCP",
+			netProto:   ipv6.ProtocolNumber,
+			transProto: header.TCPProtocolNumber,
+			buf:        tcpv6Packet(utils.Host2IPv6Addr.AddressWithPrefix.Addr(), utils.Host1IPv6Addr.AddressWithPrefix.Addr(), srcPort, dstPort, 4 /* dataSize */),
+			check: func(t *testing.T, v *buffer.View) {
+				checker.IPv6WithExtHdr(t, v,
+					checker.SrcAddr(utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr()),
+					checker.TCP(checker.SrcPort(mappedPort), checker.DstPort(dstPort)),
+				)
+			},
+		},
+	}
+
+	for _, test := range tests {
+		if test.netProto != header.IPv6ProtocolNumber {
+			continue
+		}
+		for _, extension := range []struct {
+			name string
+			kind header.IPv6ExtensionHeaderIdentifier
+		}{
+			{name: "HopByHop", kind: header.IPv6HopByHopOptionsExtHdrIdentifier},
+			{name: "DestinationOptions", kind: header.IPv6DestinationOptionsExtHdrIdentifier},
+		} {
+			extended := test
+			extended.name += "/" + extension.name
+			extended.buf = append([]byte(nil), test.buf[:header.IPv6MinimumSize]...)
+			extended.buf = append(extended.buf, byte(test.transProto), 0, 0, 0, 0, 0, 0, 0)
+			extended.buf = append(extended.buf, test.buf[header.IPv6MinimumSize:]...)
+			ip := header.IPv6(extended.buf)
+			ip.SetNextHeader(uint8(extension.kind))
+			ip.SetPayloadLength(uint16(len(extended.buf) - header.IPv6MinimumSize))
+			tests = append(tests, extended)
+		}
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol, tcp.NewProtocol},
+			})
+			defer s.Destroy()
+
+			ep1 := channel.New(1, header.IPv6MinimumMTU, "")
+			ep2 := channel.New(1, header.IPv6MinimumMTU, "")
+			utils.SetupRouterStack(t, s, ep1, ep2)
+
+			setupSNAT(t, s, test.netProto, test.transProto, &stack.MasqueradeTarget{
+				NetworkProtocol: test.netProto,
+				Ports:           stack.PortOrIdentRange{Start: mappedPort, Size: 1},
+			})
+
+			ep2.InjectInbound(test.netProto, stack.NewPacketBuffer(stack.PacketBufferOptions{
+				Payload: buffer.MakeWithData(test.buf),
+			}))
+			pkt := ep1.Read()
+			if pkt == nil {
+				t.Fatal("expected to read a packet on ep1")
+			}
+			v := stack.PayloadSince(pkt.NetworkHeader())
+			defer v.Release()
+			pkt.DecRef()
+			test.check(t, v)
+		})
+	}
+}
+
+// TestOutputDNATReroutesByDestination tests that a locally generated packet
+// whose destination is rewritten by OUTPUT DNAT is routed by its new
+// destination, even when its source address belongs to a different NIC, and
+// keeps its source address. This matches Linux ip_route_me_harder and
+// ip6_route_me_harder.
+func TestOutputDNATReroutesByDestination(t *testing.T) {
+	const port = 8080
+
+	tests := []struct {
+		name         string
+		netProto     tcpip.NetworkProtocolNumber
+		defaultRoute netip.Prefix
+		// preDNATDst is reached through NIC1's default route, so the packet's
+		// source is NIC1's address.
+		preDNATDst netip.Addr
+		srcAddr    netip.Addr
+		// backend is only reachable through NIC2.
+		backend netip.Addr
+		check   func(*testing.T, *buffer.View, ...checker.NetworkChecker)
+	}{
+		{
+			name:         "IPv4",
+			netProto:     ipv4.ProtocolNumber,
+			defaultRoute: header.IPv4EmptySubnet,
+			preDNATDst:   testutil.MustParse4("203.0.113.10"),
+			srcAddr:      utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr(),
+			backend:      utils.Host2IPv4Addr.AddressWithPrefix.Addr(),
+			check:        checker.IPv4,
+		},
+		{
+			name:         "IPv6",
+			netProto:     ipv6.ProtocolNumber,
+			defaultRoute: header.IPv6EmptySubnet,
+			preDNATDst:   testutil.MustParse6("2001:db8::10"),
+			srcAddr:      utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr(),
+			backend:      utils.Host2IPv6Addr.AddressWithPrefix.Addr(),
+			check:        checker.IPv6,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+			})
+			defer s.Destroy()
+
+			ep1 := channel.New(1, header.IPv6MinimumMTU, "")
+			ep2 := channel.New(1, header.IPv6MinimumMTU, "")
+			// Force rerouting to transition from hardware checksum offload on
+			// NIC1 to software checksumming on NIC2.
+			ep1.LinkEPCapabilities = stack.CapabilityTXChecksumOffload
+			utils.SetupRouterStack(t, s, ep1, ep2)
+			s.AddRoute(tcpip.Route{Destination: test.defaultRoute, NIC: utils.RouterNICID1})
+
+			setupNAT(t, s, test.netProto, stack.Output,
+				stack.IPHeaderFilter{
+					Protocol:      udp.ProtocolNumber,
+					CheckProtocol: true,
+				},
+				&stack.DNATTarget{
+					NetworkProtocol: test.netProto,
+					Addr:            test.backend,
+					Port:            port,
+					ChangeAddress:   true,
+					ChangePort:      true,
+				})
+
+			var wq waiter.Queue
+			ep, err := s.NewEndpoint(udp.ProtocolNumber, test.netProto, &wq)
+			if err != nil {
+				t.Fatalf("s.NewEndpoint(%d, %d, _): %s", udp.ProtocolNumber, test.netProto, err)
+			}
+			defer ep.Close()
+
+			var r bytes.Reader
+			r.Reset([]byte{1, 2, 3, 4})
+			wOpts := tcpip.WriteOptions{To: &tcpip.FullAddress{Addr: test.preDNATDst, Port: port}}
+			if _, err := ep.Write(&r, wOpts); err != nil {
+				t.Fatalf("ep.Write(_, %#v): %s", wOpts, err)
+			}
+
+			if pkt := ep1.Read(); pkt != nil {
+				pkt.DecRef()
+				t.Errorf("got a packet on NIC1, want the DNATed packet to leave through NIC2 only")
+			}
+			pkt := ep2.Read()
+			if pkt == nil {
+				t.Fatal("expected the DNATed packet on NIC2")
+			}
+			v := stack.PayloadSince(pkt.NetworkHeader())
+			defer v.Release()
+			pkt.DecRef()
+			test.check(t, v,
+				checker.SrcAddr(test.srcAddr),
+				checker.DstAddr(test.backend),
+				checker.UDP(
+					checker.DstPort(port),
+					func(t *testing.T, transportHdr header.Transport) {
+						t.Helper()
+						udp, ok := transportHdr.(header.UDP)
+						if !ok {
+							t.Fatalf("got transport header type %T, want header.UDP", transportHdr)
+						}
+						if !udp.IsChecksumValid(test.srcAddr, test.backend, checksum.Checksum(udp.Payload(), 0)) {
+							t.Errorf("invalid UDP checksum: %#x", udp.Checksum())
+						}
+					},
+				),
+			)
+		})
+	}
 }

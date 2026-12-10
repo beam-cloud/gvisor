@@ -19,10 +19,11 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
-	"runtime"
+	"net/netip"
 	"strings"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/gomaxprocs"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/header/parse"
@@ -89,24 +90,44 @@ const (
 type protocol struct {
 	stack *stack.Stack
 
-	mu                         protocolRWMutex `state:"nosave"`
-	sackEnabled                bool
-	recovery                   tcpip.TCPRecovery
-	delayEnabled               bool
-	alwaysUseSynCookies        bool
-	sendBufferSize             tcpip.TCPSendBufferSizeRangeOption
-	recvBufferSize             tcpip.TCPReceiveBufferSizeRangeOption
-	congestionControl          string
+	mu protocolRWMutex `state:"nosave"`
+
+	// +checklocks:mu
+	sackEnabled bool
+	// +checklocks:mu
+	recovery tcpip.TCPRecovery
+	// +checklocks:mu
+	delayEnabled bool
+	// +checklocks:mu
+	alwaysUseSynCookies bool
+	// +checklocks:mu
+	sendBufferSize tcpip.TCPSendBufferSizeRangeOption
+	// +checklocks:mu
+	recvBufferSize tcpip.TCPReceiveBufferSizeRangeOption
+	// +checklocks:mu
+	congestionControl string
+	// availableCongestionControl is immutable after construction.
 	availableCongestionControl []string
-	moderateReceiveBuffer      bool
-	lingerTimeout              time.Duration
-	timeWaitTimeout            time.Duration
-	timeWaitReuse              tcpip.TCPTimeWaitReuseOption
-	minRTO                     time.Duration
-	maxRTO                     time.Duration
-	maxRetries                 uint32
-	synRetries                 uint8
-	dispatcher                 dispatcher
+	// +checklocks:mu
+	moderateReceiveBuffer bool
+	// +checklocks:mu
+	delayedACK bool
+	// +checklocks:mu
+	lingerTimeout time.Duration
+	// +checklocks:mu
+	timeWaitTimeout time.Duration
+	// +checklocks:mu
+	timeWaitReuse tcpip.TCPTimeWaitReuseOption
+	// +checklocks:mu
+	minRTO time.Duration
+	// +checklocks:mu
+	maxRTO time.Duration
+	// +checklocks:mu
+	maxRetries uint32
+	// +checklocks:mu
+	synRetries uint8
+
+	dispatcher dispatcher
 
 	// probe, if not nil, will be invoked any time an endpoint receives a
 	// TCP segment.
@@ -135,11 +156,6 @@ func (p *protocol) NewEndpoint(netProto tcpip.NetworkProtocolNumber, waiterQueue
 // unsupported. It implements stack.TransportProtocol.NewRawEndpoint.
 func (p *protocol) NewRawEndpoint(netProto tcpip.NetworkProtocolNumber, waiterQueue *waiter.Queue) (tcpip.Endpoint, tcpip.Error) {
 	return raw.NewEndpoint(p.stack, netProto, header.TCPProtocolNumber, waiterQueue)
-}
-
-// MinimumPacketSize returns the minimum valid tcp packet size.
-func (*protocol) MinimumPacketSize() int {
-	return header.TCPMinimumSize
 }
 
 // ParsePorts returns the source and destination ports stored in the given tcp
@@ -181,9 +197,9 @@ func (p *protocol) HandleUnknownDestinationPacket(id stack.TransportEndpointID, 
 	return stack.UnknownDestinationPacketHandled
 }
 
-func (p *protocol) tsOffset(src, dst tcpip.Address) tcp.TSOffset {
+func (p *protocol) tsOffset(src, dst netip.Addr) tcp.TSOffset {
 	// Initialize a random tsOffset that will be added to the recentTS
-	// everytime the timestamp is sent when the Timestamp option is enabled.
+	// every time the timestamp is sent when the Timestamp option is enabled.
 	//
 	// See https://tools.ietf.org/html/rfc7323#section-5.4 for details on
 	// why this is required.
@@ -259,6 +275,8 @@ func replyWithReset(st *stack.Stack, s *segment, tos, ipv4TTL uint8, ipv6HopLimi
 }
 
 // SetOption implements stack.TransportProtocol.SetOption.
+//
+// +checklocksexclude:p.mu
 func (p *protocol) SetOption(option tcpip.SettableTransportProtocolOption) tcpip.Error {
 	switch v := option.(type) {
 	case *tcpip.TCPSACKEnabled:
@@ -313,6 +331,12 @@ func (p *protocol) SetOption(option tcpip.SettableTransportProtocolOption) tcpip
 	case *tcpip.TCPModerateReceiveBufferOption:
 		p.mu.Lock()
 		p.moderateReceiveBuffer = bool(*v)
+		p.mu.Unlock()
+		return nil
+
+	case *tcpip.TCPDelayedACKEnabled:
+		p.mu.Lock()
+		p.delayedACK = bool(*v)
 		p.mu.Unlock()
 		return nil
 
@@ -395,13 +419,22 @@ func (p *protocol) SetOption(option tcpip.SettableTransportProtocolOption) tcpip
 	}
 }
 
+// sackPermitted reports whether the stack allows SACK negotiation.
+//
+// +checklocksexclude:p.mu
+func (p *protocol) sackPermitted() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.sackEnabled
+}
+
 // Option implements stack.TransportProtocol.Option.
+//
+// +checklocksexclude:p.mu
 func (p *protocol) Option(option tcpip.GettableTransportProtocolOption) tcpip.Error {
 	switch v := option.(type) {
 	case *tcpip.TCPSACKEnabled:
-		p.mu.RLock()
-		*v = tcpip.TCPSACKEnabled(p.sackEnabled)
-		p.mu.RUnlock()
+		*v = tcpip.TCPSACKEnabled(p.sackPermitted())
 		return nil
 
 	case *tcpip.TCPRecovery:
@@ -443,6 +476,12 @@ func (p *protocol) Option(option tcpip.GettableTransportProtocolOption) tcpip.Er
 	case *tcpip.TCPModerateReceiveBufferOption:
 		p.mu.RLock()
 		*v = tcpip.TCPModerateReceiveBufferOption(p.moderateReceiveBuffer)
+		p.mu.RUnlock()
+		return nil
+
+	case *tcpip.TCPDelayedACKEnabled:
+		p.mu.RLock()
+		*v = tcpip.TCPDelayedACKEnabled(p.delayedACK)
 		p.mu.RUnlock()
 		return nil
 
@@ -500,6 +539,8 @@ func (p *protocol) Option(option tcpip.GettableTransportProtocolOption) tcpip.Er
 }
 
 // SendBufferSize implements stack.SendBufSizeProto.
+//
+// +checklocksexclude:p.mu
 func (p *protocol) SendBufferSize() tcpip.TCPSendBufferSizeRangeOption {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -587,6 +628,7 @@ func newProtocol(s *stack.Stack, cc string, probe TCPProbeFunc) stack.TransportP
 		congestionControl:          cc,
 		availableCongestionControl: []string{ccReno, ccCubic},
 		moderateReceiveBuffer:      true,
+		delayedACK:                 true,
 		lingerTimeout:              DefaultTCPLingerTimeout,
 		timeWaitTimeout:            DefaultTCPTimeWaitTimeout,
 		timeWaitReuse:              tcpip.TCPTimeWaitReuseLoopbackOnly,
@@ -599,8 +641,15 @@ func newProtocol(s *stack.Stack, cc string, probe TCPProbeFunc) stack.TransportP
 		tsOffsetSecret:             tsOffsetSecret,
 		probe:                      probe,
 	}
-	p.dispatcher.init(s.InsecureRNG(), runtime.GOMAXPROCS(0))
+	p.dispatcher.init(s.InsecureRNG(), gomaxprocs.Base())
 	return &p
+}
+
+// delayedACKEnabled returns the value of tcpip.TCPDelayedACKEnabled.
+func (p *protocol) delayedACKEnabled() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.delayedACK
 }
 
 // protocolFromStack retrieves the tcp.protocol instance from stack s.

@@ -15,7 +15,9 @@
 package ports
 
 import (
+	"fmt"
 	"math"
+	"net/netip"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -36,12 +38,12 @@ var (
 
 type portReserveTestAction struct {
 	port    uint16
-	ip      tcpip.Address
+	ip      netip.Addr
 	want    tcpip.Error
 	flags   Flags
 	release bool
 	device  tcpip.NICID
-	dest    tcpip.FullAddress
+	dest    netip.AddrPort
 }
 
 func TestPortReservation(t *testing.T) {
@@ -281,44 +283,44 @@ func TestPortReservation(t *testing.T) {
 		}, {
 			tname: "bind tuple with reuseaddr, and then wildcard with reuseaddr",
 			actions: []portReserveTestAction{
-				{port: 24, ip: fakeIPAddress, flags: Flags{TupleOnly: true}, dest: tcpip.FullAddress{Addr: fakeIPAddress, Port: 24}, want: nil},
-				{port: 24, ip: fakeIPAddress, flags: Flags{TupleOnly: true}, dest: tcpip.FullAddress{}, want: nil},
+				{port: 24, ip: fakeIPAddress, flags: Flags{TupleOnly: true}, dest: netip.AddrPortFrom(fakeIPAddress, 24), want: nil},
+				{port: 24, ip: fakeIPAddress, flags: Flags{TupleOnly: true}, dest: netip.AddrPort{}, want: nil},
 			},
 		}, {
 			tname: "bind tuple with reuseaddr, and then wildcard",
 			actions: []portReserveTestAction{
-				{port: 24, ip: fakeIPAddress, flags: Flags{TupleOnly: true}, dest: tcpip.FullAddress{Addr: fakeIPAddress, Port: 24}, want: nil},
+				{port: 24, ip: fakeIPAddress, flags: Flags{TupleOnly: true}, dest: netip.AddrPortFrom(fakeIPAddress, 24), want: nil},
 				{port: 24, ip: fakeIPAddress, want: &tcpip.ErrPortInUse{}},
 			},
 		}, {
 			tname: "bind wildcard with reuseaddr, and then tuple with reuseaddr",
 			actions: []portReserveTestAction{
-				{port: 24, ip: fakeIPAddress, flags: Flags{TupleOnly: true}, dest: tcpip.FullAddress{}, want: nil},
-				{port: 24, ip: fakeIPAddress, flags: Flags{TupleOnly: true}, dest: tcpip.FullAddress{Addr: fakeIPAddress, Port: 24}, want: nil},
+				{port: 24, ip: fakeIPAddress, flags: Flags{TupleOnly: true}, dest: netip.AddrPort{}, want: nil},
+				{port: 24, ip: fakeIPAddress, flags: Flags{TupleOnly: true}, dest: netip.AddrPortFrom(fakeIPAddress, 24), want: nil},
 			},
 		}, {
 			tname: "bind tuple with reuseaddr, and then wildcard",
 			actions: []portReserveTestAction{
 				{port: 24, ip: fakeIPAddress, want: nil},
-				{port: 24, ip: fakeIPAddress, flags: Flags{TupleOnly: true}, dest: tcpip.FullAddress{Addr: fakeIPAddress, Port: 24}, want: &tcpip.ErrPortInUse{}},
+				{port: 24, ip: fakeIPAddress, flags: Flags{TupleOnly: true}, dest: netip.AddrPortFrom(fakeIPAddress, 24), want: &tcpip.ErrPortInUse{}},
 			},
 		}, {
 			tname: "bind two tuples with reuseaddr",
 			actions: []portReserveTestAction{
-				{port: 24, ip: fakeIPAddress, flags: Flags{TupleOnly: true}, dest: tcpip.FullAddress{Addr: fakeIPAddress, Port: 24}, want: nil},
-				{port: 24, ip: fakeIPAddress, flags: Flags{TupleOnly: true}, dest: tcpip.FullAddress{Addr: fakeIPAddress, Port: 25}, want: nil},
+				{port: 24, ip: fakeIPAddress, flags: Flags{TupleOnly: true}, dest: netip.AddrPortFrom(fakeIPAddress, 24), want: nil},
+				{port: 24, ip: fakeIPAddress, flags: Flags{TupleOnly: true}, dest: netip.AddrPortFrom(fakeIPAddress, 25), want: nil},
 			},
 		}, {
 			tname: "bind two tuples",
 			actions: []portReserveTestAction{
-				{port: 24, ip: fakeIPAddress, dest: tcpip.FullAddress{Addr: fakeIPAddress, Port: 24}, want: nil},
-				{port: 24, ip: fakeIPAddress, dest: tcpip.FullAddress{Addr: fakeIPAddress, Port: 25}, want: nil},
+				{port: 24, ip: fakeIPAddress, dest: netip.AddrPortFrom(fakeIPAddress, 24), want: nil},
+				{port: 24, ip: fakeIPAddress, dest: netip.AddrPortFrom(fakeIPAddress, 25), want: nil},
 			},
 		}, {
 			tname: "bind wildcard, and then tuple with reuseaddr",
 			actions: []portReserveTestAction{
-				{port: 24, ip: fakeIPAddress, dest: tcpip.FullAddress{}, want: nil},
-				{port: 24, ip: fakeIPAddress, flags: Flags{TupleOnly: true}, dest: tcpip.FullAddress{Addr: fakeIPAddress, Port: 24}, want: &tcpip.ErrPortInUse{}},
+				{port: 24, ip: fakeIPAddress, dest: netip.AddrPort{}, want: nil},
+				{port: 24, ip: fakeIPAddress, flags: Flags{TupleOnly: true}, dest: netip.AddrPortFrom(fakeIPAddress, 24), want: &tcpip.ErrPortInUse{}},
 			},
 		}, {
 			tname: "bind wildcard twice with reuseaddr",
@@ -339,8 +341,7 @@ func TestPortReservation(t *testing.T) {
 					portRes := Reservation{
 						Networks:     net,
 						Transport:    fakeTransNumber,
-						Addr:         test.ip,
-						Port:         test.port,
+						Local:        netip.AddrPortFrom(test.ip, test.port),
 						Flags:        test.flags,
 						BindToDevice: test.device,
 						Dest:         test.dest,
@@ -351,8 +352,7 @@ func TestPortReservation(t *testing.T) {
 				portRes := Reservation{
 					Networks:     net,
 					Transport:    fakeTransNumber,
-					Addr:         test.ip,
-					Port:         test.port,
+					Local:        netip.AddrPortFrom(test.ip, test.port),
 					Flags:        test.flags,
 					BindToDevice: test.device,
 					Dest:         test.dest,
@@ -366,6 +366,56 @@ func TestPortReservation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReservePortWithoutPortSkipsReusablePorts(t *testing.T) {
+	const port = 16000
+	for _, flags := range []Flags{{MostRecent: true}, {LoadBalanced: true}} {
+		for _, test := range []struct {
+			name          string
+			device        tcpip.NICID
+			pickDevice    tcpip.NICID
+			wantPickError tcpip.Error
+		}{
+			{name: "no device", device: 0, pickDevice: 0, wantPickError: &tcpip.ErrNoPortAvailable{}},
+			{name: "pick on device", device: 0, pickDevice: 1, wantPickError: &tcpip.ErrNoPortAvailable{}},
+			{name: "held on device", device: 1, pickDevice: 0, wantPickError: &tcpip.ErrNoPortAvailable{}},
+			{name: "same device", device: 1, pickDevice: 1, wantPickError: &tcpip.ErrNoPortAvailable{}},
+			{name: "other device", device: 1, pickDevice: 2, wantPickError: nil},
+		} {
+			t.Run(fmt.Sprintf("%+v/%s", flags, test.name), func(t *testing.T) {
+				pm := NewPortManager()
+				if err := pm.SetPortRange(port, port); err != nil {
+					t.Fatalf("pm.SetPortRange(%d, %d) = %s", port, port, err)
+				}
+				rng := cryptorand.RNGFrom(cryptorand.Reader)
+				res := Reservation{
+					Networks:     []tcpip.NetworkProtocolNumber{fakeNetworkNumber},
+					Transport:    fakeTransNumber,
+					Local:        netip.AddrPortFrom(fakeIPAddress, port),
+					Flags:        flags,
+					BindToDevice: test.device,
+				}
+				if _, err := pm.ReservePort(rng, res, nil /* testPort */); err != nil {
+					t.Fatalf("pm.ReservePort(_, %+v, nil) = %s", res, err)
+				}
+
+				// A specified port is shared through the reuse flag.
+				res.BindToDevice = test.pickDevice
+				if _, err := pm.ReservePort(rng, res, nil /* testPort */); err != nil {
+					t.Fatalf("pm.ReservePort(_, %+v, nil) = %s", res, err)
+				}
+				pm.ReleasePort(res)
+
+				// A picked port must not be in use.
+				res.Local = netip.AddrPortFrom(fakeIPAddress, 0)
+				gotPort, err := pm.ReservePort(rng, res, nil /* testPort */)
+				if diff := cmp.Diff(test.wantPickError, err); diff != "" {
+					t.Fatalf("pm.ReservePort(_, %+v, nil) = (%d, %v), unexpected error (-want +got):\n%s", res, gotPort, err, diff)
+				}
+			})
+		}
 	}
 }
 

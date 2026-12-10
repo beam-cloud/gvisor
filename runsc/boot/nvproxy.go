@@ -50,7 +50,9 @@ const (
 // setNvproxyDeviceRemapMetadata records the set of accessible GPUs for
 // remapping after restore. This is required even when no GPU device file is
 // open: the restored devfs still contains device nodes with saved minor
-// numbers, which may differ from the newly assigned GPUs.
+// numbers, which may differ from the newly assigned GPUs, and CUDA state saved
+// by cuda-checkpoint names GPUs by UUID, so restoring it onto other GPUs needs
+// the same old-to-new association (see nvproxy.CUDADeviceMap).
 func (l *Loader) setNvproxyDeviceRemapMetadata(saveOpts *state.SaveOpts) error {
 	ctx := l.k.SupervisorContext()
 	ids, err := getNvproxyDeviceRemapIDs(ctx, l.k, l.GetContainerSpecs(), l.root.conf)
@@ -155,24 +157,12 @@ func collectContainerNvidiaRegularDevices(ctx context.Context, spec *specs.Spec,
 		}
 	}
 	if specutils.GPUFunctionalityRequestedViaHook(spec, conf) {
-		names, err := devClient.DirentNames(ctx)
+		goferMinors, err := nvidiaRegularDeviceMinorsFromGofer(ctx, devClient)
 		if err != nil {
-			return gotAny, fmt.Errorf("failed to get names of dirents from dev gofer: %w", err)
+			return gotAny, err
 		}
-		nvidiaDeviceRegex := regexp.MustCompile(`^nvidia(\d+)$`)
-		for _, name := range names {
-			ms := nvidiaDeviceRegex.FindStringSubmatch(name)
-			if ms == nil {
-				continue
-			}
-			minor, err := strconv.ParseUint(ms[1], 10, 32)
-			if err != nil {
-				return gotAny, fmt.Errorf("invalid nvidia device name %q: %w", name, err)
-			}
-			if minor > nvgpu.NV_MINOR_DEVICE_NUMBER_REGULAR_MAX {
-				return gotAny, fmt.Errorf("invalid nvidia regular minor device number %d", minor)
-			}
-			minors[uint32(minor)] = devClient
+		for _, minor := range goferMinors {
+			minors[minor] = devClient
 			gotAny = true
 		}
 	}
@@ -286,4 +276,81 @@ func (l *Loader) createRemappedNvproxyDeviceFiles(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// nvidiaRegularDeviceMinorsFromGofer returns the minor device numbers of the
+// nvidia regular devices (i.e. /dev/nvidia#) visible in devClient's directory.
+func nvidiaRegularDeviceMinorsFromGofer(ctx context.Context, devClient *devutil.GoferClient) ([]uint32, error) {
+	if devClient == nil {
+		return nil, fmt.Errorf("dev gofer client not found")
+	}
+	names, err := devClient.DirentNames(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get names of dirents from dev gofer: %w", err)
+	}
+	nvidiaDeviceRegex := regexp.MustCompile(`^nvidia(\d+)$`)
+	var minors []uint32
+	for _, name := range names {
+		ms := nvidiaDeviceRegex.FindStringSubmatch(name)
+		if ms == nil {
+			continue
+		}
+		minor, err := strconv.ParseUint(ms[1], 10, 32)
+		if err != nil {
+			return nil, fmt.Errorf("invalid nvidia device name %q: %w", name, err)
+		}
+		if minor > nvgpu.NV_MINOR_DEVICE_NUMBER_REGULAR_MAX {
+			return nil, fmt.Errorf("invalid nvidia regular minor device number %d", minor)
+		}
+		minors = append(minors, uint32(minor))
+	}
+	return minors, nil
+}
+
+// createNvproxyDeviceFilesAfterRestore creates device files for GPUs available
+// after restore. The set of GPUs may differ from the set with which the
+// sandbox was saved, in which case restored /dev filesystems lack device files
+// for GPUs that did not exist during save.
+//
+// +checklocks:l.mu
+func (l *Loader) createNvproxyDeviceFilesAfterRestore(ctx context.Context) {
+	for contName, spec := range l.containerSpecs {
+		minorsMap := make(map[uint32]*devutil.GoferClient)
+		devClient := l.k.GetDevGoferClient(contName)
+		if _, err := collectContainerNvidiaRegularDevices(ctx, spec, l.root.conf, devClient, minorsMap); err != nil {
+			log.Warningf("Failed to collect nvidia devices available to container %q after restore: %v", contName, err)
+			continue
+		}
+		if len(minorsMap) == 0 {
+			continue
+		}
+		ep, ok := l.processes[execID{cid: l.containerIDs[contName]}]
+		if !ok || ep.tg == nil {
+			log.Warningf("Failed to find root process of container %q; not creating its nvidia device files", contName)
+			continue
+		}
+		l.createNvproxyDeviceFilesAfterRestoreFor(ctx, contName, ep.tg.Leader(), minorsMap)
+	}
+}
+
+func (l *Loader) createNvproxyDeviceFilesAfterRestoreFor(ctx context.Context, contName string, leader *kernel.Task, minors map[uint32]*devutil.GoferClient) {
+	mntns := leader.GetMountNamespace()
+	if mntns == nil {
+		// The container's root process has already exited.
+		return
+	}
+	defer mntns.DecRef(ctx)
+	rootVD := mntns.Root(ctx)
+	if !rootVD.Ok() {
+		return
+	}
+	defer rootVD.DecRef(ctx)
+	vfsObj := l.k.VFS()
+	creds := auth.CredentialsFromContext(ctx)
+	for minor := range minors {
+		pathname := fmt.Sprintf("/dev/nvidia%d", minor)
+		if err := dev.CreateDeviceFile(ctx, vfsObj, creds, rootVD, pathname, nvgpu.NV_MAJOR_DEVICE_NUMBER, minor, linux.FileMode(linux.S_IFCHR|0o666), nil /* uid */, nil /* gid */); err != nil {
+			log.Warningf("Failed to create device file %s in container %q: %v", pathname, contName, err)
+		}
+	}
 }

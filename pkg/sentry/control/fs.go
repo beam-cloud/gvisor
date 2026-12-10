@@ -25,7 +25,9 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/control/api"
 	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -36,15 +38,11 @@ import (
 // Fs includes fs-related functions.
 type Fs struct {
 	Kernel *kernel.Kernel
-}
 
-// TarRootfsUpperLayerOpts contains options for the TarRootfsUpperLayer RPC.
-type TarRootfsUpperLayerOpts struct {
-	// ContainerID identifies which container's rootfs upper layer should be
-	// serialized.
-	ContainerID string
-	// FilePayload contains the destination for output.
-	urpc.FilePayload
+	// CheckDirectFSMount, if non-nil, is called before mounting a gofer
+	// filesystem with the "directfs" option. If nil, directfs mounts are
+	// rejected.
+	CheckDirectFSMount func() error
 }
 
 // Returns a referenced mount namespace for the given container ID,
@@ -64,7 +62,7 @@ func (f *Fs) mountNamespaceForContainer(containerID string) (*vfs.MountNamespace
 
 // TarRootfsUpperLayer is a RPC stub which serializes the rootfs upper layer to
 // a tar file. When the rootfs is not an overlayfs, it returns an error.
-func (f *Fs) TarRootfsUpperLayer(o *TarRootfsUpperLayerOpts, _ *struct{}) error {
+func (f *Fs) TarRootfsUpperLayer(o *controlapi.TarRootfsUpperLayerOpts, _ *struct{}) error {
 	if len(o.FilePayload.Files) != 1 {
 		return ErrInvalidFiles
 	}
@@ -118,20 +116,32 @@ func (f *Fs) Cat(o *CatOpts, _ *struct{}) error {
 
 // fdReader provides an io.Reader interface for a vfs.FileDescription.
 type fdReader struct {
-	ctx context.Context
-	fd  *vfs.FileDescription
+	ctx    context.Context
+	fd     *vfs.FileDescription
+	offset int64
 }
 
 // Read implements io.Reader.Read.
 func (f *fdReader) Read(p []byte) (int, error) {
-	n, err := f.fd.Read(f.ctx, usermem.BytesIOSequence(p), vfs.ReadOptions{})
+	if f.offset == 0 {
+		n, err := f.fd.Read(f.ctx, usermem.BytesIOSequence(p), vfs.ReadOptions{})
+		return int(n), err
+	}
+
+	// PRead reads from the explicit byte offset f.offset without modifying the
+	// file description's internal offset.
+	n, err := f.fd.PRead(f.ctx, usermem.BytesIOSequence(p), f.offset, vfs.ReadOptions{})
+	f.offset += n
 	return int(n), err
 }
 
 func cat(k *kernel.Kernel, path string, output *os.File) error {
 	ctx := k.SupervisorContext()
 	creds := auth.NewRootCredentials(k.RootUserNamespace())
-	mns := k.GlobalInit().Leader().MountNamespace()
+	mns := k.GlobalInitMountNamespace()
+	if mns == nil {
+		return fmt.Errorf("cannot read file %s: sandbox has no root mount namespace", path)
+	}
 	root := mns.Root(ctx)
 	defer root.DecRef(ctx)
 
@@ -152,19 +162,7 @@ func cat(k *kernel.Kernel, path string, output *os.File) error {
 }
 
 // ReadOpts contains options for the Read RPC call.
-type ReadOpts struct {
-	// ContainerID identifies which container's filesystem to read from.
-	ContainerID string `json:"container_id"`
-
-	// Path is the filesystem path for the file to read.
-	Path string `json:"path"`
-
-	// Size is the maximum number of bytes to read (0 means unlimited).
-	Size int64 `json:"size"`
-
-	// FilePayload contains the destination for output.
-	urpc.FilePayload
-}
+type ReadOpts = api.ReadOpts
 
 // Read is a RPC stub which prints out and returns the content of the file up to the specified size.
 func (f *Fs) Read(o *ReadOpts, _ *struct{}) error {
@@ -196,7 +194,7 @@ func (f *Fs) Read(o *ReadOpts, _ *struct{}) error {
 	}
 	defer fd.DecRef(ctx)
 
-	reader := &fdReader{ctx: ctx, fd: fd}
+	reader := &fdReader{ctx: ctx, fd: fd, offset: o.Offset}
 	if o.Size > 0 {
 		_, err = io.Copy(output, io.LimitReader(reader, o.Size))
 	} else {
@@ -230,6 +228,15 @@ type MountOpts struct {
 	urpc.FilePayload
 }
 
+func isDirectFSMount(fsType, data string) bool {
+	base, _, _ := strings.Cut(fsType, ".")
+	if base != "9p" && base != "gofer" {
+		return false
+	}
+	_, ok := vfs.GenericParseMountOptions(data)["directfs"]
+	return ok
+}
+
 // Mount is a RPC stub which mounts a filesystem into a container's mount namespace.
 func (f *Fs) Mount(o *MountOpts, _ *struct{}) error {
 	target := path.Clean(o.Target)
@@ -249,6 +256,19 @@ func (f *Fs) Mount(o *MountOpts, _ *struct{}) error {
 		}
 	}()
 
+	fsType := o.FSType
+	if fsType == "gofer" {
+		fsType = "9p"
+	}
+	if isDirectFSMount(fsType, o.Data) {
+		if f.CheckDirectFSMount == nil {
+			return fmt.Errorf("directfs mounts are not permitted")
+		}
+		if err := f.CheckDirectFSMount(); err != nil {
+			return err
+		}
+	}
+
 	var cu cleanup.Cleanup
 	defer cu.Clean()
 
@@ -262,11 +282,6 @@ func (f *Fs) Mount(o *MountOpts, _ *struct{}) error {
 	creds := auth.NewRootCredentials(f.Kernel.RootUserNamespace())
 	root := mntns.Root(ctx)
 	defer root.DecRef(ctx)
-
-	fsType := o.FSType
-	if fsType == "gofer" {
-		fsType = "9p"
-	}
 
 	data := o.Data
 	goferFD := -1

@@ -51,10 +51,29 @@ func (d *dentry) canBeCopiedUp() bool {
 //
 // Preconditions: filesystem.renameMu must be locked.
 func (d *dentry) copyUpLocked(ctx context.Context) error {
-	return d.copyUpMaybeSyntheticMountpointLocked(ctx, false /* forSyntheticMountpoint */)
+	return d.copyUpMaybeSyntheticMountpointLocked(ctx, false /* forSyntheticMountpoint */, false /* skipData */, false /* mayUnlockRenameMu */)
 }
 
-func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSyntheticMountpoint bool) error {
+// copyUpForTruncateLocked is copyUpLocked for an open with O_TRUNC, which
+// truncates the upper file right after copy-up, so regular file data is not
+// copied. Compare Linux's fs/overlayfs/copy_up.c:ovl_copy_up_flags().
+//
+// Preconditions: filesystem.renameMu must be locked.
+func (d *dentry) copyUpForTruncateLocked(ctx context.Context) error {
+	return d.copyUpMaybeSyntheticMountpointLocked(ctx, false /* forSyntheticMountpoint */, true /* skipData */, false /* mayUnlockRenameMu */)
+}
+
+// copyUpForWriteLocked is copyUpLocked for a write operation. It may
+// temporarily unlock filesystem.renameMu while copying regular file data, but
+// returns with filesystem.renameMu locked for reading.
+//
+// Preconditions: filesystem.renameMu must be locked for reading, and the
+// caller must hold a reference on d.
+func (d *dentry) copyUpForWriteLocked(ctx context.Context) error {
+	return d.copyUpMaybeSyntheticMountpointLocked(ctx, false /* forSyntheticMountpoint */, false /* skipData */, true /* mayUnlockRenameMu */)
+}
+
+func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSyntheticMountpoint, skipData, mayUnlockRenameMu bool) error {
 	// Fast path.
 	if d.isCopiedUp() {
 		return nil
@@ -74,12 +93,19 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		// d is a filesystem root with no upper layer.
 		return linuxerr.EROFS
 	}
-	if err := parent.copyUpMaybeSyntheticMountpointLocked(ctx, forSyntheticMountpoint); err != nil {
+	if err := parent.copyUpMaybeSyntheticMountpointLocked(ctx, forSyntheticMountpoint, false /* skipData */, false /* mayUnlockRenameMu */); err != nil {
 		return err
 	}
 
 	d.copyMu.Lock()
-	defer d.copyMu.Unlock()
+	// Can free renameMu when copying data, but must reclaim it to exit cleanly.
+	renameMuUnlocked := false
+	defer func() {
+		d.copyMu.Unlock()
+		if renameMuUnlocked {
+			d.fs.renameMu.NestedRLock(d.fs.renameLockIndex())
+		}
+	}()
 	if d.upperVD.Ok() {
 		// Raced with another call to d.copyUpLocked().
 		return nil
@@ -96,8 +122,13 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		Start: d.lowerVDs[0],
 	}
 	const timestampsMask = linux.STATX_ATIME | linux.STATX_MTIME
+	statMask := uint32(timestampsMask)
+	if d.fs.creatorLandlock != nil {
+		// checkCopyUpData needs the size of a regular file.
+		statMask |= linux.STATX_SIZE
+	}
 	oldStat, err := vfsObj.StatAt(ctx, d.fs.creds, &oldpop, &vfs.StatOptions{
-		Mask: timestampsMask,
+		Mask: statMask,
 	})
 	if err != nil {
 		return err
@@ -129,6 +160,11 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 	}
 	switch ftype {
 	case linux.S_IFREG:
+		if !skipData && d.fs.creatorLandlock != nil {
+			if err := d.checkCopyUpData(ctx, parent, &oldStat); err != nil {
+				return err
+			}
+		}
 		oldFD, err := vfsObj.OpenAt(ctx, d.fs.creds, &oldpop, &vfs.OpenOptions{
 			Flags: linux.O_RDONLY,
 		})
@@ -137,7 +173,9 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		}
 		defer oldFD.DecRef(ctx)
 		newFD, err := vfsObj.OpenAt(ctx, d.fs.creds, &newpop, &vfs.OpenOptions{
-			Flags: linux.O_WRONLY | linux.O_CREAT | linux.O_EXCL,
+			// copy-up may need to migrate existing mappings. ConfigureMMap requests
+			// a read-write mapping, so the FD must be readable as well as writable.
+			Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
 			// d.mode can be read because d.copyMu is locked.
 			Mode: linux.FileMode(d.mode.RacyLoad() &^ linux.S_IFMT),
 		})
@@ -145,9 +183,16 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 			return err
 		}
 		defer newFD.DecRef(ctx)
-		if _, err := vfs.CopyRegularFileData(ctx, newFD, oldFD); err != nil {
-			cleanupUndoCopyUp()
-			return err
+		if !skipData {
+			// While copying data, free renameMu.
+			if mayUnlockRenameMu {
+				d.fs.renameMu.NestedRUnlock(d.fs.renameLockIndex())
+				renameMuUnlocked = true
+			}
+			if _, err := vfs.CopyRegularFileData(ctx, newFD, oldFD); err != nil {
+				cleanupUndoCopyUp()
+				return err
+			}
 		}
 		if d.wrappedMappable != nil {
 			// We may have memory mappings of the file on the lower layer.
@@ -181,6 +226,18 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 			cleanupUndoCopyUp()
 			return err
 		}
+		acl := d.accessACL.Load()
+		newACL, newMode, err := newFD.SetPosixACL(ctx, vfs.AccessACL, acl, false /* clearSGID */)
+		if err == nil {
+			d.accessACL.Store(newACL)
+			d.mode.Store(uint32(newMode))
+		} else if acl == nil && linuxerr.Equals(linuxerr.EOPNOTSUPP, err) {
+			// Tolerate EOPNOTSUPP for nil ACLs since if the upper filesystem
+			// doesn't support ACLs, all files have an implicit nil ACL
+		} else {
+			cleanupUndoCopyUp()
+			return err
+		}
 		d.upperVD = newFD.VirtualDentry()
 		d.upperVD.IncRef()
 
@@ -204,6 +261,29 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 				Mode: uint16(d.mode.RacyLoad() &^ linux.S_IFMT),
 			},
 		}); err != nil {
+			cleanupUndoCopyUp()
+			return err
+		}
+		acl := d.accessACL.Load()
+		newACL, newMode, err := vfsObj.SetPosixACLAt(ctx, d.fs.creds, &newpop, vfs.AccessACL, acl, false /* clearSGID */)
+		if err == nil {
+			d.accessACL.Store(newACL)
+			d.mode.Store(uint32(newMode))
+		} else if acl == nil && linuxerr.Equals(linuxerr.EOPNOTSUPP, err) {
+			// Tolerate EOPNOTSUPP for nil ACLs since if the upper filesystem
+			// doesn't support ACLs, all files have an implicit nil ACL
+		} else {
+			cleanupUndoCopyUp()
+			return err
+		}
+		defaultACL := d.defaultACL.Load()
+		newDefaultACL, _, err := vfsObj.SetPosixACLAt(ctx, d.fs.creds, &newpop, vfs.DefaultACL, defaultACL, false /* clearSGID */)
+		if err == nil {
+			d.defaultACL.Store(newDefaultACL)
+		} else if defaultACL == nil && linuxerr.Equals(linuxerr.EOPNOTSUPP, err) {
+			// Tolerate EOPNOTSUPP for nil ACLs since if the upper filesystem
+			// doesn't support ACLs, all files have an implicit nil ACL
+		} else {
 			cleanupUndoCopyUp()
 			return err
 		}
@@ -236,6 +316,7 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 			cleanupUndoCopyUp()
 			return err
 		}
+		// Skip POSIX ACLs since symlinks cannot have them.
 		upperVD, err := vfsObj.GetDentryAt(ctx, d.fs.creds, &newpop, &vfs.GetDentryOptions{})
 		if err != nil {
 			cleanupUndoCopyUp()
@@ -254,14 +335,27 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		}
 		if err := vfsObj.SetStatAt(ctx, d.fs.creds, &newpop, &vfs.SetStatOptions{
 			Stat: linux.Statx{
-				Mask: linux.STATX_UID | linux.STATX_GID | oldStat.Mask&timestampsMask,
+				Mask: linux.STATX_MODE | linux.STATX_UID | linux.STATX_GID | oldStat.Mask&timestampsMask,
 				// d.uid and d.gid can be read because d.copyMu is locked.
+				Mode:  uint16(d.mode.RacyLoad()),
 				UID:   d.uid.RacyLoad(),
 				GID:   d.gid.RacyLoad(),
 				Atime: oldStat.Atime,
 				Mtime: oldStat.Mtime,
 			},
 		}); err != nil {
+			cleanupUndoCopyUp()
+			return err
+		}
+		acl := d.accessACL.Load()
+		newACL, newMode, err := vfsObj.SetPosixACLAt(ctx, d.fs.creds, &newpop, vfs.AccessACL, acl, false /* clearSGID */)
+		if err == nil {
+			d.accessACL.Store(newACL)
+			d.mode.Store(uint32(newMode))
+		} else if acl == nil && linuxerr.Equals(linuxerr.EOPNOTSUPP, err) {
+			// Tolerate EOPNOTSUPP for nil ACLs since if the upper filesystem
+			// doesn't support ACLs, all files have an implicit nil ACL
+		} else {
 			cleanupUndoCopyUp()
 			return err
 		}
@@ -312,8 +406,9 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 	}
 
 	if mmapOpts != nil && mmapOpts.Mappable != nil {
-		d.mapsMu.Lock()
-		defer d.mapsMu.Unlock()
+		mapsIdx := d.mapsLockIndex()
+		d.mapsMu.NestedLock(mapsIdx)
+		defer d.mapsMu.NestedUnlock(mapsIdx)
 
 		// Propagate mappings of d to the new Mappable. Remember which mappings
 		// we added so we can remove them on failure.
@@ -352,11 +447,14 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		//	- Consequently, once we unlock d.dataMu, other threads may
 		//		immediately observe the new (copied-up) Mappable, which we want to
 		//		delay until copy-up is guaranteed to succeed.
-		d.dataMu.Lock()
+		dataIdx := d.dataLockIndex()
+		d.dataMu.NestedLock(dataIdx)
 		lowerMappable := d.wrappedMappable
 		d.wrappedMappable = upperMappable
-		d.dataMu.Unlock()
-		d.lowerMappings.InvalidateAll(memmap.InvalidateOpts{})
+		d.dataMu.NestedUnlock(dataIdx)
+		// Without data, the upper file is already empty, so the open's
+		// truncation won't invalidate private copies of lower pages.
+		d.lowerMappings.InvalidateAll(memmap.InvalidateOpts{InvalidatePrivate: skipData})
 
 		// Remove mappings from the old Mappable.
 		for seg := d.lowerMappings.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
@@ -367,15 +465,44 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		d.lowerMappings.RemoveAll()
 	}
 
-	d.copiedUp.Store(1)
+	// Marking d copied up makes LandlockSlot return the upper file's slot.
+	// The file keeps its Landlock object: the upper file's slot holds it
+	// before d is marked copied up, atomically with object creation.
+	lowerSlot := d.cachedLandlockSlot(&d.landlockLower, d.lowerVDs[0], d.landlockLinked)
+	upperSlot := d.cachedLandlockSlot(&d.landlockUpper, d.upperVD, false /* byName */)
+	d.fs.vfsfs.ShareLandlockObject(lowerSlot, upperSlot, func() {
+		d.copiedUp.Store(1)
+	})
 	return nil
+}
+
+// checkCopyUpData checks a copy-up of regular file d into the copied-up
+// directory parent that copies d's data, given oldStat, the stat of d's
+// topmost lower file, against d.fs.creatorLandlock. The copy-up needs
+// LANDLOCK_ACCESS_FS_READ_FILE on the lower file, then
+// LANDLOCK_ACCESS_FS_WRITE_FILE on the new upper file, checked from
+// d.fs.copyUpWriteDir(parent). A file whose size is known to be 0 has no data
+// to copy, so it needs neither right; a file whose filesystem reports no size,
+// as many synthetic files do, needs both. For example, chmod(2) of a non-empty
+// lower file fails with EACCES if the creator's domain denies reading it.
+//
+// Preconditions: d.copyMu must be locked for writing. oldStat.Mask was
+// requested with linux.STATX_SIZE.
+func (d *dentry) checkCopyUpData(ctx context.Context, parent *dentry, oldStat *linux.Statx) error {
+	if oldStat.Mask&linux.STATX_SIZE != 0 && oldStat.Size == 0 {
+		return nil
+	}
+	if err := d.fs.checkLayerAccess(ctx, d.lowerVDs[0], linux.LANDLOCK_ACCESS_FS_READ_FILE); err != nil {
+		return err
+	}
+	return d.fs.checkLayerAccess(ctx, d.fs.copyUpWriteDir(parent), linux.LANDLOCK_ACCESS_FS_WRITE_FILE)
 }
 
 // mustCopyXattr returns true if a copy-up failure on the given xattr must
 // abort the copy-up. Loosely analogous to Linux's
 // fs/overlayfs/util.c:ovl_must_copy_xattr(). Here are the differences:
 //   - Linux includes "system.posix_acl_access" and "system.posix_acl_default".
-//     As of writing, these are not supported in gVisor and so are excluded.
+//     In gVisor, we handle these separately.
 //   - Linux includes all "security.*" xattrs. gVisor only supports
 //     "security.capability" and so only that is included here.
 func mustCopyXattr(name string) bool {
@@ -407,6 +534,11 @@ func (d *dentry) copyXattrsLocked(ctx context.Context) error {
 			continue
 		}
 
+		// Skip POSIX ACLs, which are handled separately.
+		if name == linux.XATTR_NAME_POSIX_ACL_ACCESS || name == linux.XATTR_NAME_POSIX_ACL_DEFAULT {
+			continue
+		}
+
 		value, err := vfsObj.GetXattrAt(ctx, d.fs.creds, lowerPop, &vfs.GetXattrOptions{Name: name, Size: 0})
 		if err != nil {
 			ctx.Infof("failed to copy up %q xattr because GetXattrAt failed: %v", name, err)
@@ -431,6 +563,15 @@ func (d *dentry) copyXattrsLocked(ctx context.Context) error {
 //   - d.dirMu must be locked.
 //   - d.isDir().
 func (d *dentry) copyUpDescendantsLocked(ctx context.Context, ds **[]*dentry) error {
+	return d.copyUpDescendantsAtDepthLocked(ctx, ds, 0)
+}
+
+// copyUpDescendantsAtDepthLocked implements copyUpDescendantsLocked. depth is
+// the number of directories between d and the directory whose descendants are
+// being copied up, so it is 0 for that directory itself.
+//
+// Preconditions: Same as copyUpDescendantsLocked.
+func (d *dentry) copyUpDescendantsAtDepthLocked(ctx context.Context, ds **[]*dentry, depth int) error {
 	dirents, err := d.getDirentsLocked(ctx)
 	if err != nil {
 		return err
@@ -447,9 +588,24 @@ func (d *dentry) copyUpDescendantsLocked(ctx context.Context, ds **[]*dentry) er
 			return err
 		}
 		if child.isDir() {
-			child.dirMu.Lock()
-			err := child.copyUpDescendantsLocked(ctx, ds)
-			child.dirMu.Unlock()
+			// Each level of the recursion holds the dirMu of a directory and
+			// of its child directory, always parent before child, so this
+			// locking cannot deadlock. lockdep has a single subclass for
+			// child directories though, and a grandchild taking it while the
+			// child still holds it looks like nested locking. So lockdep
+			// checks the first level of children, which covers their order
+			// against the locks held by the caller, and deeper levels bypass
+			// it.
+			if depth == 0 {
+				dirIdx := child.dirLockIndex(dirLockD1Child)
+				child.dirMu.NestedLock(dirIdx)
+				err = child.copyUpDescendantsAtDepthLocked(ctx, ds, depth+1)
+				child.dirMu.NestedUnlock(dirIdx)
+			} else {
+				child.dirMu.LockBypass()
+				err = child.copyUpDescendantsAtDepthLocked(ctx, ds, depth+1)
+				child.dirMu.UnlockBypass()
+			}
 			if err != nil {
 				return err
 			}

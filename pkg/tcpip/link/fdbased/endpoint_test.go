@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -408,6 +409,12 @@ func TestDeliverPacket(t *testing.T) {
 				}
 				// Make it look like an IPv4 packet.
 				all[0] = 0x40
+				if !eth {
+					// Without an Ethernet header the dispatcher takes the
+					// network protocol from the IPv4 header, which it only
+					// parses if the header length is valid.
+					all[0] = 0x45
+				}
 
 				wantPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 					ReserveHeaderBytes: header.EthernetMinimumSize,
@@ -590,6 +597,68 @@ func TestIovecBufferSkipVnetHdr(t *testing.T) {
 	}
 }
 
+func TestIovecBufferReleaseTwice(t *testing.T) {
+	b := newIovecBuffer(BufConfig, false /* skipsVnetHdr */)
+	b.nextIovecs()
+	b.release()
+	b.release()
+}
+
+func TestRecvMMsgDispatchAfterRelease(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		t.Fatalf("Socketpair = %v", err)
+	}
+	defer unix.Close(fds[0])
+	defer unix.Close(fds[1])
+	ethHdr := []byte{
+		1, 2, 3, 4, 5, 60,
+		1, 2, 3, 4, 5, 61,
+		8, 0,
+	}
+	netHdr := []byte{0x40, 0, 0, 0}
+	frame := append(append([]byte(nil), ethHdr...), netHdr...)
+	sink := &fakeNetworkDispatcher{}
+	d, err := newRecvMMsgDispatcher(fds[0], &endpoint{
+		addr:       tcpip.LinkAddress(ethHdr[:header.EthernetAddressSize]),
+		hdrSize:    len(ethHdr),
+		dispatcher: sink,
+	}, &Options{ProcessorsPerChannel: 1})
+	if err != nil {
+		t.Fatalf("newRecvMMsgDispatcher = %v", err)
+	}
+	defer d.release()
+	defer func() {
+		for _, pkt := range sink.pkts {
+			pkt.DecRef()
+		}
+	}()
+
+	// The first dispatch sends 1 packet, filling up one message header.
+	// The second dispatch sends 2 packets, filling up two message headers.
+	// With a proper release, 3 packets should be received.
+	for _, n := range []int{1, 2} {
+		for i := 0; i < n; i++ {
+			if err := unix.Sendmsg(fds[1], frame, nil, nil, 0); err != nil {
+				t.Fatalf("Sendmsg = %v", err)
+			}
+		}
+		if ok, err := d.dispatch(); !ok || err != nil {
+			t.Fatalf("d.dispatch() = %v, %v", ok, err)
+		}
+		d.release()
+	}
+
+	if got, want := len(sink.pkts), 3; got != want {
+		t.Fatalf("len(sink.pkts) = %d, want %d", got, want)
+	}
+	for i, pkt := range sink.pkts {
+		if got, want := pkt.Data().Size(), len(netHdr); got != want {
+			t.Errorf("sink.pkts[%d].Data().Size() = %d, want %d", i, got, want)
+		}
+	}
+}
+
 // fakeNetworkDispatcher delivers packets to pkts.
 type fakeNetworkDispatcher struct {
 	pkts []*stack.PacketBuffer
@@ -604,9 +673,12 @@ func (*fakeNetworkDispatcher) DeliverLinkPacket(tcpip.NetworkProtocolNumber, *st
 }
 
 func TestDispatchPacketFormat(t *testing.T) {
+	// A virtioNetHdr for TCPv4 segments of 1448 bytes coalesced by the host.
+	groVnetHdr := (&virtioNetHdr{gsoType: _VIRTIO_NET_HDR_GSO_TCPV4, gsoSize: 1448}).marshal()
 	for _, test := range []struct {
 		name          string
 		newDispatcher func(fd int, e *endpoint, opts *Options) (linkDispatcher, error)
+		vnetHdr       []byte
 		ethHdr        []byte
 		netHdr        []byte
 	}{
@@ -631,9 +703,42 @@ func TestDispatchPacketFormat(t *testing.T) {
 			netHdr: []byte{0x40, 0, 0, 0},
 		},
 		{
+			name:          "readVDispatcherHostGRO",
+			newDispatcher: newReadVDispatcher,
+			vnetHdr:       groVnetHdr,
+			ethHdr: []byte{
+				1, 2, 3, 4, 5, 60,
+				1, 2, 3, 4, 5, 61,
+				8, 0,
+			},
+			netHdr: []byte{0x40, 0, 0, 0},
+		},
+		{
+			name:          "recvMMsgDispatcherHostGRO",
+			newDispatcher: newRecvMMsgDispatcher,
+			vnetHdr:       groVnetHdr,
+			ethHdr: []byte{
+				1, 2, 3, 4, 5, 60,
+				1, 2, 3, 4, 5, 61,
+				8, 0,
+			},
+			netHdr: []byte{0x40, 0, 0, 0},
+		},
+		{
 			name:          "readVDispatcherNoEth",
 			newDispatcher: newReadVDispatcher,
-			netHdr:        []byte{0x40, 0, 0, 0},
+			// Links without an Ethernet header rely on the IPv4 header to
+			// determine the network protocol, so it must be well formed.
+			netHdr: []byte{
+				0x45, 0, 0, 24, // Version/IHL, DSCP/ECN, total length.
+				0, 0, 0, 0, // ID, flags and fragment offset.
+				64, byte(header.TCPProtocolNumber), 0, 0, // TTL, protocol, checksum.
+				192, 168, 0, 1, // Src addr.
+				192, 168, 0, 2, // Dst addr.
+
+				// TCP source and destination ports.
+				0, 80, 0, 81,
+			},
 		},
 		{
 			name:          "readVDispatcherNoEthIPv6",
@@ -670,7 +775,7 @@ func TestDispatchPacketFormat(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			data := append(test.ethHdr, test.netHdr...)
+			data := append(append(test.vnetHdr, test.ethHdr...), test.netHdr...)
 			err = unix.Sendmsg(fds[1], data, nil, nil, 0)
 			if err != nil {
 				t.Fatal(err)
@@ -682,10 +787,15 @@ func TestDispatchPacketFormat(t *testing.T) {
 			if len(test.ethHdr) > 0 {
 				addr = tcpip.LinkAddress(test.ethHdr[:header.EthernetAddressSize])
 			}
+			gsoKind := stack.GSONotSupported
+			if len(test.vnetHdr) > 0 {
+				gsoKind = stack.HostGSOSupported
+			}
 			d, err := test.newDispatcher(fds[0], &endpoint{
 				addr:       addr,
 				hdrSize:    len(test.ethHdr),
 				dispatcher: sink,
+				gsoKind:    gsoKind,
 			}, &Options{ProcessorsPerChannel: 1})
 			if err != nil {
 				t.Fatal(err)
@@ -716,7 +826,89 @@ func TestDispatchPacketFormat(t *testing.T) {
 			if pkt.NetworkProtocolNumber != wantProto {
 				t.Errorf("pkt.NetworkProtocolNumber = %d, want %d", pkt.NetworkProtocolNumber, wantProto)
 			}
+			var wantGROSegmentSize uint16
+			if len(test.vnetHdr) > 0 {
+				wantGROSegmentSize = 1448
+			}
+			if pkt.GROSegmentSize != wantGROSegmentSize {
+				t.Errorf("pkt.GROSegmentSize = %d, want %d", pkt.GROSegmentSize, wantGROSegmentSize)
+			}
 		})
+	}
+}
+
+func countEventFDs(t *testing.T) int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("ReadDir(/proc/self/fd) = %v", err)
+	}
+	n := 0
+	for _, e := range entries {
+		if target, err := os.Readlink("/proc/self/fd/" + e.Name()); err == nil && strings.Contains(target, "anon_inode:[eventfd]") {
+			n++
+		}
+	}
+	return n
+}
+
+// TestCloseReleasesStopFDs checks that removing an endpoint releases the
+// eventfds its dispatchers use to stop, in every dispatch mode.
+func TestCloseReleasesStopFDs(t *testing.T) {
+	for _, mode := range []PacketDispatchMode{Readv, RecvMMsg} {
+		before := countEventFDs(t)
+		for i := 0; i < 10; i++ {
+			fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET, 0)
+			if err != nil {
+				t.Fatalf("Socketpair = %v", err)
+			}
+			ep, err := New(&Options{FDs: []int{fds[0]}, MTU: 1500, PacketDispatchMode: mode})
+			if err != nil {
+				t.Fatalf("New(mode=%d) = %v", mode, err)
+			}
+			// Mirror nic.remove: attach, then detach (which stops and
+			// waits for the dispatch goroutines), then close.
+			ep.Attach(&fakeNetworkDispatcher{})
+			ep.Attach(nil)
+			ep.Close()
+			unix.Close(fds[0])
+			unix.Close(fds[1])
+		}
+		if after := countEventFDs(t); after != before {
+			t.Errorf("mode %d: eventfds before=%d after=%d, want equal", mode, before, after)
+		}
+	}
+}
+
+func TestIovecBufferRetainsPackets(t *testing.T) {
+	for _, size := range []int{0, 128, 129, 1500, 9000} {
+		for _, vnet := range []bool{false, true} {
+			t.Run(fmt.Sprintf("size=%d/vnet=%t", size, vnet), func(t *testing.T) {
+				recv := newIovecBuffer(BufConfig, vnet)
+				defer recv.release()
+				n := size
+				if vnet {
+					n += virtioNetHdrSize
+				}
+				input := make([]byte, n)
+				for i := range input {
+					input[i] = byte(i ^ (i >> 8))
+				}
+				remaining := input
+				for _, iov := range recv.nextIovecs() {
+					copied := copy(unsafe.Slice(iov.Base, int(iov.Len)), remaining)
+					remaining = remaining[copied:]
+				}
+				pkt := recv.pullBuffer(n)
+				defer pkt.Release()
+				for _, iov := range recv.nextIovecs() {
+					clear(unsafe.Slice(iov.Base, int(iov.Len)))
+				}
+				if got, want := pkt.Flatten(), input[len(input)-size:]; !bytes.Equal(got, want) {
+					t.Fatalf("received payload changed after refill: got %x, want %x", got, want)
+				}
+			})
+		}
 	}
 }
 
@@ -725,4 +917,46 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	refs.DoLeakCheck()
 	os.Exit(code)
+}
+
+func BenchmarkIovecBuffer(b *testing.B) {
+	for _, size := range []int{64, 1500, 9000} {
+		for _, vnet := range []bool{false, true} {
+			b.Run(fmt.Sprintf("size=%d/vnet=%t", size, vnet), func(b *testing.B) {
+				recv := newIovecBuffer(BufConfig, vnet)
+				defer recv.release()
+				var pending [MaxMsgsPerRecv]buffer.Buffer
+				defer func() {
+					for i := range pending {
+						pending[i].Release()
+					}
+				}()
+				n := size
+				if vnet {
+					n += virtioNetHdrSize
+				}
+				payload := make([]byte, n)
+				recv.nextIovecs()
+				b.ReportAllocs()
+				b.SetBytes(int64(size))
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					slot := i % len(pending)
+					pending[slot].Release()
+					remaining := payload
+					for _, iov := range recv.nextIovecs() {
+						copied := copy(unsafe.Slice(iov.Base, int(iov.Len)), remaining)
+						remaining = remaining[copied:]
+						if len(remaining) == 0 {
+							break
+						}
+					}
+					if len(remaining) != 0 {
+						b.Fatal("receive buffers cannot hold payload")
+					}
+					pending[slot] = recv.pullBuffer(n)
+				}
+			})
+		}
+	}
 }

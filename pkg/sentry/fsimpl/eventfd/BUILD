@@ -10,6 +10,7 @@ go_library(
         "eventfd.go",
         "save_restore.go",
     ],
+    importpath = "gvisor.dev/gvisor/pkg/sentry/fsimpl/eventfd",
     visibility = ["//pkg/sentry:internal"],
     deps = [
         "//pkg/abi/linux",
@@ -30,12 +31,14 @@ go_test(
     name = "eventfd_test",
     size = "small",
     srcs = ["eventfd_test.go"],
-    library = ":eventfd",
+    embed = [":eventfd"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/hostarch",
         "//pkg/sentry/contexttest",
         "//pkg/sentry/vfs",
         "//pkg/usermem",
         "//pkg/waiter",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )

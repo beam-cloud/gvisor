@@ -31,6 +31,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -39,7 +40,19 @@ import (
 	yaml "gopkg.in/yaml.v3"
 	"gvisor.dev/gvisor/pkg/test/dockerutil"
 	"gvisor.dev/gvisor/pkg/test/testutil"
+	"gvisor.dev/gvisor/test/moby/mobyutil"
 )
+
+var testAlpineImage = func() string {
+	switch runtime.GOARCH {
+	case "amd64":
+		return "gcr.io/gvisor-presubmit/basic/alpine_x86_64:latest"
+	case "arm64":
+		return "gcr.io/gvisor-presubmit/basic/alpine_aarch64:latest"
+	default:
+		panic(fmt.Sprintf("unsupported architecture: %s", runtime.GOARCH))
+	}
+}()
 
 // defaultWait defines how long to wait for progress.
 //
@@ -47,8 +60,6 @@ import (
 // given "wait" step. Note that all tests are run in parallel, which may cause
 // individual slow-downs (but a huge speed-up in aggregate).
 const defaultWait = time.Minute
-
-const testAlpineImage = "gcr.io/gvisor-presubmit/basic/alpine_x86_64:1ce68c8160724eb9"
 
 func TestHelloWorld(t *testing.T) {
 	ctx := context.Background()
@@ -85,6 +96,27 @@ func TestRust(t *testing.T) {
 	// Check the output.
 	if !strings.Contains(out, "Hello, World!") {
 		t.Fatalf("Container didn't say Hello, World!: got %s", out)
+	}
+}
+
+func TestGDBAttach(t *testing.T) {
+	if runtime.GOARCH != "amd64" {
+		t.Skip("test requires x86-64 syscall instructions")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), defaultWait)
+	defer cancel()
+	d := dockerutil.MakeContainer(ctx, t)
+	defer d.CleanUp(t.Context())
+
+	out, err := d.Run(ctx, dockerutil.RunOpts{
+		Image:  "basic/gdb",
+		CapAdd: []string{"SYS_PTRACE"},
+	}, "/bin/sh", "/test/test.sh")
+	if err != nil {
+		t.Fatalf("debugger attach failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "debugger attach and single-step succeeded") {
+		t.Fatalf("debugger did not finish single-stepping:\n%s", out)
 	}
 }
 
@@ -150,7 +182,9 @@ func TestHttpd(t *testing.T) {
 	opts := dockerutil.RunOpts{
 		Image: "basic/httpd",
 	}
-	d.CopyFiles(&opts, "/usr/local/apache2/htdocs", "test/image/latin10k.txt")
+	if err := d.CopyFiles(&opts, "/usr/local/apache2/htdocs", "test/image/latin10k.txt"); err != nil {
+		t.Fatalf("copy HTTP test input: %v", err)
+	}
 	if err := d.Spawn(ctx, opts); err != nil {
 		t.Fatalf("docker run failed: %v", err)
 	}
@@ -179,7 +213,9 @@ func TestNginx(t *testing.T) {
 	opts := dockerutil.RunOpts{
 		Image: "basic/nginx",
 	}
-	d.CopyFiles(&opts, "/usr/share/nginx/html", "test/image/latin10k.txt")
+	if err := d.CopyFiles(&opts, "/usr/share/nginx/html", "test/image/latin10k.txt"); err != nil {
+		t.Fatalf("copy HTTP test input: %v", err)
+	}
 	if err := d.Spawn(ctx, opts); err != nil {
 		t.Fatalf("docker run failed: %v", err)
 	}
@@ -229,7 +265,9 @@ func TestMysql(t *testing.T) {
 		Image: "basic/mysql",
 		Links: []string{server.MakeLink("mysql")},
 	}
-	client.CopyFiles(&opts, "/sql", "test/image/mysql.sql")
+	if err := client.CopyFiles(&opts, "/sql", "test/image/mysql.sql"); err != nil {
+		t.Fatalf("copy SQL test input: %v", err)
+	}
 	if _, err := client.Run(ctx, opts, "mysql", "-hmysql", "-uroot", "-pfoobar123", "-v", "-e", "source /sql/mysql.sql"); err != nil {
 		t.Fatalf("docker run failed: %v", err)
 	}
@@ -419,28 +457,6 @@ func TestTcpdump(t *testing.T) {
 	}
 }
 
-func dockerInGvisorCapabilities() []string {
-	return []string{
-		"audit_write",
-		"chown",
-		"dac_override",
-		"fowner",
-		"fsetid",
-		"kill",
-		"mknod",
-		"net_admin",
-		"net_bind_service",
-		"net_raw",
-		"setfcap",
-		"setgid",
-		"setpcap",
-		"setuid",
-		"sys_admin",
-		"sys_chroot",
-		"sys_ptrace",
-	}
-}
-
 type dockerCommandOptions struct {
 	hostNetwork bool
 	privileged  bool
@@ -468,7 +484,16 @@ func testDockerMatrix(t *testing.T, overlay bool) {
 	defer cancel()
 
 	d := startDockerdInGvisor(ctx, t, overlay)
-	defer d.CleanUp(ctx)
+	defer func() {
+		if t.Failed() {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cleanupCancel()
+			t.Logf("Dockerd daemon container logs:\n%s", dockerLogs(cleanupCtx, d))
+		}
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cleanupCancel()
+		d.CleanUp(cleanupCtx)
+	}()
 
 	definitions := []struct {
 		name            string
@@ -515,6 +540,14 @@ func testDockerMatrix(t *testing.T, overlay bool) {
 				}
 				name := strings.Join(nameParts, "_")
 				t.Run(name, func(t *testing.T) {
+					t.Cleanup(func() {
+						if t.Failed() {
+							cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+							defer cleanupCancel()
+							t.Logf("Dockerd daemon logs for %s:\n%s", name, dockerLogs(cleanupCtx, d))
+							logNetworkInterfaces(cleanupCtx, t, d)
+						}
+					})
 					def.testFunc(ctx, t, d, opts)
 				})
 			}
@@ -544,8 +577,9 @@ func startDockerdInGvisor(ctx context.Context, t *testing.T, overlay bool) *dock
 
 	// Start the container which starts dockerd.
 	opts := dockerutil.RunOpts{
-		Image:  "basic/docker",
-		CapAdd: dockerInGvisorCapabilities(),
+		Image:        "basic/docker",
+		CapAdd:       mobyutil.DockerInGvisorCapabilities(),
+		SecurityOpts: []string{"seccomp=unconfined"},
 	}
 
 	var args []string
@@ -556,15 +590,44 @@ func startDockerdInGvisor(ctx context.Context, t *testing.T, overlay bool) *dock
 		t.Fatalf("docker run failed: %v", err)
 	}
 
+	// Stream dockerd logs into a file in TEST_UNDECLARED_OUTPUTS_DIR (test artifacts).
+	if dir, ok := os.LookupEnv("TEST_UNDECLARED_OUTPUTS_DIR"); ok {
+		logFilePath := path.Join(dir, fmt.Sprintf("dockerd_%s.log", t.Name()))
+		logFile, err := os.Create(logFilePath)
+		if err != nil {
+			t.Logf("failed to create dockerd log file: %v", err)
+		} else {
+			t.Cleanup(func() { _ = logFile.Close() })
+			go func() {
+				_ = d.StreamLogs(context.Background(), logFile)
+			}()
+		}
+	}
+
 	// Wait for the docker daemon.
-	cb := backoff.NewConstantBackOff(1 * time.Second)
-	if err := backoff.Retry(func() error {
-		_, err := dockerInGvisorExecOutput(ctx, d, []string{"docker", "info"})
-		return err
-	}, backoff.WithMaxRetries(cb, 30)); err != nil {
+	if err := mobyutil.WaitForDockerd(ctx, d); err != nil {
 		t.Fatalf("docker daemon failed to start: %v", err)
 	}
+
+	logNetworkInterfaces(ctx, t, d)
 	return d
+}
+
+// logNetworkInterfaces logs network interfaces, routing tables, and iptables in the container.
+func logNetworkInterfaces(ctx context.Context, t *testing.T, d *dockerutil.Container) {
+	if out, err := d.Exec(ctx, dockerutil.ExecOpts{}, "ip", "-o", "addr", "show"); err == nil {
+		t.Logf("Dockerd container network interfaces:\n%s", strings.TrimSpace(out))
+	} else {
+		t.Logf("Failed to query network interfaces: %v", err)
+	}
+
+	if out, err := d.Exec(ctx, dockerutil.ExecOpts{}, "ip", "route", "show"); err == nil {
+		t.Logf("Dockerd container routing table:\n%s", strings.TrimSpace(out))
+	}
+
+	if out, err := d.Exec(ctx, dockerutil.ExecOpts{}, "iptables", "-t", "nat", "-L", "POSTROUTING", "-n", "-v"); err == nil {
+		t.Logf("Dockerd container NAT POSTROUTING rules:\n%s", strings.TrimSpace(out))
+	}
 }
 
 // checkDockerImage list available images and checks if the given image is
@@ -598,7 +661,7 @@ func dockerInGvisorExecOutput(ctx context.Context, d *dockerutil.Container, cmd 
 	if err != nil {
 		return "", fmt.Errorf("docker logs failed: %v", err)
 	}
-	status, err := execProc.ExitCode(ctx)
+	status, err := execProc.WaitExitStatus(ctx)
 	if err != nil {
 		return "", fmt.Errorf("failed to get exit code: %v", err)
 	}
@@ -825,25 +888,8 @@ func testDockerComposeRun(ctx context.Context, t *testing.T, d *dockerutil.Conta
 	}
 }
 
-func TestPIDFDSelftests(t *testing.T) {
-	ctx := context.Background()
-	d := dockerutil.MakeContainer(ctx, t)
-	defer d.CleanUp(ctx)
-
-	runOpts := dockerutil.RunOpts{
-		Image:      "basic/pidfd-tests",
-		Privileged: true,
-	}
-	out, err := d.Run(ctx, runOpts)
-	if err != nil {
-		t.Fatalf("docker run failed; output: %v, err: %v", out, err)
-	} else {
-		t.Logf("docker run succeeded; output: %v", out)
-	}
-}
-
 func TestMain(m *testing.M) {
-	dockerutil.EnsureSupportedDockerVersion()
 	flag.Parse()
+	dockerutil.EnsureSupportedDockerVersion()
 	os.Exit(m.Run())
 }

@@ -61,29 +61,27 @@ type Registry struct {
 	// userNS owns the IPC namespace this registry belong to. Immutable.
 	userNS *auth.UserNamespace
 
-	// mu protects all fields below.
-	mu sync.Mutex `state:"nosave"`
-
 	// reg defines basic fields and operations needed for all SysV registries.
 	//
-	// Within reg, there are two maps, Objects and KeysToIDs.
+	// Within reg, there are two maps, objects and keysToIDs.
 	//
 	// reg.objects holds all referenced segments, which are removed on the last
 	// DecRef. Thus, it cannot itself hold a reference on the Shm.
 	//
 	// Since removal only occurs after the last (unlocked) DecRef, there
-	// exists a short window during which a Shm still exists in Shm, but is
-	// unreferenced. Users must use TryIncRef to determine if the Shm is
-	// still valid.
+	// exists a short window during which a Shm is still in reg.objects but is
+	// unreferenced. Users must use TryIncRef to determine if the Shm is valid.
 	//
 	// keysToIDs maps segment keys to IDs.
 	//
 	// Shms in keysToIDs are guaranteed to be referenced, as they are
-	// removed by disassociateKey before the last DecRef.
+	// removed by dissociateKey before the last DecRef.
 	reg *ipc.Registry
 
 	// Sum of the sizes of all existing segments rounded up to page size, in
 	// units of page size.
+	//
+	// +checklocks:reg.Mu
 	totalPages uint64
 }
 
@@ -98,9 +96,11 @@ func NewRegistry(userNS *auth.UserNamespace) *Registry {
 // FindByID looks up a segment given an ID.
 //
 // FindByID returns a reference on Shm.
+//
+// +checklocksexclude:r.reg.Mu
 func (r *Registry) FindByID(id ipc.ID) *Shm {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.reg.Mu.Lock()
+	defer r.reg.Mu.Unlock()
 	mech := r.reg.FindByID(id)
 	if mech == nil {
 		return nil
@@ -116,13 +116,15 @@ func (r *Registry) FindByID(id ipc.ID) *Shm {
 }
 
 // dissociateKey removes the association between a segment and its key,
-// preventing it from being discovered in the registry. This doesn't necessarily
-// mean the segment is about to be destroyed. This is analogous to unlinking a
-// file; the segment can still be used by a process already referencing it, but
-// cannot be discovered by a new process.
+// preventing it from being found by key. This doesn't necessarily mean the
+// segment is about to be destroyed: it remains accessible by ID while
+// references remain.
+//
+// +checklocksexclude:r.reg.Mu
+// +checklocksexclude:s.mu
 func (r *Registry) dissociateKey(s *Shm) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.reg.Mu.Lock()
+	defer r.reg.Mu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.obj.Key != linux.IPC_PRIVATE {
@@ -135,6 +137,8 @@ func (r *Registry) dissociateKey(s *Shm) {
 // analogous to open(2).
 //
 // FindOrCreate returns a reference on Shm.
+//
+// +checklocksexclude:r.reg.Mu
 func (r *Registry) FindOrCreate(ctx context.Context, pid int32, key ipc.Key, size uint64, mode linux.FileMode, private, create, exclusive bool) (*Shm, error) {
 	if (create || private) && (size < linux.SHMMIN || size > linux.SHMMAX) {
 		// "A new segment was to be created and size is less than SHMMIN or
@@ -145,8 +149,8 @@ func (r *Registry) FindOrCreate(ctx context.Context, pid int32, key ipc.Key, siz
 		return nil, linuxerr.EINVAL
 	}
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.reg.Mu.Lock()
+	defer r.reg.Mu.Unlock()
 
 	if r.reg.ObjectCount() >= linux.SHMMNI {
 		// "All possible shared memory IDs have been taken (SHMMNI) ..."
@@ -180,7 +184,7 @@ func (r *Registry) FindOrCreate(ctx context.Context, pid int32, key ipc.Key, siz
 		return nil, linuxerr.EINVAL
 	}
 
-	if numPages := sizeAligned / hostarch.PageSize; r.totalPages+numPages > linux.SHMALL {
+	if numPages := sizeAligned >> hostarch.PageShift; r.totalPages+numPages > linux.SHMALL {
 		// "... allocating a segment of the requested size would cause the
 		// system to exceed the system-wide limit on shared memory (SHMALL)."
 		//   - man shmget(2)
@@ -200,7 +204,7 @@ func (r *Registry) FindOrCreate(ctx context.Context, pid int32, key ipc.Key, siz
 
 // newShmLocked creates a new segment in the registry.
 //
-// Precondition: Caller must hold r.mu.
+// +checklocks:r.reg.Mu
 func (r *Registry) newShmLocked(ctx context.Context, pid int32, key ipc.Key, creator *auth.Credentials, mode linux.FileMode, size uint64) (*Shm, error) {
 	mf := pgalloc.MemoryFileFromContext(ctx)
 	if mf == nil {
@@ -233,7 +237,7 @@ func (r *Registry) newShmLocked(ctx context.Context, pid int32, key ipc.Key, cre
 	if err := r.reg.Register(shm); err != nil {
 		return nil, err
 	}
-	r.totalPages += effectiveSize / hostarch.PageSize
+	r.totalPages += effectiveSize >> hostarch.PageShift
 
 	return shm, nil
 }
@@ -252,9 +256,11 @@ func (r *Registry) IPCInfo() *linux.ShmParams {
 
 // ShmInfo reports linux-specific global parameters for sysv shared memory
 // segments on this system. See shmctl(SHM_INFO).
+//
+// +checklocksexclude:r.reg.Mu
 func (r *Registry) ShmInfo() *linux.ShmInfo {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.reg.Mu.Lock()
+	defer r.reg.Mu.Unlock()
 
 	return &linux.ShmInfo{
 		UsedIDs: int32(r.reg.LastIDUsed()),
@@ -268,9 +274,12 @@ func (r *Registry) ShmInfo() *linux.ShmInfo {
 // the segment.
 //
 // Precondition: Must follow a call to r.dissociateKey(s).
+//
+// +checklocksexclude:r.reg.Mu
+// +checklocksexclude:s.mu
 func (r *Registry) remove(s *Shm) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.reg.Mu.Lock()
+	defer r.reg.Mu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -279,17 +288,19 @@ func (r *Registry) remove(s *Shm) {
 	}
 
 	r.reg.DissociateID(s.obj.ID)
-	r.totalPages -= s.effectiveSize / hostarch.PageSize
+	r.totalPages -= s.effectiveSize >> hostarch.PageShift
 }
 
 // Release drops the self-reference of each active shm segment in the registry.
 // It is called when the kernel.IPCNamespace containing r is being destroyed.
+//
+// +checklocksexclude:r.reg.Mu
 func (r *Registry) Release(ctx context.Context) {
 	// Because Shm.DecRef() may acquire the same locks, collect the segments to
 	// release first. Note that this should not race with any updates to r, since
 	// the IPC namespace containing it has no more references.
 	toRelease := make([]*Shm, 0)
-	r.mu.Lock()
+	r.reg.Mu.Lock()
 	r.reg.ForAllObjects(
 		func(o ipc.Mechanism) {
 			s := o.(*Shm)
@@ -300,7 +311,7 @@ func (r *Registry) Release(ctx context.Context) {
 			s.mu.Unlock()
 		},
 	)
-	r.mu.Unlock()
+	r.reg.Mu.Unlock()
 
 	for _, s := range toRelease {
 		r.dissociateKey(s)
@@ -323,6 +334,8 @@ func (r *Registry) Release(ctx context.Context) {
 //
 // +stateify savable
 type Shm struct {
+	memmap.MappableNoHugepages
+
 	// ShmRefs tracks the number of references to this segment.
 	//
 	// A segment holds a reference to itself until it is marked for
@@ -332,6 +345,8 @@ type Shm struct {
 	// via MappingIdentity.
 	ShmRefs
 
+	// mf is initialized during construction or afterLoad, then immutable while
+	// the segment is in use.
 	mf *pgalloc.MemoryFile `state:"nosave"`
 
 	// registry points to the shm registry containing this segment. Immutable.
@@ -350,33 +365,48 @@ type Shm struct {
 	// Invariant: effectiveSize must be a multiple of hostarch.PageSize.
 	effectiveSize uint64
 
-	// fr is the offset into mfp.MemoryFile() that backs this contents of this
-	// segment. Immutable.
+	// fr is the range in mf that backs the contents of this segment. Immutable.
 	fr memmap.FileRange
 
-	// mu protects all fields below.
+	// mu protects mutable state below, including the mutable fields of obj.
 	mu sync.Mutex `state:"nosave"`
 
+	// obj points to common IPC metadata. The pointer is immutable; the ID is
+	// assigned during registration, then immutable. The key, owner IDs, and mode
+	// require mu after initialization.
 	obj *ipc.Object
 
 	// attachTime is updated on every successful shmat.
+	//
+	// +checklocks:mu
 	attachTime ktime.Time
+
 	// detachTime is updated on every successful shmdt.
+	//
+	// +checklocks:mu
 	detachTime ktime.Time
+
 	// changeTime is updated on every successful changes to the segment via
 	// shmctl(IPC_SET).
+	//
+	// +checklocks:mu
 	changeTime ktime.Time
 
-	// creatorPID is the PID of the process that created the segment.
+	// creatorPID is the PID of the process that created the segment. Immutable.
 	creatorPID int32
+
 	// lastAttachDetachPID is the pid of the process that issued the last shmat
 	// or shmdt syscall.
+	//
+	// +checklocks:mu
 	lastAttachDetachPID int32
 
 	// pendingDestruction indicates the segment was marked as destroyed through
-	// shmctl(IPC_RMID). When marked as destroyed, the segment will not be found
-	// in the registry and can no longer be attached. When the last user
-	// detaches from the segment, it is destroyed.
+	// shmctl(IPC_RMID). Its key is dissociated from the registry, but the segment
+	// remains accessible by ID while references remain. It is destroyed when
+	// the last reference is dropped.
+	//
+	// +checklocks:mu
 	pendingDestruction bool
 }
 
@@ -397,28 +427,34 @@ func (s *Shm) Object() *ipc.Object {
 
 // Destroy implements ipc.Mechanism.Destroy. No work is performed on shm.Destroy
 // because a different removal mechanism is used in shm. See Shm.MarkDestroyed.
+//
+// +checklocks:s.mu
 func (s *Shm) Destroy() {
 }
 
 // Lock implements ipc.Mechanism.Lock.
+//
+// +checklocksacquire:s.mu
 func (s *Shm) Lock() {
 	s.mu.Lock()
 }
 
-// Unlock implements ipc.mechanism.Unlock.
+// Unlock implements ipc.Mechanism.Unlock.
 //
-// +checklocksignore
+// +checklocksrelease:s.mu
 func (s *Shm) Unlock() {
 	s.mu.Unlock()
 }
 
-// Precondition: Caller must hold s.mu.
+// +checklocks:s.mu
 func (s *Shm) debugLocked() string {
 	return fmt.Sprintf("Shm{id: %d, key: %d, size: %d bytes, refs: %d, destroyed: %v}",
 		s.obj.ID, s.obj.Key, s.size, s.ReadRefs(), s.pendingDestruction)
 }
 
 // MappedName implements memmap.MappingIdentity.MappedName.
+//
+// +checklocksexclude:s.mu
 func (s *Shm) MappedName(ctx context.Context) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -437,9 +473,11 @@ func (s *Shm) InodeID() uint64 {
 	return uint64(s.obj.ID)
 }
 
-// DecRef drops a reference on s.
+// DecRef drops a reference on s. The final reference drop acquires the registry
+// and segment mutexes to remove the segment.
 //
-// Precondition: Caller must not hold s.mu.
+// +checklocksexclude:s.mu
+// +checklocksexclude:s.registry.reg.Mu
 func (s *Shm) DecRef(ctx context.Context) {
 	s.ShmRefs.DecRef(func() {
 		s.mf.DecRef(s.fr)
@@ -454,6 +492,8 @@ func (s *Shm) Msync(context.Context, memmap.MappableRange) error {
 }
 
 // AddMapping implements memmap.Mappable.AddMapping.
+//
+// +checklocksexclude:s.mu
 func (s *Shm) AddMapping(ctx context.Context, _ memmap.MappingSpace, _ hostarch.AddrRange, _ uint64, _ bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -469,6 +509,8 @@ func (s *Shm) AddMapping(ctx context.Context, _ memmap.MappingSpace, _ hostarch.
 }
 
 // RemoveMapping implements memmap.Mappable.RemoveMapping.
+//
+// +checklocksexclude:s.mu
 func (s *Shm) RemoveMapping(ctx context.Context, _ memmap.MappingSpace, _ hostarch.AddrRange, _ uint64, _ bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -530,6 +572,8 @@ type AttachOpts struct {
 //
 // Postconditions: The returned MMapOpts are valid only as long as a reference
 // continues to be held on s.
+//
+// +checklocksexclude:s.mu
 func (s *Shm) ConfigureAttach(ctx context.Context, addr hostarch.Addr, opts AttachOpts) (memmap.MMapOpts, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -551,6 +595,10 @@ func (s *Shm) ConfigureAttach(ctx context.Context, addr hostarch.Addr, opts Atta
 		// in the user namespace that governs its IPC namespace." - man shmat(2)
 		return memmap.MMapOpts{}, linuxerr.EACCES
 	}
+	maxPerms := hostarch.AnyAccess
+	if opts.Readonly {
+		maxPerms.Write = false
+	}
 	return memmap.MMapOpts{
 		Length: s.size,
 		Offset: 0,
@@ -561,7 +609,7 @@ func (s *Shm) ConfigureAttach(ctx context.Context, addr hostarch.Addr, opts Atta
 			Write:   !opts.Readonly,
 			Execute: opts.Execute,
 		},
-		MaxPerms:        hostarch.AnyAccess,
+		MaxPerms:        maxPerms,
 		Mappable:        s,
 		MappingIdentity: s,
 	}, nil
@@ -575,6 +623,8 @@ func (s *Shm) EffectiveSize() uint64 {
 }
 
 // IPCStat returns information about a shm. See shmctl(IPC_STAT).
+//
+// +checklocksexclude:s.mu
 func (s *Shm) IPCStat(ctx context.Context) (*linux.ShmidDS, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -631,6 +681,8 @@ func (s *Shm) IPCStat(ctx context.Context) (*linux.ShmidDS, error) {
 }
 
 // Set modifies attributes for a segment. See shmctl(IPC_SET).
+//
+// +checklocksexclude:s.mu
 func (s *Shm) Set(ctx context.Context, ds *linux.ShmidDS) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -647,16 +699,25 @@ func (s *Shm) Set(ctx context.Context, ds *linux.ShmidDS) error {
 // destroyed once it has no references. MarkDestroyed may be called multiple
 // times, and is safe to call after a segment has already been destroyed. See
 // shmctl(IPC_RMID).
-func (s *Shm) MarkDestroyed(ctx context.Context) {
-	s.registry.dissociateKey(s)
+//
+// +checklocksexclude:s.mu
+// +checklocksexclude:s.registry.reg.Mu
+func (s *Shm) MarkDestroyed(ctx context.Context) error {
+	creds := auth.CredentialsFromContext(ctx)
 
 	s.mu.Lock()
+	if !s.obj.CheckOwnership(creds) {
+		s.mu.Unlock()
+		return linuxerr.EPERM
+	}
 	if s.pendingDestruction {
 		s.mu.Unlock()
-		return
+		return nil
 	}
 	s.pendingDestruction = true
 	s.mu.Unlock()
+
+	s.registry.dissociateKey(s)
 
 	// Drop the self-reference so destruction occurs when all
 	// external references are gone.
@@ -664,4 +725,5 @@ func (s *Shm) MarkDestroyed(ctx context.Context) {
 	// N.B. This cannot be the final DecRef, as the caller also
 	// holds a reference.
 	s.DecRef(ctx)
+	return nil
 }

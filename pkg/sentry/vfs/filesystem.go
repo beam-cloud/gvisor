@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 // A Filesystem is a tree of nodes represented by Dentries, which forms part of
@@ -42,6 +43,19 @@ type Filesystem struct {
 
 	// fsType is the FilesystemType of this Filesystem.
 	fsType FilesystemType
+
+	// landlockMu serializes creating, releasing and detaching the
+	// LandlockObjects of files on this filesystem. Dentry.mu may be locked
+	// with landlockMu locked.
+	landlockMu sync.Mutex `state:"nosave"`
+
+	// landlockObjects contains every live LandlockObject of a file on this
+	// filesystem. landlockObjects is protected by landlockMu.
+	landlockObjects map[*LandlockObject]struct{}
+
+	// landlockDetached is true once detachLandlockObjects has run.
+	// landlockDetached is protected by landlockMu.
+	landlockDetached bool
 
 	// impl is the FilesystemImpl associated with this Filesystem. impl is
 	// immutable. This should be the last field in Dentry.
@@ -80,6 +94,7 @@ func (fs *Filesystem) DecRef(ctx context.Context) {
 		fs.vfs.filesystemsMu.Lock()
 		delete(fs.vfs.filesystems, fs)
 		fs.vfs.filesystemsMu.Unlock()
+		fs.detachLandlockObjects(ctx)
 		fs.impl.Release(ctx)
 	})
 }
@@ -127,6 +142,11 @@ type FilesystemImpl interface {
 	// Sync "causes all pending modifications to filesystem metadata and cached
 	// file data to be written to the underlying [filesystem]", as by syncfs(2).
 	Sync(ctx context.Context) error
+
+	// DrainDentryCache evicts unused cached dentries without changing cache
+	// policy. Live references are preserved, and concurrent operations may
+	// refill the cache. Unsupported filesystems return EOPNOTSUPP.
+	DrainDentryCache(ctx context.Context) error
 
 	// AccessAt checks whether a user with creds can access the file at rp.
 	AccessAt(ctx context.Context, rp *ResolvingPath, creds *auth.Credentials, ats AccessTypes) error
@@ -366,7 +386,9 @@ type FilesystemImpl interface {
 	//	- If opts specifies unsupported options, SetStatAt returns EINVAL.
 	SetStatAt(ctx context.Context, rp *ResolvingPath, opts SetStatOptions) error
 
-	// StatAt returns metadata for the file at rp.
+	// StatAt returns metadata for the file at rp. On success, StatAt must
+	// call rp.AddMountRootAttr() with the resolved Dentry on the returned
+	// Statx.
 	//
 	// If rp.Done() (i.e. rp refers to the dentry rp.Start()) and opts.Sync ==
 	// linux.AT_STATX_DONT_SYNC, StatAt cannot take locks preceding
@@ -476,6 +498,33 @@ type FilesystemImpl interface {
 	//	- If name does not exist, ENODATA is returned.
 	RemoveXattrAt(ctx context.Context, rp *ResolvingPath, name string) error
 
+	// GetPosixACLAt fetches the POSIX ACL from the file at rp.
+	//
+	// GetPosixACLAt does not correspond to a Linux syscall. It is used by internal
+	// sentry callers for two reasons:
+	//
+	// (1) to fetch an file's ACL without needing a serialization/deserialization
+	//     round trip through GetXattrAt/ParsePosixACL;
+	// (2) to resolve KUIDs and KGIDs in an ACL without than needing to perform
+	//     userns translation (e.g. when using the caller's userns would not be
+	//     appropriate)
+	//
+	// GetPosixACLAt performs no permission checks.
+	GetPosixACLAt(ctx context.Context, rp *ResolvingPath, t ACLType) (*PosixACL, error)
+
+	// SetPosixACLAt sets the POSIX ACL from the file at rp.
+	// For access ACLs, the ACL and mode are re-computed together, so the resulting
+	// ACL (which may be nil) and mode are returned together.
+	//
+	// SetPosixACLAt does not correspond to a Linux syscall. It is used by internal
+	// sentry callers to set the ACL without worrying about translating KUIDs/KGIDs.
+	//
+	// For access ACLs: if clearSGID is set, the filesystem may clear the setgid bit
+	// of the file depending on rp's creds, as described in chmod(2).
+	//
+	// SetPosixACLAt performs no permission checks.
+	SetPosixACLAt(ctx context.Context, rp *ResolvingPath, t ACLType, acl *PosixACL, clearSGID bool) (*PosixACL, linux.FileMode, error)
+
 	// BoundEndpointAt returns the Unix socket endpoint bound at the path rp.
 	//
 	// Errors:
@@ -514,6 +563,28 @@ type FilesystemImpl interface {
 	//
 	// Preconditions: vd.Mount().Filesystem().Impl() == this FilesystemImpl.
 	IsDescendant(vfsroot, vd VirtualDentry) bool
+
+	// WalkAncestors calls visit on d and then on each of d's ancestors in this
+	// filesystem, up to the filesystem root. It stops early if visit returns
+	// false. While WalkAncestors runs, renames in this filesystem cannot
+	// change the ancestry of d. Files with no parent yield d alone.
+	//
+	// visit runs while WalkAncestors holds its locks, so visit must not
+	// acquire filesystem locks.
+	//
+	// Most implementations can use genericfstree.WalkAncestors.
+	//
+	// Preconditions: d is a dentry of this filesystem.
+	WalkAncestors(d *Dentry, visit func(*Dentry) bool)
+
+	// CachedChild returns the child named name of the directory d if this
+	// filesystem holds a dentry for it in memory, and takes a reference on
+	// it. Otherwise, it returns nil. CachedChild checks no permissions,
+	// performs no I/O, and does not revalidate the child. A dentry that a
+	// Mount uses as its mount point is always held in memory.
+	//
+	// Preconditions: d is a dentry of this filesystem.
+	CachedChild(d *Dentry, name string) *Dentry
 
 	// MountOptions returns mount options for the current filesystem. This
 	// should only return options specific to the filesystem (i.e. don't return
@@ -571,6 +642,12 @@ func (PrependPathSyntheticError) Error() string {
 // HostFDProvider is implemented by VFS objects backed by a host FD.
 type HostFDProvider interface {
 	HostFD() int
+}
+
+// DMABufProvider is implemented by file descriptions that wrap a host dma-buf
+// FD.
+type DMABufProvider interface {
+	DMABufHostFD() int
 }
 
 // MountRootPathProvider is an interface for filesystems that customize the

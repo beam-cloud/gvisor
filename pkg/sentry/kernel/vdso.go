@@ -40,6 +40,16 @@ type vdsoParams struct {
 	realtimeBaseCycles int64
 	realtimeBaseRef    int64
 	realtimeFrequency  uint64
+
+	monotonicRawAlias      uint64
+	monotonicRawReady      uint64
+	monotonicRawBaseCycles int64
+	monotonicRawBaseRef    int64
+	monotonicRawFrequency  uint64
+
+	// boottimeOffset is the offset of CLOCK_BOOTTIME from CLOCK_MONOTONIC.
+	// It is valid if monotonicReady is set.
+	boottimeOffset int64
 }
 
 // VDSOParamPage manages a VDSO parameter page.
@@ -87,9 +97,10 @@ func (v *VDSOParamPage) afterLoad(ctx context.Context) {
 // NewVDSOParamPage returns a VDSOParamPage.
 //
 // Preconditions:
-//   - fr is a single page allocated from mf. VDSOParamPage does not take
-//     ownership of fr; it must remain allocated for the lifetime of the
-//     VDSOParamPage.
+//   - fr is the range, within a page allocated from mf, at which the VDSO
+//     reads its parameters (see loader.VDSO.ParamsFileRange). VDSOParamPage
+//     does not take ownership of fr; it must remain allocated for the
+//     lifetime of the VDSOParamPage.
 //   - VDSOParamPage must be the only writer to fr.
 //   - mf.MapInternal(fr) must return a single safemem.Block.
 func NewVDSOParamPage(mf *pgalloc.MemoryFile, fr memmap.FileRange) *VDSOParamPage {

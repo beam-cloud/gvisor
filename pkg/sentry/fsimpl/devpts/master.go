@@ -65,7 +65,11 @@ func (mi *masterInode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernf
 		t:     t,
 	}
 	fd.LockFD.Init(&mi.locks)
-	if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), rp.Mount(), d.VFSDentry(), &vfs.FileDescriptionOptions{}); err != nil {
+	if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), rp.Mount(), d.VFSDentry(), &vfs.FileDescriptionOptions{
+		DenyPRead:   true,
+		DenyPWrite:  true,
+		SpecialFile: true,
+	}); err != nil {
 		return nil, err
 	}
 	return &fd.vfsfd, nil
@@ -158,25 +162,27 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 	case linux.TCGETS2:
 		return mfd.t.ld.getTermios2(t, args)
 	case linux.TCSETS,
-		linux.TCSETSW,
-		linux.TCSETSF:
+		linux.TCSETSW:
 		// N.B. TCSETS on the master actually affects the configuration
 		// of the replica end.
 		//
-		// Note that TCSETSW and TCSETSF should drain the output queue
-		// first (and flush input for F), but we don't implement that
-		// yet.
-		return mfd.t.ld.setTermios(t, args)
+		// Draining output is a no-op for PTYs.
+		return mfd.t.ld.setTermios(t, args, false /* flushInput */)
+	case linux.TCSETSF:
+		// N.B. TCSETSF on the master actually affects the configuration
+		// of the replica end and flushes the replica input queue.
+		return mfd.t.ld.setTermios(t, args, true /* flushInput */)
 	case linux.TCSETS2,
-		linux.TCSETSW2,
-		linux.TCSETSF2:
+		linux.TCSETSW2:
 		// N.B. TCSETS2 on the master actually affects the configuration
 		// of the replica end.
 		//
-		// Note that TCSETSW2 and TCSETSF2 should drain the output queue
-		// first (and flush input for F), but we don't implement that
-		// yet.
-		return mfd.t.ld.setTermios2(t, args)
+		// Draining output is a no-op for PTYs.
+		return mfd.t.ld.setTermios2(t, args, false /* flushInput */)
+	case linux.TCSETSF2:
+		// N.B. TCSETSF2 on the master actually affects the configuration
+		// of the replica end and flushes the replica input queue.
+		return mfd.t.ld.setTermios2(t, args, true /* flushInput */)
 	case linux.TCSBRK:
 		// TCSBRK with arg != 0 is tcdrain, which waits for output to
 		// drain. For a pty with no real hardware, this is a no-op.
@@ -202,7 +208,7 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 		return 0, t.ThreadGroup().SetControllingTTY(ctx, mfd.t.masterKTTY, steal, mfd.vfsfd.IsReadable())
 	case linux.TIOCNOTTY:
 		// Release this process's controlling terminal.
-		return 0, t.ThreadGroup().ReleaseControllingTTY(mfd.t.masterKTTY)
+		return 0, t.ThreadGroup().ReleaseControllingTTY(ctx, mfd.t.masterKTTY)
 	case linux.TIOCGPGRP:
 		// Get the foreground process group id.
 		pgid, err := t.ThreadGroup().ForegroundProcessGroupID(mfd.t.masterKTTY)
@@ -219,6 +225,17 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 			return 0, err
 		}
 		return 0, t.ThreadGroup().SetForegroundProcessGroupID(ctx, mfd.t.masterKTTY, kernel.ProcessGroupID(pgid))
+	case linux.TIOCGSID:
+		// Get the session id. N.B. TIOCGSID on the master returns the
+		// session of the replica end, and does not require the caller
+		// to be part of that session.
+		sid, err := t.ThreadGroup().SessionID(mfd.t.replicaKTTY, false /* requireCtty */)
+		if err != nil {
+			return 0, err
+		}
+		ret := primitive.Int32(sid)
+		_, err = ret.CopyOut(t, args[2].Pointer())
+		return 0, err
 	case linux.TIOCPKT:
 		// Enable or disable packet mode.
 		var mode primitive.Int32
@@ -235,7 +252,6 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 		return 0, err
 	case linux.TIOCGPTPEER:
 		flags := args[2].Uint()
-		n := mfd.t.n
 		masterMnt := mfd.vfsfd.Mount()
 
 		// devpts files should always be in kernfs mounts on gVisor, but better safe than sorry.
@@ -243,24 +259,55 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 			return 0, linuxerr.EINVAL
 		}
 
-		// Lookup the replica's dentry.
-		// Since devpts can't be written to, userspace shouldn't be able to replace the file underneath us.
-		rootVD := vfs.MakeVirtualDentry(masterMnt, masterMnt.Root())
-		pop := vfs.PathOperation{
-			Root:  rootVD,
-			Start: rootVD,
-			Path:  fspath.Parse(strconv.FormatUint(uint64(n), 10)),
-		}
-		// We use a combination of GetDentryAt() and OpenTTY(), rather than OpenAt(), to avoid
-		// DAC permission checks, which TIOCGPTPEER exists in part to skip.
-		replicaD, err := t.Kernel().VFS().GetDentryAt(t, t.Credentials(), &pop, &vfs.GetDentryOptions{})
+		// The replica is reached through the devpts mount that the master's
+		// ptmx was opened through.
+		ptsMnt, err := mfd.ptsMount(t, t.Credentials())
 		if err != nil {
 			return 0, err
 		}
-		defer replicaD.DecRef(t)
-		replica, err := mfd.t.OpenTTY(t, masterMnt, replicaD.Dentry(), vfs.OpenOptions{
+		defer ptsMnt.DecRef(t)
+		ptsRoot, ok := ptsMnt.Root().Impl().(*kernfs.Dentry)
+		if !ok || !ptsRoot.IsFilesystemRoot() {
+			return 0, linuxerr.ENODEV
+		}
+
+		// Look up the replica's dentry in the devpts filesystem itself, so
+		// that a mount stacked on the replica's path does not stand in for
+		// it. Since devpts can't be written to, userspace shouldn't be able
+		// to replace the file underneath us. We use a combination of this
+		// lookup and OpenTTY(), rather than OpenAt(), to avoid DAC permission
+		// checks, which TIOCGPTPEER exists in part to skip.
+		replicaKD, err := ptsRoot.WalkDentryTree(t, t.Kernel().VFS(), fspath.Parse(strconv.FormatUint(uint64(mfd.t.n), 10)))
+		if err != nil {
+			return 0, err
+		}
+		defer replicaKD.DecRef(t)
+		replicaD := vfs.MakeVirtualDentry(ptsMnt, replicaKD.VFSDentry())
+		opts := vfs.OpenOptions{
 			Flags: flags & ^uint32(linux.O_CLOEXEC),
-		})
+		}
+		var replica *vfs.FileDescription
+		if dom := t.LandlockDomain(); dom == nil {
+			replica, err = mfd.t.OpenTTY(t, ptsMnt, replicaD.Dentry(), opts)
+		} else if flags&linux.O_PATH != 0 {
+			// A task restricted by Landlock gets an ordinary O_PATH file for
+			// the replica, as open(2) gives, which needs no Landlock right.
+			// Only O_PATH and O_NOFOLLOW are kept: O_CLOEXEC applies to the
+			// new descriptor below, and other flags, such as O_DIRECTORY, are
+			// ignored.
+			replica, err = t.Kernel().VFS().OpenAt(t, t.Credentials(), &vfs.PathOperation{
+				Root:  replicaD,
+				Start: replicaD,
+			}, &vfs.OpenOptions{
+				Flags: flags & (linux.O_PATH | linux.O_NOFOLLOW),
+			})
+		} else {
+			// The replica is checked as reached through the devpts mount.
+			if err := dom.CheckOpenAccessFS(t, replicaD, false /* isDir */, &opts, nil /* deferred */); err != nil {
+				return 0, err
+			}
+			replica, err = mfd.t.OpenTTY(t, ptsMnt, replicaD.Dentry(), opts)
+		}
 		if err != nil {
 			return 0, err
 		}
@@ -277,6 +324,49 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 		maybeEmitUnimplementedEvent(ctx, sysno, cmd)
 		return 0, linuxerr.ENOTTY
 	}
+}
+
+// ptsMount returns the devpts mount through which TIOCGPTPEER on mfd reaches
+// the replica, and takes a reference on it. Starting from the path that the
+// master's ptmx was opened through, ptsMount climbs out of mounts whose root
+// is that path, such as a bind mount of ptmx. If the path is then on a mount
+// of the master's devpts filesystem, that mount is the result. Otherwise, the
+// result is the mount of the master's devpts filesystem at "pts" in the
+// directory that holds the path, as for /dev/ptmx beside /dev/pts. If neither
+// is found, ptsMount returns an error.
+//
+// This is analogous to Linux's fs/devpts/inode.c:devpts_mntget().
+func (mfd *masterFileDescription) ptsMount(ctx context.Context, creds *auth.Credentials) (*vfs.Mount, error) {
+	vfsObj := mfd.vfsfd.Mount().Filesystem().VirtualFilesystem()
+	fs := mfd.vfsfd.Mount().Filesystem()
+	vd := mfd.vfsfd.VirtualDentry()
+	vd.IncRef()
+	defer func() { vd.DecRef(ctx) }()
+	for vd.Dentry() == vd.Mount().Root() {
+		up, ok := vfsObj.FollowUp(ctx, vd.Mount())
+		if !ok {
+			break
+		}
+		vd.DecRef(ctx)
+		vd = up
+	}
+	if vd.Mount().Filesystem() != fs {
+		pts, err := vfsObj.PathPts(ctx, creds, vd)
+		if err != nil {
+			return nil, err
+		}
+		vd.DecRef(ctx)
+		vd = pts
+		if vd.Dentry() != vd.Mount().Root() {
+			return nil, linuxerr.ENODEV
+		}
+	}
+	if vd.Mount().Filesystem() != fs {
+		return nil, linuxerr.ENODEV
+	}
+	mnt := vd.Mount()
+	mnt.IncRef()
+	return mnt, nil
 }
 
 // SetStat implements vfs.FileDescriptionImpl.SetStat.
@@ -305,7 +395,6 @@ func maybeEmitUnimplementedEvent(ctx context.Context, sysno uintptr, cmd uint32)
 		linux.TIOCEXCL,
 		linux.TIOCNXCL,
 		linux.TIOCGEXCL,
-		linux.TIOCGSID,
 		linux.TIOCGETD,
 		linux.TIOCVHANGUP,
 		linux.TIOCGDEV,

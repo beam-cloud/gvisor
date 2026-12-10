@@ -13,15 +13,22 @@
 // limitations under the License.
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -30,7 +37,6 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include "absl/memory/memory.h"
 #include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -218,6 +224,76 @@ INSTANTIATE_TEST_SUITE_P(
       }
       return s;
     });
+
+TEST(SocketInetLoopback, WildcardBoundPortReleasedOnClose) {
+  for (int family : {AF_INET, AF_INET6}) {
+    SCOPED_TRACE(family);
+    const auto listener =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    auto server = V4Loopback();
+    ASSERT_THAT(bind(listener.get(), AsSockAddr(&server.addr), server.addr_len),
+                SyscallSucceeds());
+    ASSERT_THAT(listen(listener.get(), 1), SyscallSucceeds());
+    ASSERT_THAT(
+        getsockname(listener.get(), AsSockAddr(&server.addr), &server.addr_len),
+        SyscallSucceeds());
+
+    auto client =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(family, SOCK_STREAM, IPPROTO_TCP));
+    if (family == AF_INET6) {
+      const int off = 0;
+      ASSERT_THAT(setsockopt(client.get(), IPPROTO_IPV6, IPV6_V6ONLY, &off,
+                             sizeof(off)),
+                  SyscallSucceeds());
+    }
+    auto bound = family == AF_INET ? V4Any() : V6Any();
+    ASSERT_THAT(bind(client.get(), AsSockAddr(&bound.addr), bound.addr_len),
+                SyscallSucceeds());
+    ASSERT_THAT(
+        getsockname(client.get(), AsSockAddr(&bound.addr), &bound.addr_len),
+        SyscallSucceeds());
+
+    const uint16_t server_port =
+        ASSERT_NO_ERRNO_AND_VALUE(AddrPort(AF_INET, server.addr));
+    auto peer_addr = family == AF_INET ? V4Loopback() : V4MappedLoopback();
+    ASSERT_NO_ERRNO(SetAddrPort(family, &peer_addr.addr, server_port));
+    ASSERT_THAT(RetryEINTR(connect)(client.get(), AsSockAddr(&peer_addr.addr),
+                                    peer_addr.addr_len),
+                SyscallSucceeds());
+    const auto peer =
+        ASSERT_NO_ERRNO_AND_VALUE(Accept(listener.get(), nullptr, nullptr));
+
+    // An abortive close lets us test the port reservation without TIME_WAIT.
+    const struct linger rst = {.l_onoff = 1, .l_linger = 0};
+    ASSERT_THAT(
+        setsockopt(client.get(), SOL_SOCKET, SO_LINGER, &rst, sizeof(rst)),
+        SyscallSucceeds());
+    client.reset();
+    char c;
+    ASSERT_THAT(RetryEINTR(read)(peer.get(), &c, sizeof(c)),
+                SyscallFailsWithErrno(ECONNRESET));
+
+    const auto v4 =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    const uint16_t port =
+        ASSERT_NO_ERRNO_AND_VALUE(AddrPort(family, bound.addr));
+    auto v4_addr = V4Any();
+    ASSERT_NO_ERRNO(SetAddrPort(AF_INET, &v4_addr.addr, port));
+    EXPECT_THAT(bind(v4.get(), AsSockAddr(&v4_addr.addr), v4_addr.addr_len),
+                SyscallSucceeds());
+
+    const auto v6 =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP));
+    const int on = 1;
+    ASSERT_THAT(
+        setsockopt(v6.get(), IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof(on)),
+        SyscallSucceeds());
+    auto v6_addr = V6Any();
+    ASSERT_NO_ERRNO(SetAddrPort(AF_INET6, &v6_addr.addr, port));
+    EXPECT_THAT(bind(v6.get(), AsSockAddr(&v6_addr.addr), v6_addr.addr_len),
+                SyscallSucceeds());
+  }
+}
 
 using DualStackAfMismatchTest = ::testing::TestWithParam<ProtocolTestParam>;
 
@@ -1213,7 +1289,7 @@ TEST_P(SocketInetLoopbackTest, TCPResetAfterClose) {
   // have timed out and closed the socket.
   EXPECT_THAT(RetryEINTR(send)(accepted.get(), &data, sizeof(data), 0),
               SyscallSucceeds());
-  // Sleep for a shortwhile to get a RST back.
+  // Sleep for a short while to get a RST back.
   absl::SleepFor(absl::Seconds(1));
 
   // Try writing again and we should get an EPIPE back.
@@ -1281,6 +1357,60 @@ TEST_P(SocketInetLoopbackTest, AcceptedInheritsTCPUserTimeout) {
       SyscallSucceeds());
   EXPECT_EQ(get_len, sizeof(get));
   EXPECT_EQ(get, kUserTimeout);
+}
+
+TEST_P(SocketInetLoopbackTest, AcceptedInheritsTCPNoDelay) {
+  SocketInetTestParam const& param = GetParam();
+  TestAddress const& listener = param.listener;
+  TestAddress const& connector = param.connector;
+
+  // Create the listening socket.
+  const FileDescriptor listen_fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Socket(listener.family(), SOCK_STREAM, IPPROTO_TCP));
+  sockaddr_storage listen_addr = listener.addr;
+  ASSERT_THAT(
+      bind(listen_fd.get(), AsSockAddr(&listen_addr), listener.addr_len),
+      SyscallSucceeds());
+  ASSERT_THAT(listen(listen_fd.get(), SOMAXCONN), SyscallSucceeds());
+
+  // Get the port bound by the listening socket.
+  socklen_t addrlen = listener.addr_len;
+  ASSERT_THAT(getsockname(listen_fd.get(), AsSockAddr(&listen_addr), &addrlen),
+              SyscallSucceeds());
+
+  const uint16_t port =
+      ASSERT_NO_ERRNO_AND_VALUE(AddrPort(listener.family(), listen_addr));
+
+  for (int nodelay : {1, 0}) {
+    SCOPED_TRACE(absl::StrCat("TCP_NODELAY=", nodelay));
+
+    ASSERT_THAT(setsockopt(listen_fd.get(), IPPROTO_TCP, TCP_NODELAY, &nodelay,
+                           sizeof(nodelay)),
+                SyscallSucceeds());
+
+    // Connect to the listening socket.
+    FileDescriptor conn_fd = ASSERT_NO_ERRNO_AND_VALUE(
+        Socket(connector.family(), SOCK_STREAM, IPPROTO_TCP));
+
+    sockaddr_storage conn_addr = connector.addr;
+    ASSERT_NO_ERRNO(SetAddrPort(connector.family(), &conn_addr, port));
+    ASSERT_THAT(RetryEINTR(connect)(conn_fd.get(), AsSockAddr(&conn_addr),
+                                    connector.addr_len),
+                SyscallSucceeds());
+
+    // Accept the connection.
+    auto accepted =
+        ASSERT_NO_ERRNO_AND_VALUE(Accept(listen_fd.get(), nullptr, nullptr));
+    // Verify that the accepted socket inherited TCP_NODELAY from the
+    // listening socket.
+    int get = -1;
+    socklen_t get_len = sizeof(get);
+    ASSERT_THAT(
+        getsockopt(accepted.get(), IPPROTO_TCP, TCP_NODELAY, &get, &get_len),
+        SyscallSucceeds());
+    EXPECT_EQ(get_len, sizeof(get));
+    EXPECT_EQ(get, nodelay);
+  }
 }
 
 TEST_P(SocketInetLoopbackTest, TCPAcceptAfterReset) {

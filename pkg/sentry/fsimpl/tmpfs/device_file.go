@@ -51,6 +51,21 @@ func isOvlWhiteoutDev(mode linux.FileMode, major, minor uint32) bool {
 		linux.MakeDeviceID(uint16(major), minor) == linux.WHITEOUT_DEV
 }
 
+// landlockFileType returns i's file type for Landlock checks; see
+// vfs.LandlockFileType.
+func (i *inode) landlockFileType() linux.FileMode {
+	mode := linux.FileMode(i.mode.Load())
+	if dev, ok := i.impl.(*deviceFile); ok {
+		return vfs.LandlockFileType(mode, dev.major, dev.minor)
+	}
+	return mode.FileType()
+}
+
+// newDeviceFileLocked creates a new device file.
+//
+// If parentDir is not nil, certain fields (such as setgid and default ACL) will be inherited
+// from parentDir.
+//
 // Precondition: fs.mu must be locked for writing.
 func (fs *filesystem) newDeviceFileLocked(kuid auth.KUID, kgid auth.KGID, mode linux.FileMode, major, minor uint32, parentDir *directory) (*inode, error) {
 	ovlWhiteout := isOvlWhiteoutDev(mode, major, minor)

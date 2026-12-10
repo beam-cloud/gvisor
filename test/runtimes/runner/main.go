@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"testing"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/test/testutil"
@@ -40,12 +41,14 @@ var (
 )
 
 func main() {
+	testing.Init()
 	flag.Parse()
 	if *lang == "" || *image == "" {
 		fmt.Fprintf(os.Stderr, "lang and image flags must not be empty\n")
 		os.Exit(1)
 	}
 	proctorSettings := lib.ProctorSettings{
+		Runner:            "test/runtimes/proctor/proctor_bin",
 		PerTestTimeout:    *perTestTimeout,
 		RunsPerTest:       *runsPerTest,
 		FlakyIsError:      *flakyIsError,
@@ -69,5 +72,5 @@ func main() {
 			return tests[test]
 		}
 	}
-	os.Exit(lib.RunTests(*lang, *image, filter, *batchSize, *timeout, proctorSettings))
+	os.Exit(lib.RunTests(*lang, fmt.Sprintf("runtimes/%s", *image), filter, *batchSize, *timeout, proctorSettings))
 }

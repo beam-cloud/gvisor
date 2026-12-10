@@ -17,6 +17,7 @@ package stack
 import (
 	"fmt"
 	"math"
+	"net/netip"
 
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -266,6 +267,8 @@ func IPTHandlePacket(pkt *PacketBuffer, hook Hook, r *Route) bool {
 
 // PortOrIdentRange represents a range of ports or idents
 // range to use for NAT.
+//
+// +stateify savable
 type PortOrIdentRange struct {
 	Start uint16
 	Size  uint32
@@ -282,7 +285,7 @@ type PortOrIdentRange struct {
 // packets will be manipulated without needing to modify the connection.
 //
 // Returns whether the NAT was configured or not.
-func (cn *conn) ConfigureNAT(portsOrIdents PortOrIdentRange, natAddress tcpip.Address, natType NATType, changePort, changeAddress bool) bool {
+func (cn *conn) ConfigureNAT(portsOrIdents PortOrIdentRange, natAddress netip.Addr, natType NATType, changePort, changeAddress bool) bool {
 	lastPortOrIdentU32 := uint32(portsOrIdents.Start) + portsOrIdents.Size - 1
 	if lastPortOrIdentU32 > math.MaxUint16 {
 		log.Warningf("got lastPortOrIdent = %d, want <= MaxUint16(=%d); portsOrIdents=%#v", lastPortOrIdentU32, math.MaxUint16, portsOrIdents)
@@ -294,7 +297,7 @@ func (cn *conn) ConfigureNAT(portsOrIdents PortOrIdentRange, natAddress tcpip.Ad
 	defer cn.mu.Unlock()
 
 	var manip *manipType
-	var address *tcpip.Address
+	var address *netip.Addr
 	var portOrIdent *uint16
 	if natType == DNAT {
 		manip = &cn.destinationManip
@@ -309,12 +312,23 @@ func (cn *conn) ConfigureNAT(portsOrIdents PortOrIdentRange, natAddress tcpip.Ad
 	if *manip != manipNotPerformed {
 		return true
 	}
+	// Like nf_nat_setup_info, only count the NAT as performed if it changed
+	// the tuple.
+	origAddress, origPortOrIdent := *address, *portOrIdent
 	*manip = manipPerformed
+	defer func() {
+		if *address == origAddress && *portOrIdent == origPortOrIdent {
+			*manip = manipPerformedNoop
+		}
+	}()
 	if changeAddress {
 		*address = natAddress
 	}
 
 	// Everything below here is port-fiddling.
+	// TODO: b/486197011 - Handle reply tuple collisions when changePort
+	// is false. Check for tuple uniqueness or find a unique tuple.
+	// Ref: net/netfilter/nf_nat_core.c:nf_nat_l4proto_unique_tuple.
 	if !changePort {
 		return true
 	}
@@ -385,7 +399,7 @@ func (cn *conn) ConfigureNAT(portsOrIdents PortOrIdentRange, natAddress tcpip.Ad
 
 // IPTPerformNAT performs NAT on the packet and updates the connection.
 // Used by IPTables.
-func IPTPerformNAT(pkt *PacketBuffer, hook Hook, r *Route, portsOrIdents PortOrIdentRange, natAddress tcpip.Address, dnat, changePort, changeAddress bool) {
+func IPTPerformNAT(pkt *PacketBuffer, hook Hook, r *Route, portsOrIdents PortOrIdentRange, natAddress netip.Addr, dnat, changePort, changeAddress bool) {
 	// Make sure the packet is re-written after performing NAT.
 	defer func() {
 		// handlePacket returns true if the packet may skip the NAT table as the
@@ -437,7 +451,7 @@ func IPTMaybePerformNoopNAT(pkt *PacketBuffer, hook Hook, r *Route, dnat bool) {
 	// simply perform source port remapping to ensure that source ports for
 	// locally generated traffic do not clash with ports used by existing NAT
 	// bindings.
-	_, _ = snatAction(pkt, hook, r, 0, tcpip.Address{}, true /* changePort */, false /* changeAddress */)
+	_, _ = snatAction(pkt, hook, r, 0, netip.Addr{}, true /* changePort */, false /* changeAddress */)
 }
 
 // NFTApplyNAT applies NAT to the packet and updates the connection.
@@ -490,6 +504,22 @@ func (cn *conn) IsNATConfigured(natType NATType) bool {
 	return false
 }
 
+// IsNATApplied returns whether NAT of the given type changed the connection's
+// addresses or ports. A no-op NAT does not count. This matches Linux, where
+// nf_nat_setup_info sets IPS_SRC_NAT or IPS_DST_NAT only when the NAT changes
+// the tuple.
+func (cn *conn) IsNATApplied(natType NATType) bool {
+	cn.mu.RLock()
+	defer cn.mu.RUnlock()
+	switch natType {
+	case SNAT:
+		return cn.sourceManip == manipPerformed
+	case DNAT:
+		return cn.destinationManip == manipPerformed
+	}
+	return false
+}
+
 // ConfigureNoopNAT configures the connection for no-op NAT.
 // Similar to the func `IPTMaybePerformNoopNAT` except that this one only configures NO-OP NAT and is independent of IPTables.
 func (cn *conn) ConfigureNoopNAT(pkt *PacketBuffer, natType NATType) bool {
@@ -534,5 +564,53 @@ func (cn *conn) ConfigureNoopNAT(pkt *PacketBuffer, natType NATType) bool {
 		portsOrIdents = targetPortRangeForTCPAndUDP(port)
 	}
 
-	return cn.ConfigureNAT(portsOrIdents, tcpip.Address{}, natType, true /* changePort */, false /* changeAddress */)
+	return cn.ConfigureNAT(portsOrIdents, netip.Addr{}, natType, true /* changePort */, false /* changeAddress */)
+}
+
+// configureMasquerade configures the connection for masquerade to the primary
+// address of outNICID. route, if set, only supplies the next hop.
+func (cn *conn) configureMasquerade(pkt *PacketBuffer, route *Route, outNICID tcpip.NICID, stk *Stack, ports PortOrIdentRange, changePort bool) bool {
+	srcAddr := pkt.Network().SourceAddress()
+	if srcAddr == header.IPv4Any || srcAddr == header.IPv6Any {
+		return false
+	}
+	// Masquerade is only supported for postrouting, which has an output
+	// interface.
+	if outNICID == 0 {
+		return false
+	}
+
+	// Get the network endpoint for the outgoing interface to find its primary address.
+	netEP, err := stk.GetNetworkEndpoint(outNICID, pkt.NetworkProtocolNumber)
+	if err != nil {
+		return false
+	}
+
+	addressEP, ok := netEP.(AddressableEndpoint)
+	if !ok {
+		return false
+	}
+
+	// Ref: net/netfilter/nf_nat_masquerade.c:nf_nat_masquerade_ipv[4|6]()
+	// Use the next hop address as the destination address if it is set.
+	var nh netip.Addr
+	if route != nil {
+		nh = route.NextHop()
+	}
+	if !nh.IsValid() {
+		nh = pkt.Network().DestinationAddress()
+	}
+
+	// addressEP is expected to be set for the postrouting hook.
+	// Find the outgoing primary address for the destination address.
+	ep := addressEP.AcquireOutgoingPrimaryAddress(nh, netip.Addr{} /* srcHint */, false /* allowExpired */)
+	if ep == nil {
+		// No address exists that we can use as a source address.
+		return false
+	}
+	address := ep.AddressWithPrefix().Addr()
+	ep.DecRef()
+
+	// Configure NAT for the packet to change the source address.
+	return cn.ConfigureNAT(ports, address, SNAT, changePort, true /* changeAddress */)
 }

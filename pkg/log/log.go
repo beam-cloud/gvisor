@@ -89,17 +89,20 @@ type Writer struct {
 	// Next is where output is written.
 	Next io.Writer
 
-	// mu protects fields below.
 	mu sync.Mutex
 
-	// errors counts failures to write log messages so it can be reported
-	// when writer start to work again. Needs to be accessed using atomics
-	// to make race detector happy because it's read outside the mutex.
-	// +checklocks
+	// atomicErrors counts failed log messages so the count can be reported
+	// when the writer works again.
+	// Atomic reads allow checking for errors without taking mu.
+	//
+	// +checklocks:mu
+	// +checkatomic
 	atomicErrors int32
 }
 
 // Write writes out the given bytes, handling non-blocking sockets.
+//
+// +checklocksexclude:l.mu
 func (l *Writer) Write(data []byte) (int, error) {
 	n := 0
 
@@ -145,6 +148,8 @@ func (l *Writer) Write(data []byte) (int, error) {
 }
 
 // Emit emits the message.
+//
+// +checklocksexclude:l.mu
 func (l *Writer) Emit(_ int, _ Level, _ time.Time, format string, args ...any) {
 	fmt.Fprintf(l, format, args...)
 }
@@ -195,7 +200,12 @@ type Logger interface {
 
 // BasicLogger is the default implementation of Logger.
 type BasicLogger struct {
+	// +checkatomic
 	Level
+
+	// Emitter receives enabled log messages. BasicLogger does not synchronize
+	// access to it. Callers must synchronize field replacement with logging
+	// calls and provide any synchronization needed for concurrent Emit calls.
 	Emitter
 }
 
@@ -245,11 +255,13 @@ func (l *BasicLogger) SetLevel(level Level) {
 	atomic.StoreUint32((*uint32)(&l.Level), uint32(level))
 }
 
-// logMu protects Log below. We use atomic operations to read the value, but
-// updates require logMu to ensure consistency.
+// logMu serializes SetTarget's read-modify-write updates to log.
 var logMu sync.Mutex
 
 // log is the default logger.
+//
+// +checklocks:logMu
+// +checkatomic
 var log atomic.Pointer[BasicLogger]
 
 // Log retrieves the global logger.
@@ -257,17 +269,21 @@ func Log() *BasicLogger {
 	return log.Load()
 }
 
-// SetTarget sets the log target.
+// SetTarget atomically replaces the default logger, using target and a snapshot
+// of the previous logger's level. Existing loggers returned by Log retain their
+// target; a concurrent SetLevel may affect only the previous logger.
 //
-// This is not thread safe and shouldn't be called concurrently with any
-// logging calls.
+// Set the target before creating loggers that should use it. Callers remain
+// responsible for emitter synchronization and for keeping old targets usable
+// while loggers may still use them.
 //
-// SetTarget should be called before any instances of log.Log() to avoid race conditions
+// +checklocksexclude:logMu
 func SetTarget(target Emitter) {
 	logMu.Lock()
 	defer logMu.Unlock()
 	oldLog := Log()
-	log.Store(&BasicLogger{Level: oldLog.Level, Emitter: target})
+	level := Level(atomic.LoadUint32((*uint32)(&oldLog.Level)))
+	log.Store(&BasicLogger{Level: level, Emitter: target})
 }
 
 // SetLevel sets the log level.
@@ -311,19 +327,25 @@ const defaultStackSize = 1 << 16 // 64KB
 // maxStackSize is the maximum buffer size to allocate for stack traces.
 const maxStackSize = 1 << 26 // 64MB
 
+const stacksTruncatedNote = "\n\n...<too large, truncated>"
+
 // Stacks returns goroutine stacks, like panic.
 func Stacks(all bool) []byte {
-	var trace []byte
-	for s := defaultStackSize; s <= maxStackSize; s *= 4 {
-		trace = make([]byte, s)
+	return StacksUpTo(all, maxStackSize)
+}
+
+// StacksUpTo returns goroutine stacks, but truncated to `maxBytes`.
+func StacksUpTo(all bool, maxBytes int) []byte {
+	for s := min(defaultStackSize, maxBytes); ; s = min(s*4, maxBytes) {
+		trace := make([]byte, s, s+len(stacksTruncatedNote))
 		nbytes := runtime.Stack(trace, all)
-		if nbytes == s {
-			continue
+		if nbytes < s {
+			return trace[:nbytes]
 		}
-		return trace[:nbytes]
+		if s == maxBytes {
+			return append(trace, stacksTruncatedNote...)
+		}
 	}
-	trace = append(trace, []byte("\n\n...<too large, truncated>")...)
-	return trace
 }
 
 // stackRegexp matches one level within a stack trace.
@@ -333,7 +355,7 @@ var stackRegexp = regexp.MustCompile(`(?m)^\S+\(.*\)$\r?\n^\t\S+:\d+.*$\r?\n`)
 // LocalStack's own entry is excluded by default and does not need to be counted in excludeTopN.
 func LocalStack(excludeTopN int) []byte {
 	replaceNext := excludeTopN + 1
-	return stackRegexp.ReplaceAllFunc(Stacks(false), func(s []byte) []byte {
+	return stackRegexp.ReplaceAllFunc(StacksUpTo(false, maxStackSize), func(s []byte) []byte {
 		if replaceNext > 0 {
 			replaceNext--
 			return nil
@@ -394,8 +416,6 @@ func CopyStandardLogTo(l Level) error {
 }
 
 func init() {
-	// Store the initial value for the log.
-	log.Store(&BasicLogger{Level: Info, Emitter: GoogleEmitter{&Writer{Next: os.Stderr}}})
-
-	warnedSet = make(map[string]struct{})
+	// Package initialization is exclusive, which checklocks does not model.
+	log.Store(&BasicLogger{Level: Info, Emitter: GoogleEmitter{&Writer{Next: os.Stderr}}}) // +checklocksignore
 }

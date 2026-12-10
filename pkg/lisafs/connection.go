@@ -21,6 +21,7 @@ import (
 	"slices"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/flipcall"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -37,8 +38,8 @@ import (
 // RPC concurrency.
 //
 // Reference model:
-//   - When any FD is created, the connection takes a ref on it which represents
-//     the client's ref on the FD.
+//   - A new FD belongs to its creator. Returning it to the client transfers
+//     that reference to the connection's FD table.
 //   - The client can drop its ref via the Close RPC which will in turn make the
 //     connection drop its ref.
 type Connection struct {
@@ -56,6 +57,9 @@ type Connection struct {
 	// per the user's sandbox configuration. mountPath is immutable.
 	mountPath string
 
+	// mounted is true during a Mount RPC and after a successful one.
+	mounted atomicbitops.Bool
+
 	// maxMessageSize is the cached value of impl.MaxMessageSize().
 	maxMessageSize uint32
 
@@ -69,9 +73,11 @@ type Connection struct {
 	// sockComm is the main socket by which this connections is established.
 	sockComm *sockCommunicator
 
-	// channelsMu protects channels.
 	channelsMu sync.Mutex
+
 	// channels keeps track of all open channels.
+	//
+	// +checklocks:channelsMu
 	channels []*channel
 
 	// activeWg represents active channels.
@@ -84,9 +90,14 @@ type Connection struct {
 	channelAlloc *flipcall.PacketWindowAllocator
 
 	fdsMu sync.RWMutex
-	// fds keeps tracks of open FDs on this server. It is protected by fdsMu.
+
+	// fds tracks this connection's open FDs.
+	//
+	// +checklocks:fdsMu
 	fds map[FDID]genericFD
-	// nextFDID is the next available FDID. It is protected by fdsMu.
+	// nextFDID is the next available FDID.
+	//
+	// +checklocks:fdsMu
 	nextFDID FDID
 }
 
@@ -140,12 +151,16 @@ func (c *Connection) Impl() ConnectionImpl {
 }
 
 // Run defines the lifecycle of a connection.
+//
+// +checklocksexclude:c.channelsMu
+// +checklocksexclude:c.fdsMu
+// +checklocksexclude:c.server.renameMu
 func (c *Connection) Run() {
 	defer c.close()
 
 	// Start handling requests on this connection.
 	for {
-		m, payloadLen, err := c.sockComm.rcvMsg(0 /* wantFDs */)
+		m, payloadLen, err := c.sockComm.rcvMsg(0 /* wantFDs */, c.maxMessageSize)
 		if err != nil {
 			log.Debugf("sock read failed, closing connection: %v", err)
 			return
@@ -193,6 +208,9 @@ func (c *Connection) respondError(comm Communicator, err unix.Errno) (MID, uint3
 	return Error, respLen, nil
 }
 
+// +checklocksexclude:c.channelsMu
+// +checklocksexclude:c.fdsMu
+// +checklocksexclude:c.server.renameMu
 func (c *Connection) handleMsg(comm Communicator, m MID, payloadLen uint32) (retM MID, retPayloadLen uint32, retFDs []int) {
 	if payloadLen > c.maxMessageSize {
 		log.Warningf("received payload is too large: %d bytes", payloadLen)
@@ -245,6 +263,9 @@ func (c *Connection) handleMsg(comm Communicator, m MID, payloadLen uint32) (ret
 	return m, respPayloadLen, fds
 }
 
+// +checklocksexclude:c.channelsMu
+// +checklocksexclude:c.fdsMu
+// +checklocksexclude:c.server.renameMu
 func (c *Connection) close() {
 	// Wait for completion of all inflight requests. This is mostly so that if
 	// a request is stuck, the sandbox supervisor has the opportunity to kill
@@ -282,6 +303,8 @@ func (c *Connection) close() {
 }
 
 // Postcondition: The caller gains a ref on the FD on success.
+//
+// +checklocksexclude:c.fdsMu
 func (c *Connection) lookupFD(id FDID) (genericFD, error) {
 	c.fdsMu.RLock()
 	defer c.fdsMu.RUnlock()
@@ -296,6 +319,9 @@ func (c *Connection) lookupFD(id FDID) (genericFD, error) {
 
 // lookupControlFD retrieves the control FD identified by id on this
 // connection. On success, the caller gains a ref on the FD.
+//
+// +checklocksexclude:c.fdsMu
+// +checklocksexclude:c.server.renameMu
 func (c *Connection) lookupControlFD(id FDID) (*ControlFD, error) {
 	fd, err := c.lookupFD(id)
 	if err != nil {
@@ -312,6 +338,9 @@ func (c *Connection) lookupControlFD(id FDID) (*ControlFD, error) {
 
 // lookupOpenFD retrieves the open FD identified by id on this
 // connection. On success, the caller gains a ref on the FD.
+//
+// +checklocksexclude:c.fdsMu
+// +checklocksexclude:c.server.renameMu
 func (c *Connection) lookupOpenFD(id FDID) (*OpenFD, error) {
 	fd, err := c.lookupFD(id)
 	if err != nil {
@@ -328,6 +357,9 @@ func (c *Connection) lookupOpenFD(id FDID) (*OpenFD, error) {
 
 // lookupBoundSocketFD retrieves the boundSockedFD identified by id on this
 // connection. On success, the caller gains a ref on the FD.
+//
+// +checklocksexclude:c.fdsMu
+// +checklocksexclude:c.server.renameMu
 func (c *Connection) lookupBoundSocketFD(id FDID) (*BoundSocketFD, error) {
 	fd, err := c.lookupFD(id)
 	if err != nil {
@@ -342,9 +374,11 @@ func (c *Connection) lookupBoundSocketFD(id FDID) (*BoundSocketFD, error) {
 	return bsfd, nil
 }
 
-// insertFD inserts the passed fd into the internal data structure to track FDs.
-// The caller must hold a ref on fd which is transferred to the connection.
-func (c *Connection) insertFD(fd genericFD) FDID {
+// publishFD transfers the caller's reference to the connection and returns
+// its ID. The FD must belong to c. The client can close it immediately.
+//
+// +checklocksexclude:c.fdsMu
+func (c *Connection) publishFD(fd genericFD) FDID {
 	c.fdsMu.Lock()
 	defer c.fdsMu.Unlock()
 
@@ -358,6 +392,9 @@ func (c *Connection) insertFD(fd genericFD) FDID {
 }
 
 // removeFD makes c stop tracking the passed FDID and drops its ref on it.
+//
+// +checklocksexclude:c.fdsMu
+// +checklocksexclude:c.server.renameMu
 func (c *Connection) removeFD(id FDID) {
 	c.fdsMu.Lock()
 	fd := c.stopTrackingFD(id)
@@ -369,26 +406,10 @@ func (c *Connection) removeFD(id FDID) {
 	}
 }
 
-// removeControlFDLocked is the same as removeFD with added preconditions.
-//
-// Preconditions:
-//   - server's rename mutex must at least be read locked.
-//   - id must be pointing to a control FD.
-func (c *Connection) removeControlFDLocked(id FDID) {
-	c.fdsMu.Lock()
-	fd := c.stopTrackingFD(id)
-	c.fdsMu.Unlock()
-	if fd != nil {
-		// Drop the ref held by c. This can take arbitrarily long. So do not hold
-		// c.fdsMu while calling it.
-		fd.(*ControlFD).decRefLocked()
-	}
-}
-
 // stopTrackingFD makes c stop tracking the passed FDID. Note that the caller
 // must drop ref on the returned fd (preferably without holding c.fdsMu).
 //
-// Precondition: c.fdsMu is locked.
+// +checklocks:c.fdsMu
 func (c *Connection) stopTrackingFD(id FDID) genericFD {
 	fd := c.fds[id]
 	if fd == nil {

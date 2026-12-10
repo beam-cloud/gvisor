@@ -155,6 +155,11 @@ func (c *Context64) SetStack(value uintptr) {
 	c.Regs.Rsp = uint64(value)
 }
 
+// FramePointer returns the current frame pointer.
+func (c *Context64) FramePointer() uintptr {
+	return uintptr(c.Regs.Rbp)
+}
+
 // TLS returns the current TLS pointer.
 func (c *Context64) TLS() uintptr {
 	return uintptr(c.Regs.Fs_base)
@@ -168,6 +173,22 @@ func (c *Context64) SetTLS(value uintptr) bool {
 
 	c.Regs.Fs = 0
 	c.Regs.Fs_base = uint64(value)
+	return true
+}
+
+// GS returns the current GS pointer.
+func (c *Context64) GS() uintptr {
+	return uintptr(c.Regs.Gs_base)
+}
+
+// SetGS sets the current GS pointer. Returns false if value is invalid.
+func (c *Context64) SetGS(value uintptr) bool {
+	if !isValidSegmentBase(uint64(value)) {
+		return false
+	}
+
+	c.Regs.Gs = 0
+	c.Regs.Gs_base = uint64(value)
 	return true
 }
 

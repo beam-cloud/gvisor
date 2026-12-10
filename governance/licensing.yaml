@@ -1,0 +1,249 @@
+# Dependency licensing policy, enforced by tools/licensecheck's tests against
+# tools/licensecheck/dependencies.yaml.
+#
+# allowed_licenses lists the license identifiers that dependencies may use.
+# exceptions lists dependencies that are allowed to use other licenses; each
+# entry must match the dependency's current licenses exactly (string for one
+# license, sorted list for several, as in dependencies.yaml) so that license
+# changes resurface for review, and must explain why the exception is
+# acceptable.
+allowed_licenses:
+  - Apache-2.0
+  - 0BSD
+  - BSD-2-Clause
+  - BSD-2-Clause-FreeBSD
+  - BSD-3-Clause
+  - MIT
+  - MIT-0
+  - ISC
+  - OpenSSL
+  - OpenSSL-standalone
+  - PSF-2.0
+  - Python-2.0
+  - Python-2.0.1
+  - PostgreSQL
+  - SSLeay-standalone
+  - UPL-1.0
+  - X11
+  - Zlib
+  - Google patent license for Golang
+exceptions:
+  - dependency: grpc
+    license:
+      - Apache-2.0
+      - BSD-3-Clause
+      - MPL-2.0
+    exception_rationale: >-
+      gRPC is Apache-2.0; its LICENSE file additionally embeds notices for
+      bundled components, including the MPL-2.0 text covering Mozilla's CA
+      certificate data (etc/roots.pem). Used by Bazel build and test tooling
+      only. Released gVisor binaries use the pure-Go google.golang.org/grpc.
+  - dependency: libpluginstack
+    license:
+      - Apache-2.0
+      - BSD-3-Clause
+      - CC0-1.0
+    exception_rationale: >-
+      The existing TLDK plugin uses Apache-2.0 libraries, the CC0-1.0
+      implementation in lib/libtle_l4p/halfsiphash.h, and BSD-3-Clause code
+      in its DPDK patch series. The optional GPL packetdrill integration
+      is not built.
+  - dependency: llvm-project
+    license:
+      - Apache-2.0 WITH LLVM-exception
+      - BSD-3-Clause
+      - CC0-1.0
+      - NCSA
+      - Spencer-94
+    exception_rationale: >-
+      The NVIDIA driver compatibility parser and its tests use Clang and
+      LLVM libraries. Their root notice gives the LLVM exception and
+      legacy NCSA terms and identifies separately licensed code:
+      https://github.com/llvm/llvm-project/blob/85ac56026/LICENSE.TXT#L225-L240.
+      LLVM Support's regex notice requires attribution and contains both
+      Spencer-94 and BSD-3-Clause:
+      https://github.com/llvm/llvm-project/blob/85ac56026/llvm/lib/Support/COPYRIGHT.regex.
+      BLAKE3 offers CC0-1.0 OR Apache-2.0; this entry records the CC0 option:
+      https://github.com/llvm/llvm-project/blob/85ac56026/llvm/lib/Support/BLAKE3/LICENSE#L1-L2.
+      These notices cover the listed components, not every file in the
+      source archive. The parser libraries are not linked into gVisor
+      release binaries.
+  - dependency: ltp
+    license: GPL-2.0-only
+    exception_rationale: >-
+      LTP's fsstress is a standalone filesystem test executable. It runs in
+      test containers and is not linked into released gVisor binaries.
+      Its source archive and GPLv2 license are retained with the build inputs,
+      and the test image includes the license text.
+  - dependency: plugin_dpdk
+    license:
+      - BSD-3-Clause
+      - GPL-2.0-only
+    exception_rationale: >-
+      The existing plugin links DPDK's BSD-3-Clause user-space libraries
+      and drivers. GPL-2.0-only applies to buildtools/pmdinfogen, which
+      generates device metadata during the build and is not linked into
+      the plugin archive or gVisor executables. Kernel modules are disabled.
+  - dependency: qemu_user_prebuilt_linux_amd64_aarch64
+    license: GPL-2.0-only
+    exception_rationale: >-
+      QEMU user-mode emulator for aarch64 target binaries on amd64 build
+      machines. The executable uses QEMU's GPL terms, not the MIT license of
+      the prebuilt repository's build scripts. Used only for cross-compilation;
+      QEMU is neither linked into nor distributed with gVisor.
+  - dependency: qemu_user_prebuilt_linux_amd64_arm
+    license: GPL-2.0-only
+    exception_rationale: >-
+      QEMU user-mode emulator for arm target binaries on amd64 build
+      machines, declared by the user toolchain alongside the selected
+      cross-compilers. The executable uses QEMU's GPL terms, not the MIT
+      license of its build scripts. QEMU is neither linked into nor
+      distributed with gVisor.
+  - dependency: qemu_user_prebuilt_linux_amd64_i386
+    license: GPL-2.0-only
+    exception_rationale: >-
+      QEMU user-mode emulator for i386 target binaries on amd64 build
+      machines, declared by the user toolchain alongside the selected
+      cross-compilers. The executable uses QEMU's GPL terms, not the MIT
+      license of its build scripts. QEMU is neither linked into nor
+      distributed with gVisor.
+  - dependency: qemu_user_prebuilt_linux_amd64_mips64
+    license: GPL-2.0-only
+    exception_rationale: >-
+      QEMU user-mode emulator for mips64 target binaries on amd64 build
+      machines, declared by the user toolchain alongside the selected
+      cross-compilers. The executable uses QEMU's GPL terms, not the MIT
+      license of its build scripts. QEMU is neither linked into nor
+      distributed with gVisor.
+  - dependency: qemu_user_prebuilt_linux_amd64_ppc
+    license: GPL-2.0-only
+    exception_rationale: >-
+      QEMU user-mode emulator for ppc target binaries on amd64 build
+      machines, declared by the user toolchain alongside the selected
+      cross-compilers. The executable uses QEMU's GPL terms, not the MIT
+      license of its build scripts. QEMU is neither linked into nor
+      distributed with gVisor.
+  - dependency: qemu_user_prebuilt_linux_amd64_ppc64le
+    license: GPL-2.0-only
+    exception_rationale: >-
+      QEMU user-mode emulator for ppc64le target binaries on amd64 build
+      machines, declared by the user toolchain alongside the selected
+      cross-compilers. The executable uses QEMU's GPL terms, not the MIT
+      license of its build scripts. QEMU is neither linked into nor
+      distributed with gVisor.
+  - dependency: qemu_user_prebuilt_linux_amd64_riscv32
+    license: GPL-2.0-only
+    exception_rationale: >-
+      QEMU user-mode emulator for riscv32 target binaries on amd64 build
+      machines, declared by the user toolchain alongside the selected
+      cross-compilers. The executable uses QEMU's GPL terms, not the MIT
+      license of its build scripts. QEMU is neither linked into nor
+      distributed with gVisor.
+  - dependency: qemu_user_prebuilt_linux_amd64_riscv64
+    license: GPL-2.0-only
+    exception_rationale: >-
+      QEMU user-mode emulator for riscv64 target binaries on amd64 build
+      machines. The executable uses QEMU's GPL terms, not the MIT license of
+      the prebuilt repository's build scripts. Used only for cross-compilation;
+      QEMU is neither linked into nor distributed with gVisor.
+  - dependency: qemu_user_prebuilt_linux_amd64_s390x
+    license: GPL-2.0-only
+    exception_rationale: >-
+      QEMU user-mode emulator for s390x target binaries on amd64 build
+      machines, declared by the user toolchain alongside the selected
+      cross-compilers. The executable uses QEMU's GPL terms, not the MIT
+      license of its build scripts. QEMU is neither linked into nor
+      distributed with gVisor.
+  - dependency: qemu_user_prebuilt_linux_amd64_x86_64
+    license: GPL-2.0-only
+    exception_rationale: >-
+      QEMU user-mode emulator for x86_64 target binaries on amd64 build
+      machines, declared by the user toolchain alongside the selected
+      cross-compilers. The executable uses QEMU's GPL terms, not the MIT
+      license of its build scripts. QEMU is neither linked into nor
+      distributed with gVisor.
+  - dependency: qemu_user_prebuilt_linux_arm64_aarch64
+    license: GPL-2.0-only
+    exception_rationale: >-
+      QEMU user-mode emulator for aarch64 target binaries on arm64 build
+      machines, declared by the user toolchain alongside the selected
+      cross-compilers. The executable uses QEMU's GPL terms, not the MIT
+      license of its build scripts. QEMU is neither linked into nor
+      distributed with gVisor.
+  - dependency: qemu_user_prebuilt_linux_arm64_arm
+    license: GPL-2.0-only
+    exception_rationale: >-
+      QEMU user-mode emulator for arm target binaries on arm64 build
+      machines, declared by the user toolchain alongside the selected
+      cross-compilers. The executable uses QEMU's GPL terms, not the MIT
+      license of its build scripts. QEMU is neither linked into nor
+      distributed with gVisor.
+  - dependency: qemu_user_prebuilt_linux_arm64_i386
+    license: GPL-2.0-only
+    exception_rationale: >-
+      QEMU user-mode emulator for i386 target binaries on arm64 build
+      machines, declared by the user toolchain alongside the selected
+      cross-compilers. The executable uses QEMU's GPL terms, not the MIT
+      license of its build scripts. QEMU is neither linked into nor
+      distributed with gVisor.
+  - dependency: qemu_user_prebuilt_linux_arm64_mips64
+    license: GPL-2.0-only
+    exception_rationale: >-
+      QEMU user-mode emulator for mips64 target binaries on arm64 build
+      machines, declared by the user toolchain alongside the selected
+      cross-compilers. The executable uses QEMU's GPL terms, not the MIT
+      license of its build scripts. QEMU is neither linked into nor
+      distributed with gVisor.
+  - dependency: qemu_user_prebuilt_linux_arm64_ppc
+    license: GPL-2.0-only
+    exception_rationale: >-
+      QEMU user-mode emulator for ppc target binaries on arm64 build
+      machines, declared by the user toolchain alongside the selected
+      cross-compilers. The executable uses QEMU's GPL terms, not the MIT
+      license of its build scripts. QEMU is neither linked into nor
+      distributed with gVisor.
+  - dependency: qemu_user_prebuilt_linux_arm64_ppc64le
+    license: GPL-2.0-only
+    exception_rationale: >-
+      QEMU user-mode emulator for ppc64le target binaries on arm64 build
+      machines, declared by the user toolchain alongside the selected
+      cross-compilers. The executable uses QEMU's GPL terms, not the MIT
+      license of its build scripts. QEMU is neither linked into nor
+      distributed with gVisor.
+  - dependency: qemu_user_prebuilt_linux_arm64_riscv32
+    license: GPL-2.0-only
+    exception_rationale: >-
+      QEMU user-mode emulator for riscv32 target binaries on arm64 build
+      machines, declared by the user toolchain alongside the selected
+      cross-compilers. The executable uses QEMU's GPL terms, not the MIT
+      license of its build scripts. QEMU is neither linked into nor
+      distributed with gVisor.
+  - dependency: qemu_user_prebuilt_linux_arm64_riscv64
+    license: GPL-2.0-only
+    exception_rationale: >-
+      QEMU user-mode emulator for riscv64 target binaries on arm64 build
+      machines. The executable uses QEMU's GPL terms, not the MIT license of
+      the prebuilt repository's build scripts. Used only for cross-compilation;
+      QEMU is neither linked into nor distributed with gVisor.
+  - dependency: qemu_user_prebuilt_linux_arm64_s390x
+    license: GPL-2.0-only
+    exception_rationale: >-
+      QEMU user-mode emulator for s390x target binaries on arm64 build
+      machines, declared by the user toolchain alongside the selected
+      cross-compilers. The executable uses QEMU's GPL terms, not the MIT
+      license of its build scripts. QEMU is neither linked into nor
+      distributed with gVisor.
+  - dependency: qemu_user_prebuilt_linux_arm64_x86_64
+    license: GPL-2.0-only
+    exception_rationale: >-
+      QEMU user-mode emulator for x86_64 target binaries on arm64 build
+      machines. The executable uses QEMU's GPL terms, not the MIT license of
+      the prebuilt repository's build scripts. Used only for cross-compilation;
+      QEMU is neither linked into nor distributed with gVisor.
+  - dependency: rt_tests
+    license: GPL-2.0-only
+    exception_rationale: >-
+      Hackbench is a standalone test image executable built under the
+      GPLv2 option of its GPL-2.0-or-later license. Its source archive is
+      pinned and its COPYING file is retained in the image. It is not
+      linked into gVisor release binaries.

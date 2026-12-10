@@ -526,7 +526,7 @@ func (w *ParallelWriter) Finalize() error {
 			}
 			return nil
 		}
-		log.Infof("Renaming %s from %s failed: %v; falling back to copying", w.obj.ObjectName(), src.ObjectName(), err)
+		log.Infof("PERF: Renaming %s from %s failed: %v; falling back to copying", w.obj.ObjectName(), src.ObjectName(), err)
 		c := w.obj.CopierFrom(src)
 		// It's not clear if attributes are copied automatically, so set them
 		// explicitly:
@@ -941,7 +941,7 @@ func (w *ParallelWriter) deleterMain(ctx context.Context) {
 			return
 		case obj := <-w.delete:
 			// Use context.Background() here since we don't want ParallelWriter
-			// cancelation or closure to cancel deletions.
+			// cancellation or closure to cancel deletions.
 			if err := obj.Delete(context.Background()); err != nil {
 				log.Warningf("Deletion of %s failed: %v", obj.ObjectName(), err)
 			}

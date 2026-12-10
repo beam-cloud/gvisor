@@ -56,8 +56,11 @@ type MmapPreciseFile struct {
 	// mappings is a set of internal mappings of the device. The value is a
 	// mapping object.
 	//
+	// mappings holds host virtual addresses belonging to the current sentry
+	// process, so it must not be saved.
+	//
 	// +checklocks:mapsMu
-	mappings mappingSet
+	mappings mappingSet `state:"nosave"`
 }
 
 // SetFD implements MmapFile.SetFD.
@@ -113,7 +116,7 @@ func (f *MmapPreciseFile) IncRef(fr memmap.FileRange, memCgID uint32) {
 			}
 			*refs = newRefs
 		} else if gap.Ok() {
-			seg = f.refs.Insert(gap, fr.Intersect(gap.Range()), 1)
+			seg = f.refs.InsertWithoutMerging(gap, fr.Intersect(gap.Range()), 1)
 		}
 		if seg.End() >= fr.End {
 			break
@@ -202,22 +205,26 @@ func (f *MmapPreciseFile) MapInternal(fr memmap.FileRange, at hostarch.AccessTyp
 // +checklocks:f.mapsMu
 func (f *MmapPreciseFile) mapInternalSegment(fr *memmap.FileRange, seg mappingIterator, prot int, write bool) (safemem.Block, mappingIterator, syscall.Errno) {
 	addr := seg.Value().addr + uintptr(fr.Start-seg.Start())
+	mapRange := seg.Range().Intersect(*fr)
 	if !seg.Value().writable && write {
-		seg = f.mappings.Isolate(seg, *fr)
-		_, _, errno := unix.Syscall6(
-			unix.SYS_MMAP,
+		// Upgrade permissions in place with mprotect so that a failure leaves
+		// the existing mapping intact. If the segment spans more than one host
+		// VMA, mprotect can fail after it changes the protection of some of
+		// them; this is harmless since the segment stays marked read-only and
+		// the next upgrade retries.
+		_, _, errno := unix.Syscall(
+			unix.SYS_MPROTECT,
 			addr,
-			uintptr(seg.Range().Length()),
-			uintptr(prot),
-			unix.MAP_SHARED|unix.MAP_FIXED,
-			uintptr(f.fd),
-			uintptr(seg.Start()))
+			uintptr(mapRange.Length()),
+			uintptr(prot))
 		if errno != 0 {
 			return safemem.Block{}, seg, errno
 		}
+		seg = f.mappings.Isolate(seg, *fr)
 		seg.ValuePtr().writable = write
+		seg = f.mappings.Unisolate(seg)
+		mapRange = seg.Range().Intersect(*fr)
 	}
-	mapRange := seg.Range().Intersect(*fr)
 	fr.Start = mapRange.End
 	return unsafeBlockFromMapping(addr, int(mapRange.Length())), seg, 0
 }

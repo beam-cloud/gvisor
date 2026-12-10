@@ -76,6 +76,7 @@ const (
 	SIOCGIFNAME    = 0x8910
 	SIOCGIFCONF    = 0x8912
 	SIOCGIFFLAGS   = 0x8913
+	SIOCSIFFLAGS   = 0x8914
 	SIOCGIFADDR    = 0x8915
 	SIOCGIFDSTADDR = 0x8917
 	SIOCGIFBRDADDR = 0x8919
@@ -207,3 +208,6 @@ var (
 var (
 	FUSE_DEV_IOC_CLONE = IOR(229, 0, 4)
 )
+
+// NS_GET_NSTYPE is the namespace type query from uapi/linux/nsfs.h.
+const NS_GET_NSTYPE = 0xb703

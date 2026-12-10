@@ -103,13 +103,13 @@ go_library(
     deps = [
         "//pkg/abi/linux",
         "//pkg/atomicbitops",
-        "//pkg/cleanup",
         "//pkg/context",
         "//pkg/errors",
         "//pkg/errors/linuxerr",
         "//pkg/fdchannel",
         "//pkg/flipcall",
         "//pkg/fspath",
+        "//pkg/gomaxprocs",
         "//pkg/hostarch",
         "//pkg/log",
         "//pkg/marshal/primitive",
@@ -125,7 +125,7 @@ go_test(
     name = "sock_test",
     size = "small",
     srcs = ["sock_test.go"],
-    library = ":lisafs",
+    embed = [":lisafs"],
     deps = [
         "//pkg/marshal",
         "//pkg/rand",
@@ -142,6 +142,7 @@ go_test(
     deps = [
         ":lisafs",
         "//pkg/abi/linux",
+        "//pkg/context",
         "//pkg/sync",
         "//pkg/unet",
         "@org_golang_x_sys//unix:go_default_library",
@@ -149,8 +150,16 @@ go_test(
 )
 
 go_test(
+    name = "fd_test",
+    size = "small",
+    srcs = ["fd_test.go"],
+    embed = [":lisafs"],
+    deps = ["//pkg/abi/linux"],
+)
+
+go_test(
     name = "node_test",
     size = "small",
     srcs = ["node_test.go"],
-    library = ":lisafs",
+    embed = [":lisafs"],
 )

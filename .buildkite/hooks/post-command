@@ -28,10 +28,11 @@ make -s testlogs 2>/dev/null | grep // | sort | uniq | (
       echo " * [${target}](artifact://${log#/}) (${BUILDKITE_LABEL})" | \
         buildkite-agent annotate --style error --context failures --append
 
-      # Upload any boot log files found in the test's directory (e.g. undeclared outputs).
+      # Upload runtime and daemon logs from the test's directory (e.g. undeclared outputs).
       log_dir=$(dirname "${log}")
-      find "${log_dir}" -iname "*.boot.txt" -print 2>/dev/null | while read -r boot_log; do
-        buildkite-agent artifact upload "${boot_log}"
+      find "${log_dir}" \( -iname "*.boot.txt" -o -iname "*.gofer.txt" -o -name "dockerd_*.log" \) \
+        -print 2>/dev/null | while read -r debug_log; do
+        buildkite-agent artifact upload "${debug_log}"
       done
 
       # List the first 5 specific failing go tests as sub-bullets.
@@ -68,7 +69,11 @@ if test -s "${profile_output}"; then
 fi
 rm -rf "${profile_output}"
 
-# Clean the bazel cache, if there's failure.
+# Clean up any modifications made to pipeline.yaml during pipeline upload.
+if [[ "${BUILDKITE_COMMAND:-}" =~ "pipeline upload" ]]; then
+  git checkout -- .buildkite/pipeline.yaml 2>/dev/null || true
+fi
+
 if test "${BUILDKITE_COMMAND_EXIT_STATUS}" -ne "0"; then
   set -x
   dmesg -kT | tail -n 50
@@ -79,9 +84,6 @@ if test "${BUILDKITE_COMMAND_EXIT_STATUS}" -ne "0"; then
       tar -czf "/tmp/${BUILDKITE_JOB_ID}.tar.gz" -C /tmp/ "${runtime}"
       buildkite-agent artifact upload "/tmp/${BUILDKITE_JOB_ID}.tar.gz"
   fi
-  # Attempt to clear the cache and shut down.
-  make clean || echo "make clean failed with code $?"
-  make bazel-shutdown || echo "make bazel-shutdown failed with code $?"
   # Attempt to clear any Go cache.
   sudo rm -rf "${HOME}/.cache/go-build"
   sudo rm -rf "${HOME}/go"
@@ -96,6 +98,13 @@ if test "${BUILDKITE_COMMAND_EXIT_STATUS}" -ne "0"; then
 else
   rm -f "${CONSECUTIVE_FAILURES_FILE}"
 fi
+
+# Track last job completed time and job assignment.
+JOB_ASSIGNED_FILE="/tmp/job_assigned"
+touch "${JOB_ASSIGNED_FILE}"
+LAST_JOB_COMPLETED_FILE="/tmp/last_job_completed_time"
+date +%s > "${LAST_JOB_COMPLETED_FILE}.tmp"
+mv "${LAST_JOB_COMPLETED_FILE}.tmp" "${LAST_JOB_COMPLETED_FILE}"
 
 clear_docker_containers
 
@@ -120,4 +129,15 @@ fi
 # Cleanup temporary directory where STAGED_BINARIES may have been extracted.
 if [[ -n "${BUILDKITE_STAGED_BINARIES_DIRECTORY:-}" ]]; then
   rm -rf "$BUILDKITE_STAGED_BINARIES_DIRECTORY" || true
+fi
+
+if [[ -n "${BUILDKITE_BAZEL_DIRECTORY:-}" ]]; then
+  # The native Bazel server runs on the host, outside the containers stopped above.
+  shutdown_status=0
+  bazel shutdown || shutdown_status=$?
+  rm -f -- "$BUILDKITE_BAZEL_DIRECTORY/bazel"
+  rmdir -- "$BUILDKITE_BAZEL_DIRECTORY"
+  if [[ "$shutdown_status" != 0 && "$BUILDKITE_COMMAND_EXIT_STATUS" == 0 ]]; then
+    exit "$shutdown_status"
+  fi
 fi

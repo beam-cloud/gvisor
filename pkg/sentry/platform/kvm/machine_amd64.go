@@ -21,16 +21,17 @@ import (
 	"fmt"
 	"math/big"
 	"reflect"
-	"runtime"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cpuid"
+	"gvisor.dev/gvisor/pkg/gomaxprocs"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/ring0"
 	"gvisor.dev/gvisor/pkg/ring0/pagetables"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	ktime "gvisor.dev/gvisor/pkg/sentry/time"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -56,6 +57,18 @@ func (m *machine) initArchState() error {
 			return err
 		}
 	}
+
+	// Cache the TSC frequency. Must happen while initialization
+	// is still in progress to avoid having KVM_GET_TSC_KHZ on the seccomp
+	// allowlist.
+	if m.maxVCPUs > 0 {
+		if freq, err := m.vCPUsByID[0].getTSCFreq(); err != nil {
+			log.Warningf("Unable to read the TSC frequency: %v", err)
+		} else {
+			m.tscFrequency = uint64(freq) * 1000 // KHz to Hz.
+		}
+	}
+	log.Debugf("Host TSC frequency: %d Hz.", m.tscFrequency)
 
 	return nil
 }
@@ -177,8 +190,8 @@ var bitsForScaling int64
 
 // getBitsForScaling returns the bits available for storing the fraction component
 // of the TSC scaling ratio. This allows us to replicate the (bad) math done by
-// the kernel below in scaledTSC, and ensure we can compute an exact zero
-// offset in setSystemTime.
+// the kernel below in scaledTSC, and ensure we can compute an exact
+// machine.tscOffset in setSystemTime.
 //
 // These constants correspond to kvm_tsc_scaling_ratio_frac_bits.
 func getBitsForScaling() int64 {
@@ -221,7 +234,7 @@ func scaledTSC(rawFreq uintptr) int64 {
 func (c *vCPU) setSystemTime() error {
 	// Attempt to set the offset directly. This is supported as of Linux 5.16,
 	// or commit 828ca89628bfcb1b8f27535025f69dd00eb55207.
-	if err := c.setTSCOffset(); err == nil {
+	if err := c.setTSCOffset(c.machine.tscOffset); err == nil {
 		return err
 	}
 
@@ -262,15 +275,19 @@ func (c *vCPU) setSystemTime() error {
 	//	offset = target_tsc - kvm_scale_tsc(vcpu, rdtsc());
 	//
 	// So as long as the kvm_scale_tsc component is constant before and
-	// after the call to set the TSC value (and it is passes as the
-	// target_tsc), we will compute an offset value of zero.
+	// after the call to set the TSC value, KVM computes an offset of
+	// exactly (target_tsc - scaled host TSC). We pass the scaled host TSC
+	// plus c.machine.tscOffset as target_tsc, so the resulting offset is
+	// c.machine.tscOffset, which is zero unless a restore requires the
+	// guest TSC to be shifted relative to the host.
 	//
 	// This is effectively cheating to make our "setSystemTime" call so
-	// unbelievably, incredibly fast that we do it "instantly" and all the
-	// calculations result in an offset of zero.
+	// unbelievably, incredibly fast that we do it "instantly", so that no
+	// elapsed time contaminates that offset. The loop below enforces this,
+	// retrying until the scaled TSC is unchanged across the call.
 	lastTSC := scaledTSC(rawFreq)
 	for {
-		if err := c.setTSC(uint64(lastTSC)); err != nil {
+		if err := c.setTSC(uint64(lastTSC) + c.machine.tscOffset); err != nil {
 			return err
 		}
 		nextTSC := scaledTSC(rawFreq)
@@ -281,16 +298,15 @@ func (c *vCPU) setSystemTime() error {
 	}
 }
 
-// nonCanonical generates a canonical address return.
+// nonCanonical fills info for a fault on non-canonical address addr.
 //
-//go:nosplit
-func nonCanonical(addr uint64, signal int32, info *linux.SignalInfo) (hostarch.AccessType, error) {
+// +checkescape:hard
+func nonCanonical(addr uint64, signal int32, info *linux.SignalInfo) {
 	*info = linux.SignalInfo{
 		Signo: signal,
 		Code:  linux.SI_KERNEL,
 	}
-	info.SetAddr(addr) // Include address.
-	return hostarch.NoAccess, platform.ErrContextSignal
+	info.SetAddr(addr)
 }
 
 // fault generates an appropriate fault return.
@@ -353,19 +369,36 @@ func readAndResetDR6() uint64 {
 	return dr6
 }
 
-// SwitchToUser unpacks architectural-details.
-func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
-	// Check for canonical addresses.
-	if regs := switchOpts.Registers; !ring0.IsCanonical(regs.Rip) {
-		return nonCanonical(regs.Rip, int32(unix.SIGSEGV), info)
-	} else if !ring0.IsCanonical(regs.Rsp) {
-		return nonCanonical(regs.Rsp, int32(unix.SIGBUS), info)
-	} else if !ring0.IsCanonical(regs.Fs_base) {
-		return nonCanonical(regs.Fs_base, int32(unix.SIGBUS), info)
-	} else if !ring0.IsCanonical(regs.Gs_base) {
-		return nonCanonical(regs.Gs_base, int32(unix.SIGBUS), info)
+// checkUserRegs reports whether user control and segment-base registers are
+// canonical, filling info for the first one that is not.
+//
+// +checkescape:hard
+func checkUserRegs(regs *arch.Registers, info *linux.SignalInfo) bool {
+	switch {
+	case !ring0.IsCanonical(regs.Rip):
+		nonCanonical(regs.Rip, int32(unix.SIGSEGV), info)
+	case !ring0.IsCanonical(regs.Rsp):
+		nonCanonical(regs.Rsp, int32(unix.SIGBUS), info)
+	case !ring0.IsCanonical(regs.Fs_base):
+		nonCanonical(regs.Fs_base, int32(unix.SIGBUS), info)
+	case !ring0.IsCanonical(regs.Gs_base):
+		nonCanonical(regs.Gs_base, int32(unix.SIGBUS), info)
+	default:
+		return true
 	}
+	return false
+}
 
+// SwitchToUser checks user registers, then switches to user mode.
+func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
+	if !checkUserRegs(switchOpts.Registers, info) {
+		return hostarch.NoAccess, platform.ErrContextSignal
+	}
+	return c.switchToUser(switchOpts, info)
+}
+
+// switchToUser switches to user mode. User registers must pass checkUserRegs.
+func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
 	// Assign PCIDs.
 	if c.PCIDs != nil {
 		var requireFlushPCID bool // Force a flush?
@@ -499,13 +532,13 @@ func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 
 func (m *machine) mapUpperHalfRegion(
 	pageTable *pagetables.PageTables,
-	virtual uintptr, length uintptr,
+	virtual, translateVirt, length uintptr,
 	opts pagetables.MapOpts,
 ) {
 	for length != 0 {
-		physical, plength, ok := translateToPhysical(virtual)
+		physical, plength, ok := translateToPhysical(translateVirt)
 		if !ok || plength == 0 {
-			panic(fmt.Sprintf("impossible translation: virtual %x length %x", virtual, length))
+			panic(fmt.Sprintf("impossible translation: virtual %x translateVirt %x length %x", virtual, translateVirt, length))
 		}
 		if plength > length {
 			plength = length
@@ -519,60 +552,65 @@ func (m *machine) mapUpperHalfRegion(
 
 		length -= plength
 		virtual += plength
+		translateVirt += plength
 	}
 }
 
 func (m *machine) mapUpperHalf(pageTable *pagetables.PageTables) {
 	// Map all the executable regions so that all the entry functions
 	// are mapped in the upper half.
-	if err := applyVirtualRegions(func(vr virtualRegion) {
+	if err := applyVirtualRegions(func(vr virtualRegion) bool {
 		if excludeVirtualRegion(vr) || vr.filename == "[vsyscall]" {
-			return
+			return false
 		}
 
 		if vr.accessType.Execute {
 			r := vr.region
-			m.mapUpperHalfRegion(pageTable, r.virtual, r.length,
+			translateVirt := r.virtual
+			if vr.filename == "[vdso]" && len(m.shadowVDSO) > 0 {
+				translateVirt = m.shadowVDSOVirt() + (r.virtual - vr.virtual)
+			}
+			m.mapUpperHalfRegion(pageTable, r.virtual, translateVirt, r.length,
 				pagetables.MapOpts{AccessType: hostarch.Execute, Global: true})
 		}
+		return false
 	}); err != nil {
 		panic(fmt.Sprintf("error parsing /proc/self/maps: %v", err))
 	}
 	for start, end := range m.kernel.EntryRegions() {
 		regionLen := end - start
-		m.mapUpperHalfRegion(pageTable, start, regionLen,
+		m.mapUpperHalfRegion(pageTable, start, start, regionLen,
 			pagetables.MapOpts{AccessType: hostarch.ReadWrite, Global: true})
 	}
 }
 
-// getMaxVCPU get max vCPU number
-func (m *machine) getMaxVCPU() {
+// initVCPUCounts sets m.userVCPUs and m.maxVCPUs.
+func (m *machine) initVCPUCounts() {
 	maxVCPUs, errno := hostsyscall.RawSyscall(unix.SYS_IOCTL, uintptr(m.fd), KVM_CHECK_EXTENSION, _KVM_CAP_MAX_VCPUS)
 	if errno != 0 {
 		maxVCPUs = _KVM_NR_VCPUS
 	}
-	m.maxVCPUs = int(maxVCPUs)
+	userVCPUs := int(maxVCPUs)
 
 	// The goal here is to avoid vCPU contentions for reasonable workloads.
 	// But "reasonable" isn't defined well in this case. Let's say that CPU
 	// overcommit with factor 2 is still acceptable. We allocate a set of
 	// vCPU for each goruntime processor (P) and two sets of vCPUs to run
 	// user code.
-	rCPUs := runtime.GOMAXPROCS(0)
-	if 3*rCPUs < m.maxVCPUs {
-		m.maxVCPUs = 3 * rCPUs
+	rCPUs := gomaxprocs.Base()
+	if 3*rCPUs < userVCPUs {
+		userVCPUs = 3 * rCPUs
 	}
 	// However if the sentry is explicitly configured to run more application
 	// cores then we should try our best to give each application thread
 	// its own vCPU, with some room to spare (like above, factor of 2).
 	desiredAppCores := m.applicationCores * 2
-	if m.maxVCPUs < desiredAppCores {
-		if int(maxVCPUs) < desiredAppCores {
-			log.Warningf("ApplicationCores is set too high: set to %d, max on this machine is %d. Your workload may experience unexpected timeouts.", desiredAppCores, maxVCPUs)
-			m.maxVCPUs = int(maxVCPUs)
-		} else {
-			m.maxVCPUs = desiredAppCores
-		}
+	if userVCPUs < desiredAppCores {
+		userVCPUs = min(desiredAppCores, int(maxVCPUs))
+	}
+	m.setVCPUCounts(userVCPUs, int(maxVCPUs))
+	if m.userVCPUs < desiredAppCores {
+		log.Warningf("ApplicationCores is set too high: set to %d, max on this machine is %d. Your workload may experience unexpected timeouts.", desiredAppCores, m.userVCPUs)
 	}
 }
 

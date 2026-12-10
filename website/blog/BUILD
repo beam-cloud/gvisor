@@ -180,6 +180,52 @@ doc(
     permalink = "/blog/2026/04/23/scaling-agentic-rl-sandboxes-to-the-millions-with-gvisor-at-tencent/",
 )
 
+doc(
+    name = "systemd_in_gvisor",
+    src = "2026-09-17-systemd-in-gvisor.md",
+    authors = [
+        "relkochta",
+        "shailend",
+    ],
+    layout = "post",
+    permalink = "/blog/2026/09/17/systemd-in-gvisor/",
+)
+
+doc(
+    name = "gvisor_cncf",
+    src = "2026-10-02-gvisor-cncf.md",
+    authors = [
+        "eperot",
+        "chjing",
+    ],
+    layout = "post",
+    permalink = "/blog/2026/10/02/gvisor-cncf/",
+)
+
+doc(
+    name = "checkpoint_restore",
+    src = "2026-11-12-checkpoint-restore.md",
+    authors = [
+        "chjing",
+        "ayushranjan",
+        "jamieliu",
+        "shayonj",
+    ],
+    layout = "post",
+    permalink = "/blog/2026/11/12/checkpoint-restore/",
+)
+
+doc(
+    name = "anatomy_of_a_3b_step",
+    src = "2026-11-19-anatomy-of-a-3b-step.md",
+    authors = [
+        "shayonj",
+    ],
+    description = "From building the image to tearing down the sandbox, how Tines gives each 3B step a fresh Linux environment.",
+    layout = "post",
+    permalink = "/blog/2026/11/19/anatomy-of-a-3b-step/",
+)
+
 docs(
     name = "posts",
     deps = [

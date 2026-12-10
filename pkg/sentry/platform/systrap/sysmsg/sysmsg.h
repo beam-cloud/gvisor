@@ -44,20 +44,21 @@ enum thread_state {
   THREAD_STATE_PREP,
   THREAD_STATE_ASLEEP,
   THREAD_STATE_INITIALIZING,
+  THREAD_STATE_TRANSITION_TO_SIGHANDLER,
 };
 
 struct thread_context;
 
 // sysmsg contains the current state of the sysmsg thread. See: sysmsg.go:Msg
 struct sysmsg {
-  struct sysmsg *self;
+  struct sysmsg* self;
   uint64_t ret_addr;
   uint64_t syshandler;
   uint64_t syshandler_stack;
   uint64_t app_stack;
   uint32_t interrupt;
   uint32_t state;
-  struct thread_context *context;
+  struct thread_context* context;
 
   // The fields above have offsets defined in sysmsg_offsets*.h
 
@@ -98,6 +99,7 @@ struct thread_context {
   uint64_t acked_time;
   uint64_t state_changed_time;
   uint64_t tls;
+  uint64_t gs_used_by_app;
   uint64_t debug;
   uint64_t err;
 };
@@ -112,21 +114,33 @@ enum stub_error {
   STUB_ERROR_FPSTATE_BAD_HEADER,
 };
 
+// MIN_PAGE_SIZE is the smallest supported host page size.
+#define MIN_PAGE_SIZE 4096
+
+#if defined(__aarch64__)
+// The Sentry sets the per-thread layout at runtime, see sysmsg_layout_arm64.go.
+// Hidden visibility avoids GOT relocations, which the stub doesn't support.
+#pragma GCC visibility push(hidden)
+extern uint64_t __export_per_thread_mem_size;
+extern uint64_t __export_page_size;
+#pragma GCC visibility pop
+
+#define PER_THREAD_MEM_SIZE (__export_per_thread_mem_size)
+#define MSG_OFFSET_FROM_START \
+  (__export_per_thread_mem_size - __export_page_size)
+#else
 #ifndef PAGE_SIZE
 #define PAGE_SIZE 4096
 #endif
 
-#if PAGE_SIZE == 65536
-#define PER_THREAD_MEM_SIZE (5 * PAGE_SIZE)
-#else
 #define PER_THREAD_MEM_SIZE (8 * PAGE_SIZE)
+#define MSG_OFFSET_FROM_START (PER_THREAD_MEM_SIZE - PAGE_SIZE)
 #endif
 
-#define GUARD_SIZE (PAGE_SIZE)
-#define MSG_OFFSET_FROM_START (PER_THREAD_MEM_SIZE - PAGE_SIZE)
-
-#define SPINNING_QUEUE_MEM_SIZE PAGE_SIZE
-// LINT.ThenChange(sysmsg.go)
+// The spinning queue memory region is one page long, so the spinning queue
+// must fit in the smallest supported page.
+#define SPINNING_QUEUE_MEM_SIZE MIN_PAGE_SIZE
+// LINT.ThenChange(sysmsg.go, sysmsg_layout_amd64.go, sysmsg_layout_arm64.go)
 
 #define FAULT_OPCODE 0x06  // "push %es" on x32 and invalid opcode on x64.
 
@@ -138,39 +152,41 @@ extern uint64_t __export_pr_sched_core;
 extern uint64_t __export_deep_sleep_timeout;
 extern struct arch_state __export_arch_state;
 struct context_queue;
-extern struct context_queue *__export_context_queue_addr;
+extern struct context_queue* __export_context_queue_addr;
 
 // NOLINTBEGIN(runtime/int)
-static void *sysmsg_sp() {
+static void* sysmsg_sp() {
   volatile int p;
-  void *sp =
-      (struct sysmsg *)(((long)&p) / PER_THREAD_MEM_SIZE * PER_THREAD_MEM_SIZE);
+  void* sp =
+      (struct sysmsg*)(((long)&p) / PER_THREAD_MEM_SIZE * PER_THREAD_MEM_SIZE);
 
-  _Static_assert(
-      sizeof(struct sysmsg) < (PER_THREAD_MEM_SIZE - MSG_OFFSET_FROM_START),
-      "The sysmsg structure is too big.");
+  // The sysmsg structure is stored in the last page of the per-thread memory
+  // region, i.e. PER_THREAD_MEM_SIZE - MSG_OFFSET_FROM_START is the page size.
+  _Static_assert(sizeof(struct sysmsg) < MIN_PAGE_SIZE,
+                 "The sysmsg structure is too big.");
   return sp;
 }
 
-static struct sysmsg *sysmsg_addr(void *sp) {
-  return (struct sysmsg *)(sp + MSG_OFFSET_FROM_START);
+static struct sysmsg* sysmsg_addr(void* sp) {
+  return (struct sysmsg*)(sp + MSG_OFFSET_FROM_START);
 }
 
 long __syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6);
 
 struct __kernel_timespec;
-long sys_futex(uint32_t *addr, int op, int val, struct __kernel_timespec *tv,
-               uint32_t *addr2, int val3);
+long sys_futex(uint32_t* addr, int op, int val, struct __kernel_timespec* tv,
+               uint32_t* addr2, int val3);
 
 static void __panic(int err, int err_additional, long line) {
-  void *sp = sysmsg_sp();
-  struct sysmsg *sysmsg = sysmsg_addr(sp);
-  struct thread_context *ctx = sysmsg->context;
+  void* sp = sysmsg_sp();
+  struct sysmsg* sysmsg = sysmsg_addr(sp);
+  struct thread_context* ctx = sysmsg->context;
   sysmsg->err = err;
   sysmsg->err_additional = err_additional;
   sysmsg->err_line = line;
   // Wake up the goroutine waiting on the current context.
-  __atomic_store_n(&ctx->state, CONTEXT_STATE_FAULT, __ATOMIC_RELEASE);
+  __atomic_store_n(&ctx->state, CONTEXT_STATE_UNEXPECTED_DEATH,
+                   __ATOMIC_RELEASE);
   sys_futex(&ctx->state, FUTEX_WAKE, 1, NULL, NULL, 666);
   // crash the stub process.
   //
@@ -179,22 +195,20 @@ static void __panic(int err, int err_additional, long line) {
   // process with a segfault.
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Warray-bounds"
-  *(int *)(line % 4096) = err;
+  *(int*)(line % 4096) = err;
 #pragma GCC diagnostic pop
 }
 
-void memcpy(uint8_t *dest, uint8_t *src, size_t n);
+void __export_start(struct sysmsg* sysmsg, void* _ucontext);
 
-void __export_start(struct sysmsg *sysmsg, void *_ucontext);
+void restore_state(struct sysmsg* sysmsg, struct thread_context* ctx,
+                   void* _ucontext);
 
-void restore_state(struct sysmsg *sysmsg, struct thread_context *ctx,
-                   void *_ucontext);
-
-struct thread_context *switch_context(struct sysmsg *sysmsg,
-                                      struct thread_context *ctx,
+struct thread_context* switch_context(struct sysmsg* sysmsg,
+                                      struct thread_context* ctx,
                                       enum context_state new_context_state);
 
-int wait_state(struct sysmsg *sysmsg, enum thread_state new_thread_state);
+int wait_state(struct sysmsg* sysmsg, enum thread_state new_thread_state);
 void init_new_thread(void);
 
 #define panic(err, err_additional) __panic(err, err_additional, __LINE__)

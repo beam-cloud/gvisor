@@ -197,6 +197,13 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 		return 0, offset, linuxerr.EOPNOTSUPP
 	}
 
+	// As in Linux, a write of no bytes changes nothing, including the file
+	// offset when O_APPEND is set. Compare Linux's
+	// fs/read_write.c:generic_write_checks_count().
+	if src.NumBytes() == 0 {
+		return 0, offset, nil
+	}
+
 	d := fd.dentry()
 
 	d.inode.metadataMu.Lock()
@@ -258,7 +265,9 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 			return 0, offset, err
 		}
 		// Request the remote filesystem to sync the remote file.
-		if err := d.syncRemoteFile(ctx); err != nil {
+		statusFlags := fd.vfsfd.StatusFlags()
+		dataOnly := (statusFlags&linux.O_SYNC) == 0 && (statusFlags&linux.O_DSYNC) != 0
+		if err := d.syncRemoteFile(ctx, dataOnly); err != nil {
 			return 0, offset, err
 		}
 	}
@@ -655,8 +664,8 @@ func regularFileSeekLocked(ctx context.Context, d *dentry, fdOffset, offset int6
 }
 
 // Sync implements vfs.FileDescriptionImpl.Sync.
-func (fd *regularFileFD) Sync(ctx context.Context) error {
-	return fd.dentry().syncCachedFile(ctx, false /* forFilesystemSync */)
+func (fd *regularFileFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
+	return fd.dentry().syncCachedFile(ctx, false /* forFilesystemSync */, opts.DataOnly)
 }
 
 // ConfigureMMap implements vfs.FileDescriptionImpl.ConfigureMMap.

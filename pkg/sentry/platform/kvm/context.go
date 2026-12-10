@@ -15,6 +15,8 @@
 package kvm
 
 import (
+	"sync/atomic"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	pkgcontext "gvisor.dev/gvisor/pkg/context"
@@ -38,8 +40,18 @@ type platformContext struct {
 	// interrupt is the interrupt platformContext.
 	interrupt interrupt.Forwarder
 
+	// cpu is the vCPU this platformContext acquired for its last switch.
+	cpu atomic.Pointer[vCPU]
+
 	// lastUsedCPU is the last CPU ID used by this platformContext.
 	lastUsedCPU atomicbitops.Int32
+}
+
+// NotifyInterrupt implements interrupt.Receiver.NotifyInterrupt.
+func (c *platformContext) NotifyInterrupt() {
+	if cpu := c.cpu.Load(); cpu != nil {
+		cpu.NotifyInterrupt()
+	}
 }
 
 // tryCPUIDError indicates that CPUID emulation should occur.
@@ -56,9 +68,12 @@ func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManag
 restart:
 	// Grab a vCPU.
 	cpu := c.machine.Get()
+	if c.cpu.Load() != cpu {
+		c.cpu.Store(cpu)
+	}
 
 	// Enable interrupts (i.e. calls to vCPU.Notify).
-	if !c.interrupt.Enable(cpu) {
+	if !c.interrupt.Enable() {
 		c.machine.Put(cpu) // Already preempted.
 		return nil, hostarch.NoAccess, platform.ErrContextInterrupt
 	}
@@ -76,6 +91,15 @@ restart:
 		return nil, hostarch.NoAccess, platform.ErrContextCPUPreempted
 	}
 
+	// Check registers before localAS.Touch below, which consumes any pending
+	// TLB flush.
+	regs := &ac.StateData().Regs
+	if !checkUserRegs(regs, &c.info) {
+		c.machine.Put(cpu)
+		c.interrupt.Disable()
+		return &c.info, hostarch.NoAccess, platform.ErrContextSignal
+	}
+
 	// Set the active address space.
 	//
 	// This must be done prior to the call to Touch below. If the address
@@ -87,7 +111,7 @@ restart:
 
 	// Prepare switch options.
 	switchOpts := ring0.SwitchOpts{
-		Registers:          &ac.StateData().Regs,
+		Registers:          regs,
 		FloatingPointState: ac.FloatingPointData(),
 		PageTables:         localAS.pageTables,
 		Flush:              localAS.Touch(cpu),
@@ -95,7 +119,7 @@ restart:
 	}
 
 	// Take the blue pill.
-	at, err := cpu.SwitchToUser(switchOpts, &c.info)
+	at, err := cpu.switchToUser(switchOpts, &c.info)
 
 	// Clear the address space.
 	cpu.active.set(nil)

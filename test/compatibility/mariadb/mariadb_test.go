@@ -14,8 +14,8 @@
 
 // Package mariadb is a gVisor compatibility test for MariaDB.
 //
-// The MariaDB version under test is pinned in
-// images/compatibility/mariadb/mariadb/Dockerfile.
+// The MariaDB image under test is pinned in MODULE.bazel and assembled by
+// //images/compatibility:mariadb_archive.
 package mariadb
 
 import (
@@ -88,7 +88,7 @@ func TestMariaDB(t *testing.T) {
 }
 
 func TestMain(m *testing.M) {
-	dockerutil.EnsureSupportedDockerVersion()
 	flag.Parse()
+	dockerutil.EnsureSupportedDockerVersion()
 	os.Exit(m.Run())
 }

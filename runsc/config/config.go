@@ -19,8 +19,10 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -103,6 +105,10 @@ type Config struct {
 	// DO NOT call it directly, use GetOverlay2() instead.
 	Overlay2 Overlay2 `flag:"overlay2"`
 
+	// TarTimestampResolution is the resolution of modification times in tar
+	// archives of overlay upper layers and filesystem checkpoints.
+	TarTimestampResolution TarTimestampResolution `flag:"tar-timestamp-resolution"`
+
 	// FSGoferHostUDS is deprecated: use host-uds=all.
 	FSGoferHostUDS bool `flag:"fsgofer-host-uds"`
 
@@ -113,11 +119,23 @@ type Config struct {
 	// HostFifo controls permission to access host FIFO (or named pipes).
 	HostFifo HostFifo `flag:"host-fifo"`
 
+	// CharacterDevicePolicy controls how character device files on gofer
+	// mounts (the rootfs and bind mounts) are handled.
+	CharacterDevicePolicy CharacterDevicePolicy `flag:"character-device-policy"`
+
+	// InodeNumbers controls how inode numbers of files on gofer mounts are
+	// assigned.
+	InodeNumbers InodeNumbers `flag:"inode-numbers"`
+
 	// HostSettings controls how host settings are handled.
 	HostSettings HostSettingsPolicy `flag:"host-settings"`
 
 	// Network indicates what type of network to use.
 	Network NetworkType `flag:"network"`
+
+	// GoferNetworkNamespace controls the network namespace used by gofer
+	// processes. The default is the shared empty "null" network namespace.
+	GoferNetworkNamespace GoferNetworkNamespace `flag:"gofer-network-namespace"`
 
 	// EnableRaw indicates whether raw sockets should be enabled. Raw
 	// sockets are disabled by stripping CAP_NET_RAW from the list of
@@ -130,6 +148,10 @@ type Config struct {
 	// AllowLiveTCPMigration allows TCP connection state to be migrated.
 	AllowLiveTCPMigration bool `flag:"allow-live-tcp-migration"`
 
+	// SignalUnkillablePolicy controls protection of PID namespace init processes
+	// from signals under Linux SIGNAL_UNKILLABLE semantics (see SignalUnkillablePolicy).
+	SignalUnkillablePolicy SignalUnkillablePolicy `flag:"signal-unkillable-policy"`
+
 	// HostGSO indicates that host segmentation offload is enabled.
 	HostGSO bool `flag:"gso"`
 
@@ -139,6 +161,9 @@ type Config struct {
 
 	// GVisorGRO enables gVisor's generic receive offload.
 	GVisorGRO bool `flag:"gvisor-gro"`
+
+	// TCPDelayedACK controls whether netstack TCP delays ACKs.
+	TCPDelayedACK TCPDelayedACK `flag:"tcp-delayed-ack"`
 
 	// TXChecksumOffload indicates that TX Checksum Offload is enabled.
 	TXChecksumOffload bool `flag:"tx-checksum-offload"`
@@ -162,12 +187,24 @@ type Config struct {
 	// PCAP is a file to which network packets should be logged in PCAP format.
 	PCAP string `flag:"pcap-log"`
 
+	// Netgofer controls whether and how netgofer is used for networking via UDS.
+	// Note: It is experimental and currently only proxies outbound TCP and UDP
+	// traffic. Active connections cannot be preserved across save/restore.
+	Netgofer NetgoferMode `flag:"netgofer"`
+
+	// NetworkProxyPath, if set, is the path of an external UDS that the
+	// sentry attaches its primary network interface to instead of creating
+	// an AF_PACKET socket.
+	NetworkProxyPath string `flag:"network-proxy-path"`
+
 	// Platform is the platform to run on.
 	Platform string `flag:"platform"`
 
-	// PlatformDevicePath is the path to the device file used by the platform.
-	// e.g. "/dev/kvm" for the KVM platform.
-	// If unset, a sane platform-specific default will be used.
+	// PlatformDevicePath is the raw value of --platform_device_path: either a
+	// single device file path, which applies to any platform, or
+	// comma-separated platform=path pairs, which apply only to the named
+	// platforms. Use PlatformDeviceFor to read it. If unset, a sane
+	// platform-specific default will be used.
 	PlatformDevicePath string `flag:"platform_device_path"`
 
 	// MetricServer, if set, indicates that metrics should be exported on this address.
@@ -181,9 +218,25 @@ type Config struct {
 	// The value of this flag must also match across the two command lines.
 	MetricServer string `flag:"metric-server"`
 
+	// SidecarReleaseEnforcementPolicy controls when spawned sidecar binaries
+	// must match `runsc`'s build label.
+	SidecarReleaseEnforcementPolicy SidecarReleasePolicy `flag:"sidecar-release-enforcement-policy"`
+
+	// SandboxCreationCPUPolicy is the CPU limit of the sandbox cgroup while a
+	// new sandbox is created and started.
+	SandboxCreationCPUPolicy SandboxCPUPolicy `flag:"sandbox-creation-cpu-policy"`
+
+	// SandboxLifecycleCPUPolicy is the CPU limit of the sandbox cgroup during
+	// checkpoint, restore, and teardown.
+	SandboxLifecycleCPUPolicy SandboxCPUPolicy `flag:"sandbox-lifecycle-cpu-policy"`
+
 	// FinalMetricsLog is the file to which all metric data should be written
 	// upon sandbox termination.
 	FinalMetricsLog string `flag:"final-metrics-log"`
+
+	// BootTimesLog is the file to which the startup timeline of the sandbox
+	// (see timing.Timer.Export) is written, as JSON, when the sandbox starts.
+	BootTimesLog string `flag:"boot-times-log"`
 
 	// ProfilingMetrics is a comma separated list of metric names which are
 	// going to be written to the ProfilingMetricsLog file from within the
@@ -233,6 +286,10 @@ type Config struct {
 	// SIGUSR2(12) to troubleshoot hangs. -1 disables it.
 	PanicSignal int `flag:"panic-signal"`
 
+	// DumpGoroutinesSignal registers signal handling that dumps all goroutine
+	// stacks without exiting. -1 disables it.
+	DumpGoroutinesSignal int `flag:"dump-goroutines-signal"`
+
 	// ProfileEnable is set to prepare the sandbox to be profiled.
 	ProfileEnable bool `flag:"profile"`
 
@@ -256,6 +313,10 @@ type Config struct {
 	// ProfileHeap collects a heap profile to the passed file for the
 	// duration of the container execution. Requires ProfileEnabled.
 	ProfileHeap string `flag:"profile-heap"`
+
+	// ProfileHeapRate sets the Sentry's heap sampling interval in bytes.
+	// Zero keeps the Go runtime default. Requires ProfileEnable when nonzero.
+	ProfileHeapRate int `flag:"profile-heap-rate"`
 
 	// ProfileMutex collects a mutex profile to the passed file for the
 	// duration of the container execution. Requires ProfileEnabled.
@@ -304,8 +365,8 @@ type Config struct {
 	// Don't configure cgroups.
 	IgnoreCgroups bool `flag:"ignore-cgroups"`
 
-	// Mount cgroup v2 instead of cgroup v1 inside the sandbox.
-	MountCgroupV2 bool `flag:"mount-cgroup-v2"`
+	// InSandboxCgroup indicates the cgroup setup inside the sandbox.
+	InSandboxCgroup InSandboxCgroupType `flag:"in-sandbox-cgroup"`
 
 	// Use systemd to configure cgroups.
 	SystemdCgroup bool `flag:"systemd-cgroup"`
@@ -334,10 +395,17 @@ type Config struct {
 	// asynchronous I/O operations.
 	IOUring bool `flag:"iouring"`
 
+	// Landlock controls whether the Landlock syscalls are available. See
+	// LandlockMode.
+	Landlock LandlockMode `flag:"landlock"`
+
 	// DirectFS sets up the sandbox to directly access/mutate the filesystem from
 	// the sentry. Sentry runs with escalated privileges. Gofer process still
 	// exists, but is mostly idle. Not supported in rootless mode.
 	DirectFS bool `flag:"directfs"`
+
+	// Checkpointable tells which kinds of checkpoint the sandbox can take.
+	Checkpointable Checkpointable `flag:"checkpointable"`
 
 	// AppHugePages enables support for application huge pages.
 	AppHugePages bool `flag:"app-huge-pages"`
@@ -367,6 +435,12 @@ type Config struct {
 	// TPUProxy enables support for TPUs.
 	TPUProxy bool `flag:"tpuproxy"`
 
+	// RDMAProxy enables RDMA support for containers with
+	// /dev/infiniband/uverbs* devices. It currently gates only the RDMA
+	// device sysfs topology; the verbs device proxy that makes it usable is
+	// still in development.
+	RDMAProxy bool `flag:"rdmaproxy"`
+
 	// TestOnlyAllowRunAsCurrentUserWithoutChroot should only be used in
 	// tests. It allows runsc to start the sandbox process as the current
 	// user, and without chrooting the sandbox process. This can be
@@ -389,6 +463,11 @@ type Config struct {
 	// explicitlySet contains whether a flag was explicitly set on the command-line from which this
 	// Config was constructed. Nil when the Config was not initialized from a FlagSet.
 	explicitlySet map[string]struct{}
+
+	// cliStateEngine records the --state-engine policy explicitly passed on the
+	// command line when this Config was constructed via NewFromFlags, before any
+	// OCI annotation or bundle overrides run.
+	cliStateEngine *StateEnginePolicy
 
 	// ReproduceNAT, when true, tells runsc to scrape the host network
 	// namespace's NAT iptables and reproduce it inside the sandbox.
@@ -444,6 +523,9 @@ type Config struct {
 	// AllowConnectedOnSave allows network connections to stay established on save.
 	AllowConnectedOnSave bool `flag:"allow-connected-on-save"`
 
+	// StateEngine selects the state serialization engine used when saving checkpoints.
+	StateEngine StateEnginePolicy `flag:"state-engine"`
+
 	// AllowRootfsTarAnnotation indicates whether the rootfs tar annotation
 	// should be allowed.
 	AllowRootfsTarAnnotation bool `flag:"allow-rootfs-tar-annotation"`
@@ -456,13 +538,80 @@ type Config struct {
 	// once their current RPC finishes. Setting this to 0 closes idle clients
 	// immediately.
 	ControlRPCStopTimeout time.Duration `flag:"control-rpc-stop-timeout"`
+
+	// SharedRootDir is the directory used for state shared across sandboxes
+	// regardless of their runtime root directory (e.g. the null gofer network
+	// namespace bind mount). If empty, RootDir is used.
+	// Access to SharedRootDir grants the ability to identify sandboxes, but
+	// not to control them.
+	SharedRootDir string `flag:"shared-root"`
+}
+
+// UseNetworkProxy reports whether the primary sandbox network interface should
+// be attached to a unix domain socket instead of AF_PACKET socket.
+func (c *Config) UseNetworkProxy() bool {
+	return c.Netgofer.Enabled() || c.NetworkProxyPath != ""
+}
+
+// platformDevicePaths is the parsed value of --platform_device_path.
+type platformDevicePaths struct {
+	// any is the device file path for every platform. The single-path form
+	// sets it.
+	any string
+	// byPlatform maps a platform name to its device file path. The
+	// platform=path form sets it.
+	byPlatform map[string]string
+}
+
+// parsePlatformDevicePaths parses v, a --platform_device_path value. A value
+// without "=" is a single path. Otherwise it is comma-separated platform=path
+// pairs.
+func parsePlatformDevicePaths(v string) (platformDevicePaths, error) {
+	if !strings.Contains(v, "=") {
+		return platformDevicePaths{any: v}, nil
+	}
+	paths := platformDevicePaths{byPlatform: make(map[string]string)}
+	for _, pair := range strings.Split(v, ",") {
+		name, path, ok := strings.Cut(pair, "=")
+		if !ok || name == "" || path == "" {
+			return platformDevicePaths{}, fmt.Errorf("expected format is --platform_device_path={path} or --platform_device_path={platform}={path}[,{platform}={path}...], got %q", v)
+		}
+		if _, dup := paths.byPlatform[name]; dup {
+			return platformDevicePaths{}, fmt.Errorf("--platform_device_path=%q names platform %q more than once", v, name)
+		}
+		paths.byPlatform[name] = path
+	}
+	return paths, nil
+}
+
+// PlatformDeviceFor returns the device file path that --platform_device_path
+// assigns to platform, or "" if it assigns none, in which case the platform
+// uses its default. Validate rejects malformed values, which this treats as
+// unset.
+func (c *Config) PlatformDeviceFor(platform string) string {
+	paths, err := parsePlatformDevicePaths(c.PlatformDevicePath)
+	if err != nil {
+		return ""
+	}
+	if path, ok := paths.byPlatform[platform]; ok {
+		return path
+	}
+	return paths.any
 }
 
 // Validate checks that the Config is in a consistent state, e.g. that no
 // interdependent or mutually-exclusive flag values conflict. Note that
-// Config.Override does not validate, so callers must call Validate once they
-// are done overriding.
+// Config.Override and Config.ApplyBundles do not validate, so callers must call
+// Validate once they are done overriding.
 func (c *Config) Validate() error {
+	paths, err := parsePlatformDevicePaths(c.PlatformDevicePath)
+	if err != nil {
+		return err
+	}
+	if c.Platform == PlatformAuto && paths.any != "" {
+		// A single path cannot apply to every platform that auto may choose.
+		return fmt.Errorf("--platform=%s accepts only --platform_device_path={platform}={path}[,{platform}={path}...], got %q", PlatformAuto, c.PlatformDevicePath)
+	}
 	if c.Overlay && c.Overlay2.Enabled() {
 		// Deprecated flag was used together with flag that replaced it.
 		return fmt.Errorf("overlay flag has been replaced with overlay2 flag")
@@ -475,6 +624,31 @@ func (c *Config) Validate() error {
 	}
 	if c.PauseExternalNetworking && c.Network != NetworkSandbox {
 		return fmt.Errorf("pause-external-networking flag is only supported with sandbox networking")
+	}
+	if c.RDMAProxy && c.UseNetworkProxy() {
+		return fmt.Errorf("rdmaproxy flag is incompatible with netgofer and network-proxy-path flags")
+	}
+	if c.NetworkProxyPath != "" {
+		if !filepath.IsAbs(c.NetworkProxyPath) {
+			return fmt.Errorf("network-proxy-path must be an absolute path, got %q", c.NetworkProxyPath)
+		}
+		if c.Network != NetworkSandbox {
+			return fmt.Errorf("network-proxy-path flag is only supported with sandbox networking")
+		}
+		if c.XDP.Mode != XDPModeOff {
+			return fmt.Errorf("network-proxy-path flag is incompatible with XDP")
+		}
+	}
+	if c.Netgofer.Enabled() {
+		if c.NetworkProxyPath != "" {
+			return fmt.Errorf("netgofer and network-proxy-path flags cannot both be set")
+		}
+		if c.Network != NetworkSandbox {
+			return fmt.Errorf("netgofer flag is only supported with sandbox networking")
+		}
+		if c.XDP.Mode != XDPModeOff {
+			return fmt.Errorf("netgofer flag is incompatible with XDP")
+		}
 	}
 	if c.TBFBurst > maxQDiscTBFBurst {
 		return fmt.Errorf("qdisc-tbf-burst must be <= %d, got: %d", maxQDiscTBFBurst, c.TBFBurst)
@@ -495,6 +669,12 @@ func (c *Config) Validate() error {
 	}
 	if c.ProfileCPU != "" && !c.ProfileEnable {
 		return fmt.Errorf("profile-cpu flag requires enabling profiling with profile flag")
+	}
+	if c.ProfileHeapRate < 0 {
+		return fmt.Errorf("profile-heap-rate must be >= 0")
+	}
+	if c.ProfileHeapRate != 0 && !c.ProfileEnable {
+		return fmt.Errorf("profile-heap-rate flag requires enabling profiling with profile flag")
 	}
 	if c.ProfileHeap != "" && !c.ProfileEnable {
 		return fmt.Errorf("profile-heap flag requires enabling profiling with profile flag")
@@ -554,6 +734,15 @@ func (c *Config) Log() {
 			}
 		}
 	}
+}
+
+// SharedRoot returns the effective directory for state shared across
+// sandboxes: SharedRootDir if set, otherwise RootDir.
+func (c *Config) SharedRoot() string {
+	if c.SharedRootDir != "" {
+		return c.SharedRootDir
+	}
+	return c.RootDir
 }
 
 // GetHostUDS returns the FS gofer communication that is allowed, taking into
@@ -755,6 +944,99 @@ func (n NetworkType) String() string {
 	panic(fmt.Sprintf("Invalid network type %d", n))
 }
 
+// GoferNetworkNamespace controls the network namespace used by gofer processes.
+type GoferNetworkNamespace string
+
+const (
+	// GoferNetworkNamespaceNew creates an empty network namespace for each gofer.
+	GoferNetworkNamespaceNew GoferNetworkNamespace = "new"
+
+	// GoferNetworkNamespaceHost runs gofers in runsc's current network namespace.
+	GoferNetworkNamespaceHost GoferNetworkNamespace = "host"
+
+	// GoferNetworkNamespaceNull runs gofers in a shared empty network
+	// namespace. The namespace is pinned by a bind mount under the shared
+	// root directory (`--shared-root`, defaulting to `--root`; same hack as
+	// `ip netns add`), and shared by all gofers using the same directory.
+	// This provides the same isolation as `GoferNetworkNamespaceNew`
+	// without the cost of a new nets per gofer.
+	// Falls back to `GoferNetworkNamespaceNew` if the shared namespace cannot
+	// be set up (e.g. rootless).
+	GoferNetworkNamespaceNull GoferNetworkNamespace = "null"
+)
+
+func goferNetworkNamespacePtr(v GoferNetworkNamespace) *GoferNetworkNamespace {
+	return &v
+}
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (n *GoferNetworkNamespace) Set(v string) error {
+	switch v {
+	case string(GoferNetworkNamespaceHost), string(GoferNetworkNamespaceNew), string(GoferNetworkNamespaceNull):
+		*n = GoferNetworkNamespace(v)
+	default:
+		if !filepath.IsAbs(v) {
+			return fmt.Errorf("invalid gofer network namespace %q; must be new, host, null, or an absolute path", v)
+		}
+		*n = GoferNetworkNamespace(v)
+	}
+	return nil
+}
+
+// Get implements flag.Value.
+func (n *GoferNetworkNamespace) Get() any {
+	return *n
+}
+
+// String implements flag.Value.
+func (n GoferNetworkNamespace) String() string {
+	return string(n)
+}
+
+// InSandboxCgroupType tells which cgroup setup to use inside the sandbox.
+type InSandboxCgroupType int
+
+const (
+	// InSandboxCgroupV1 mounts cgroup v1 inside the sandbox.
+	InSandboxCgroupV1 InSandboxCgroupType = iota
+
+	// InSandboxCgroupV2 mounts cgroup v2 inside the sandbox.
+	InSandboxCgroupV2
+)
+
+func inSandboxCgroupTypePtr(v InSandboxCgroupType) *InSandboxCgroupType {
+	return &v
+}
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (c *InSandboxCgroupType) Set(v string) error {
+	switch v {
+	case "v1":
+		*c = InSandboxCgroupV1
+	case "v2":
+		*c = InSandboxCgroupV2
+	default:
+		return fmt.Errorf("invalid in-sandbox-cgroup %q", v)
+	}
+	return nil
+}
+
+// Get implements flag.Value.
+func (c *InSandboxCgroupType) Get() any {
+	return *c
+}
+
+// String implements flag.Value.
+func (c InSandboxCgroupType) String() string {
+	switch c {
+	case InSandboxCgroupV1:
+		return "v1"
+	case InSandboxCgroupV2:
+		return "v2"
+	}
+	panic(fmt.Sprintf("Invalid in-sandbox cgroup type %d", c))
+}
+
 // QueueingDiscipline is used to specify the kind of Queueing Discipline to
 // apply for a give FDBasedLink.
 type QueueingDiscipline int
@@ -931,6 +1213,218 @@ func (g HostFifo) AllowOpen() bool {
 	return g&HostFifoOpen != 0
 }
 
+// CharacterDevicePolicy tells how character device files on gofer mounts are
+// handled. It does not affect device files on sentry-internal filesystems
+// like devtmpfs, which are always dispatched to the sentry's device registry.
+type CharacterDevicePolicy int
+
+const (
+	// CharDevEmulatedOnly dispatches opens of character device files to the
+	// sentry's device registry: a device implemented by the sentry is served
+	// by the sentry, and opening an unimplemented device fails with ENXIO.
+	// Host character devices are never opened on the container's behalf.
+	CharDevEmulatedOnly CharacterDevicePolicy = iota
+
+	// CharDevPreferEmulated behaves like CharDevEmulatedOnly for devices the
+	// sentry implements, but falls back to opening the host device through
+	// the gofer for device numbers the sentry has no implementation for.
+	CharDevPreferEmulated
+
+	// CharDevPassthrough opens all character device files through the gofer,
+	// exposing the host device to the container.
+	CharDevPassthrough
+)
+
+func charDevicePolicyPtr(v CharacterDevicePolicy) *CharacterDevicePolicy {
+	return &v
+}
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (p *CharacterDevicePolicy) Set(v string) error {
+	switch v {
+	case "", "emulated-only":
+		*p = CharDevEmulatedOnly
+	case "prefer-emulated":
+		*p = CharDevPreferEmulated
+	case "passthrough":
+		*p = CharDevPassthrough
+	default:
+		return fmt.Errorf("invalid character device policy %q", v)
+	}
+	return nil
+}
+
+// Get implements flag.Value.
+func (p *CharacterDevicePolicy) Get() any {
+	return *p
+}
+
+// String implements flag.Value.
+func (p CharacterDevicePolicy) String() string {
+	switch p {
+	case CharDevEmulatedOnly:
+		return "emulated-only"
+	case CharDevPreferEmulated:
+		return "prefer-emulated"
+	case CharDevPassthrough:
+		return "passthrough"
+	default:
+		panic(fmt.Sprintf("Invalid character device policy %d", p))
+	}
+}
+
+// AllowsPassthrough returns true if the policy permits opening host character
+// devices through the gofer.
+func (p CharacterDevicePolicy) AllowsPassthrough() bool {
+	return p != CharDevEmulatedOnly
+}
+
+// InodeNumbers tells how inode numbers of files on gofer mounts (the rootfs
+// and bind mounts) are assigned.
+type InodeNumbers int
+
+const (
+	// InodeNumbersPassthrough reports host inode numbers as is. Host device
+	// numbers are mapped to sandbox-private device numbers, so files on
+	// different host devices under one mount report different device numbers,
+	// as with Linux overlayfs.
+	InodeNumbersPassthrough InodeNumbers = iota
+
+	// InodeNumbersVirtual assigns sandbox-private sequential inode numbers
+	// and a single device number per mount. This requires the sandbox to
+	// remember the host identity of every file it has ever seen, and to
+	// stat(2) every entry returned by getdents(2).
+	InodeNumbersVirtual
+)
+
+func inodeNumbersPtr(v InodeNumbers) *InodeNumbers {
+	return &v
+}
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (n *InodeNumbers) Set(v string) error {
+	switch v {
+	case "passthrough":
+		*n = InodeNumbersPassthrough
+	case "virtual":
+		*n = InodeNumbersVirtual
+	default:
+		return fmt.Errorf("invalid inode numbers mode %q", v)
+	}
+	return nil
+}
+
+// Get implements flag.Value.
+func (n *InodeNumbers) Get() any {
+	return *n
+}
+
+// String implements flag.Value.
+func (n InodeNumbers) String() string {
+	switch n {
+	case InodeNumbersPassthrough:
+		return "passthrough"
+	case InodeNumbersVirtual:
+		return "virtual"
+	default:
+		panic(fmt.Sprintf("Invalid inode numbers mode %d", n))
+	}
+}
+
+// TCPDelayedACK controls whether netstack TCP delays ACKs.
+//
+// TODO: Remove this flag once delayed ACKs have run in production without
+// issues.
+type TCPDelayedACK int
+
+const (
+	// TCPDelayedACKEnabled delays ACKs like Linux.
+	TCPDelayedACKEnabled TCPDelayedACK = iota
+
+	// TCPDelayedACKDisabled sends every ACK immediately.
+	TCPDelayedACKDisabled
+)
+
+func tcpDelayedACKPtr(v TCPDelayedACK) *TCPDelayedACK {
+	return &v
+}
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (d *TCPDelayedACK) Set(v string) error {
+	switch v {
+	case "enabled":
+		*d = TCPDelayedACKEnabled
+	case "disabled":
+		*d = TCPDelayedACKDisabled
+	default:
+		return fmt.Errorf("invalid TCP delayed ACK mode %q", v)
+	}
+	return nil
+}
+
+// Get implements flag.Value.
+func (d *TCPDelayedACK) Get() any {
+	return *d
+}
+
+// String implements flag.Value.
+func (d TCPDelayedACK) String() string {
+	switch d {
+	case TCPDelayedACKEnabled:
+		return "enabled"
+	case TCPDelayedACKDisabled:
+		return "disabled"
+	default:
+		panic(fmt.Sprintf("Invalid TCP delayed ACK mode %d", d))
+	}
+}
+
+// TarTimestampResolution is the resolution of modification times in tar
+// archives of sandbox filesystems.
+type TarTimestampResolution int
+
+const (
+	// TarTimestampSeconds rounds modification times to whole seconds.
+	TarTimestampSeconds TarTimestampResolution = iota
+
+	// TarTimestampNanoseconds keeps nanosecond modification times. Each tar
+	// entry gets a PAX extended header, which adds about 1 KiB per entry.
+	TarTimestampNanoseconds
+)
+
+func tarTimestampResolutionPtr(v TarTimestampResolution) *TarTimestampResolution {
+	return &v
+}
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (r *TarTimestampResolution) Set(v string) error {
+	switch v {
+	case "seconds":
+		*r = TarTimestampSeconds
+	case "nanoseconds":
+		*r = TarTimestampNanoseconds
+	default:
+		return fmt.Errorf("invalid tar timestamp resolution %q", v)
+	}
+	return nil
+}
+
+// Get implements flag.Value.
+func (r *TarTimestampResolution) Get() any {
+	return *r
+}
+
+// String implements flag.Value.
+func (r TarTimestampResolution) String() string {
+	switch r {
+	case TarTimestampSeconds:
+		return "seconds"
+	case TarTimestampNanoseconds:
+		return "nanoseconds"
+	}
+	panic(fmt.Sprintf("Invalid tar timestamp resolution %d", r))
+}
+
 // OverlayMedium describes how overlay medium is configured.
 type OverlayMedium string
 
@@ -1013,12 +1507,10 @@ func setOverlay2Err(v string) error {
 const overlay2SizeEq = "size="
 
 // Set implements flag.Value. Set(String()) should be idempotent.
+// On error, the receiver is unchanged.
 func (o *Overlay2) Set(v string) error {
 	if v == "none" {
-		o.rootMount = false
-		o.subMounts = false
-		o.medium = NoOverlay
-		o.size = ""
+		*o = Overlay2{}
 		return nil
 	}
 	parts := strings.Split(v, ",")
@@ -1031,34 +1523,34 @@ func (o *Overlay2) Set(v string) error {
 		return setOverlay2Err(v)
 	}
 
+	var next Overlay2
 	switch mount := vs[0]; mount {
 	case "root":
-		o.rootMount = true
+		next.rootMount = true
 	case "all":
-		o.rootMount = true
-		o.subMounts = true
+		next.rootMount = true
+		next.subMounts = true
 	default:
 		return fmt.Errorf("unexpected mount specifier for --overlay2: %q", mount)
 	}
 
-	err := o.medium.Set(vs[1])
+	err := next.medium.Set(vs[1])
 	if err != nil {
 		return err
 	}
 
-	if len(parts) == 1 {
-		o.size = ""
-	} else if len(parts) == 2 {
+	if len(parts) == 2 {
 		sizeArg := parts[1]
 		size, cut := strings.CutPrefix(sizeArg, overlay2SizeEq)
 		if !cut {
 			return setOverlay2Err(v)
 		}
-		o.size = size
-	} else {
+		next.size = size
+	} else if len(parts) > 2 {
 		return setOverlay2Err(v)
 	}
 
+	*o = next
 	return nil
 }
 
@@ -1103,6 +1595,7 @@ func (o *Overlay2) RootOverlayMedium() OverlayMedium {
 	return o.medium
 }
 
+// RootOverlaySize returns the overlay size config of the root mount.
 func (o *Overlay2) RootOverlaySize() string {
 	if !o.rootMount {
 		return ""
@@ -1118,6 +1611,7 @@ func (o *Overlay2) SubMountOverlayMedium() OverlayMedium {
 	return o.medium
 }
 
+// SubMountOverlaySize returns the overlay size config of submounts.
 func (o *Overlay2) SubMountOverlaySize() string {
 	if !o.subMounts {
 		return ""
@@ -1128,6 +1622,54 @@ func (o *Overlay2) SubMountOverlaySize() string {
 // Medium returns the overlay medium config.
 func (o Overlay2) Medium() OverlayMedium {
 	return o.medium
+}
+
+// Checkpointable tells which kinds of checkpoint a sandbox can take.
+type Checkpointable int
+
+// Checkpointable values.
+const (
+	// CheckpointableDefault allows checkpoints without `O_DIRECT`.
+	CheckpointableDefault Checkpointable = iota
+
+	// CheckpointableDirectIO also allows checkpoints that write with
+	// `O_DIRECT`.
+	CheckpointableDirectIO
+)
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (c *Checkpointable) Set(v string) error {
+	switch v {
+	case "default":
+		*c = CheckpointableDefault
+	case "directio":
+		*c = CheckpointableDirectIO
+	default:
+		return fmt.Errorf("invalid checkpointable value %q", v)
+	}
+	return nil
+}
+
+// Ptr returns a pointer to a copy of c.
+func (c Checkpointable) Ptr() *Checkpointable {
+	return &c
+}
+
+// Get implements flag.Getter.
+func (c *Checkpointable) Get() any {
+	return *c
+}
+
+// String implements flag.Value.
+func (c Checkpointable) String() string {
+	switch c {
+	case CheckpointableDefault:
+		return "default"
+	case CheckpointableDirectIO:
+		return "directio"
+	default:
+		panic(fmt.Sprintf("invalid checkpointable value %d", c))
+	}
 }
 
 // HostSettingsPolicy dictates how host settings should be handled.
@@ -1210,6 +1752,182 @@ func (p HostSettingsPolicy) String() string {
 	}
 }
 
+// SidecarReleasePolicy controls sidecar release version enforcement policy.
+type SidecarReleasePolicy string
+
+// SidecarPolicy values.
+const (
+	SidecarReleaseNever          SidecarReleasePolicy = "NEVER"
+	SidecarReleaseAlways         SidecarReleasePolicy = "ALWAYS"
+	SidecarReleaseIfReleaseBuild SidecarReleasePolicy = "IF_RELEASE_BUILD"
+)
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (p *SidecarReleasePolicy) Set(v string) error {
+	sp := SidecarReleasePolicy(strings.ToUpper(v))
+	switch sp {
+	case SidecarReleaseNever, SidecarReleaseAlways, SidecarReleaseIfReleaseBuild:
+		*p = sp
+		return nil
+	}
+	return fmt.Errorf("invalid value %q; must be %s, %s, or %s", v, SidecarReleaseNever, SidecarReleaseAlways, SidecarReleaseIfReleaseBuild)
+}
+
+// Ptr returns a pointer to `p`.
+// Useful in flag declaration line.
+func (p SidecarReleasePolicy) Ptr() *SidecarReleasePolicy {
+	return &p
+}
+
+// Get implements flag.Get.
+func (p *SidecarReleasePolicy) Get() any {
+	return *p
+}
+
+// String implements flag.String.
+func (p SidecarReleasePolicy) String() string {
+	return string(p)
+}
+
+// Applies returns whether the policy is in effect for this runsc build.
+func (p SidecarReleasePolicy) Applies() bool {
+	return p == SidecarReleaseAlways || (p == SidecarReleaseIfReleaseBuild && IsReleaseVersion(version.Version()))
+}
+
+// releaseVersionRE matches the version strings of production release builds:
+// a `release-` or `g<lowercase>-` prefix, then the release date.
+var releaseVersionRE = regexp.MustCompile(`^(?:release|g[a-z]*)-\d{8}(?:\.\d+)?$`)
+
+// IsReleaseVersion returns whether ver is a tagged-release version string.
+func IsReleaseVersion(ver string) bool {
+	return releaseVersionRE.MatchString(ver)
+}
+
+// SandboxCPUPolicy is the CPU limit of the sandbox cgroup while the
+// application is not running. It never goes below the OCI spec limit.
+// The zero value keeps the OCI spec limit.
+type SandboxCPUPolicy struct {
+	// uncapped removes the limit.
+	uncapped bool
+
+	// milliCPUs, if non-zero, is the limit in milliCPUs.
+	milliCPUs int64
+
+	// implicit is set on flag defaults, i.e. when the policy was not
+	// specified on the command-line.
+	implicit bool
+
+	// factor, if non-zero, multiplies the OCI spec limit.
+	// It is always above or equal to 1, since the limit should
+	// never go below the OCI spec one.
+	factor float64
+}
+
+// Default sandbox CPU policies.
+var (
+	DefaultSandboxCreationCPUPolicy  = SandboxCPUPolicy{uncapped: true, implicit: true}
+	DefaultSandboxLifecycleCPUPolicy = SandboxCPUPolicy{factor: 4, milliCPUs: 1000, implicit: true}
+)
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+// `max(...)` keeps the largest of its values, so it reduces to at most one
+// milliCPU count and one factor.
+func (p *SandboxCPUPolicy) Set(v string) error {
+	terms := []string{v}
+	if inner, ok := strings.CutPrefix(v, "max("); ok {
+		inner, ok = strings.CutSuffix(inner, ")")
+		if !ok || inner == "" {
+			return fmt.Errorf("invalid sandbox CPU policy %q: max(...) must list one or more comma-separated values", v)
+		}
+		terms = strings.Split(inner, ",")
+	}
+	var policy SandboxCPUPolicy
+	for _, term := range terms {
+		switch term = strings.TrimSpace(term); {
+		case term == "uncapped":
+			policy.uncapped = true
+		case strings.HasSuffix(term, "m"):
+			milliCPUs, err := strconv.ParseInt(strings.TrimSuffix(term, "m"), 10, 64)
+			if err != nil || milliCPUs <= 0 {
+				return fmt.Errorf("invalid sandbox CPU policy %q: CPU count %q must be a positive integer of milliCPUs (e.g. \"2500m\")", v, term)
+			}
+			policy.milliCPUs = max(policy.milliCPUs, milliCPUs)
+		case strings.HasSuffix(term, "x"):
+			factor, err := strconv.ParseFloat(strings.TrimSuffix(term, "x"), 64)
+			if err != nil || !(factor > 0) || math.IsInf(factor, 1) {
+				return fmt.Errorf("invalid sandbox CPU policy %q: factor %q must be a positive number", v, term)
+			}
+			if factor > 1 {
+				policy.factor = max(policy.factor, factor)
+			}
+		default:
+			return fmt.Errorf("invalid sandbox CPU policy %q: must be \"uncapped\", \"<N>m\" (milliCPUs), \"<X>x\" (multiplier of OCI spec CPU cap), or \"max(<value>,...)\"", v)
+		}
+	}
+	if policy.uncapped {
+		policy = SandboxCPUPolicy{uncapped: true}
+	}
+	*p = policy
+	return nil
+}
+
+// Get implements flag.Value.
+func (p *SandboxCPUPolicy) Get() any {
+	return *p
+}
+
+// String implements flag.Value.
+func (p SandboxCPUPolicy) String() string {
+	milliCPUs := strconv.FormatInt(p.milliCPUs, 10) + "m"
+	factor := strconv.FormatFloat(p.factor, 'g', -1, 64) + "x"
+	switch {
+	case p.uncapped:
+		return "uncapped"
+	case p.milliCPUs != 0 && p.factor != 0:
+		return "max(" + factor + "," + milliCPUs + ")"
+	case p.milliCPUs != 0:
+		return milliCPUs
+	case p.factor != 0:
+		return factor
+	default:
+		return "1x"
+	}
+}
+
+// Implicit returns whether the policy is a flag default rather than chosen.
+func (p SandboxCPUPolicy) Implicit() bool {
+	return p.implicit
+}
+
+// Enabled returns whether the policy's limit may differ from the OCI spec
+// limit.
+func (p SandboxCPUPolicy) Enabled() bool {
+	return p.uncapped || p.milliCPUs != 0 || p.factor != 0
+}
+
+// Kernel bounds of a CFS quota, in microseconds.
+const (
+	minCPUQuota = 1000
+	maxCPUQuota = 1<<44 - 1
+)
+
+// Quota returns the policy's CFS quota for an application CFS quota of
+// `quota` per `period`, both in microseconds. It is never below `quota`.
+// -1 means unlimited.
+func (p SandboxCPUPolicy) Quota(quota int64, period uint64) int64 {
+	if p.uncapped {
+		return -1
+	}
+	policyQuota := float64(quota)
+	if p.factor != 0 {
+		policyQuota = max(policyQuota, float64(quota)*p.factor)
+	}
+	if p.milliCPUs != 0 {
+		policyQuota = max(policyQuota, float64(p.milliCPUs)*float64(period)/1000)
+	}
+	return int64(math.Round(min(max(policyQuota, minCPUQuota), maxCPUQuota)))
+}
+
 // RestoreSpecValidationPolicy dictates how spec validation should be handled.
 type RestoreSpecValidationPolicy int
 
@@ -1267,6 +1985,110 @@ func (p RestoreSpecValidationPolicy) String() string {
 	}
 }
 
+// SignalUnkillablePolicy dictates whether PID namespace init processes (PID 1)
+// are protected from signals under Linux SIGNAL_UNKILLABLE semantics.
+type SignalUnkillablePolicy int
+
+// SignalUnkillablePolicy values.
+const (
+	// SignalUnkillableNone disables the protection: init follows standard
+	// signal semantics and can be killed or stopped from within the sandbox.
+	SignalUnkillableNone SignalUnkillablePolicy = iota
+
+	// SignalUnkillableLinux implements Linux SIGNAL_UNKILLABLE semantics:
+	// unhandled default-fatal/stop signals from peers in the same PID namespace
+	// are discarded, handled signals run their handlers, and signals from
+	// outside the namespace take effect normally.
+	SignalUnkillableLinux
+)
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (p *SignalUnkillablePolicy) Set(v string) error {
+	switch v {
+	case "none":
+		*p = SignalUnkillableNone
+	case "linux":
+		*p = SignalUnkillableLinux
+	default:
+		return fmt.Errorf("invalid signal-unkillable policy %q (must be one of: linux, none)", v)
+	}
+	return nil
+}
+
+// Ptr returns a pointer to `p`.
+// Useful in flag declaration line.
+func (p SignalUnkillablePolicy) Ptr() *SignalUnkillablePolicy {
+	return &p
+}
+
+// Get implements flag.Get.
+func (p *SignalUnkillablePolicy) Get() any {
+	return *p
+}
+
+// String implements flag.String.
+func (p SignalUnkillablePolicy) String() string {
+	switch p {
+	case SignalUnkillableNone:
+		return "none"
+	case SignalUnkillableLinux:
+		return "linux"
+	default:
+		panic(fmt.Sprintf("invalid signal unkillable policy %d", p))
+	}
+}
+
+// LandlockMode tells whether the Landlock syscalls are available in the
+// sandbox.
+type LandlockMode int
+
+// LandlockMode values.
+const (
+	// LandlockDisabled makes the Landlock syscalls fail with ENOSYS.
+	LandlockDisabled LandlockMode = iota
+
+	// LandlockEnabled makes the Landlock syscalls available. A task that has
+	// restricted itself fails the filesystem operations that the sentry does
+	// not check against its Landlock domain.
+	LandlockEnabled
+)
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (m *LandlockMode) Set(v string) error {
+	switch v {
+	case "disabled":
+		*m = LandlockDisabled
+	case "enabled":
+		*m = LandlockEnabled
+	default:
+		return fmt.Errorf("invalid landlock mode %q (must be one of: disabled, enabled)", v)
+	}
+	return nil
+}
+
+// Ptr returns a pointer to m.
+// Useful in flag declaration line.
+func (m LandlockMode) Ptr() *LandlockMode {
+	return &m
+}
+
+// Get implements flag.Getter.
+func (m *LandlockMode) Get() any {
+	return *m
+}
+
+// String implements flag.Value.
+func (m LandlockMode) String() string {
+	switch m {
+	case LandlockDisabled:
+		return "disabled"
+	case LandlockEnabled:
+		return "enabled"
+	default:
+		panic(fmt.Sprintf("invalid landlock mode %d", m))
+	}
+}
+
 // XDP holds configuration for whether and how to use XDP.
 type XDP struct {
 	Mode      XDPMode
@@ -1301,8 +2123,6 @@ const (
 	xdpModeStrRedirect = "redirect"
 	xdpModeStrTunnel   = "tunnel"
 )
-
-var xdpConfig XDP
 
 // Get implements flag.Getter.
 func (xd *XDP) Get() any {
@@ -1347,6 +2167,118 @@ func (xd *XDP) Set(input string) error {
 		xd.IfaceName = parts[1]
 	default:
 		return fmt.Errorf("invalid --xdp value: %q", input)
+	}
+	return nil
+}
+
+// StateEnginePolicy selects the state serialization engine used for saving checkpoints.
+type StateEnginePolicy int
+
+// StateEnginePolicy values.
+const (
+	// StateEngineGraph uses the reflection-free graph serialization engine.
+	StateEngineGraph StateEnginePolicy = iota
+
+	// StateEngineWire uses the legacy wire serialization engine.
+	StateEngineWire
+)
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (p *StateEnginePolicy) Set(v string) error {
+	switch v {
+	case "graph":
+		*p = StateEngineGraph
+	case "wire":
+		*p = StateEngineWire
+	default:
+		return fmt.Errorf("invalid state engine policy %q (must be one of: graph, wire)", v)
+	}
+	return nil
+}
+
+// Ptr returns a pointer to `p`.
+func (p StateEnginePolicy) Ptr() *StateEnginePolicy {
+	return &p
+}
+
+// Get implements flag.Get.
+func (p *StateEnginePolicy) Get() any {
+	return *p
+}
+
+// String implements flag.String.
+func (p StateEnginePolicy) String() string {
+	switch p {
+	case StateEngineGraph:
+		return "graph"
+	case StateEngineWire:
+		return "wire"
+	default:
+		panic(fmt.Sprintf("invalid state engine policy %d", p))
+	}
+}
+
+// NetgoferMode specifies whether and how the netgofer UDS proxy is used.
+type NetgoferMode int
+
+const (
+	// NetgoferModeOff disables the netgofer UDS proxy.
+	NetgoferModeOff NetgoferMode = iota
+
+	// NetgoferModeProxy runs netgofer in user-space Netstack TCP/UDP proxy mode.
+	NetgoferModeProxy
+
+	// NetgoferModeProxyLoopback runs netgofer in user-space Netstack TCP/UDP proxy
+	// mode and allows loopback traffic (e.g. Docker Compose embedded DNS at
+	// 127.0.0.11:53 or local host resolvers) over the UDS proxy link.
+	NetgoferModeProxyLoopback
+)
+
+// Enabled reports whether UDS proxy networking is enabled.
+func (n NetgoferMode) Enabled() bool {
+	return n != NetgoferModeOff
+}
+
+// Ptr returns a pointer to n.
+func (n NetgoferMode) Ptr() *NetgoferMode {
+	return &n
+}
+
+// AllowLoopback reports whether loopback traffic is allowed over the UDS proxy.
+func (n NetgoferMode) AllowLoopback() bool {
+	return n == NetgoferModeProxyLoopback
+}
+
+// Get implements flag.Getter.
+func (n *NetgoferMode) Get() any {
+	return *n
+}
+
+// String implements flag.Getter.
+func (n NetgoferMode) String() string {
+	switch n {
+	case NetgoferModeOff:
+		return "off"
+	case NetgoferModeProxy:
+		return "proxy"
+	case NetgoferModeProxyLoopback:
+		return "proxy-loopback"
+	default:
+		panic(fmt.Sprintf("invalid netgofer mode %d", n))
+	}
+}
+
+// Set implements flag.Getter. Set(String()) should be idempotent.
+func (n *NetgoferMode) Set(v string) error {
+	switch v {
+	case "", "off":
+		*n = NetgoferModeOff
+	case "proxy":
+		*n = NetgoferModeProxy
+	case "proxy-loopback":
+		*n = NetgoferModeProxyLoopback
+	default:
+		return fmt.Errorf("invalid netgofer mode %q (must be one of: off, proxy, proxy-loopback)", v)
 	}
 	return nil
 }

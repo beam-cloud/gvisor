@@ -17,16 +17,19 @@
 package main
 
 import (
+	"bytes"
 	"flag"
 	"fmt"
 	"go/ast"
+	"go/format"
 	"go/parser"
 	"go/token"
+	"go/types"
+	"log"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
-	"sync"
 
 	"gvisor.dev/gvisor/tools/constraintutil"
 )
@@ -38,40 +41,27 @@ var (
 	statePkg = flag.String("statepkg", "", "state import package; defaults to empty")
 )
 
-// resolveTypeName returns a qualified type name.
-func resolveTypeName(typ ast.Expr) (field string, qualified string) {
-	for done := false; !done; {
-		// Resolve star expressions.
-		switch rs := typ.(type) {
+// declaredTypeName returns the name used for a receiver or an embedded field.
+// An instantiation such as Pair[K, V] has the same name as its declaration.
+func declaredTypeName(typ ast.Expr) string {
+	for {
+		switch t := ast.Unparen(typ).(type) {
+		case *ast.Ident:
+			return t.Name
+		case *ast.SelectorExpr:
+			return t.Sel.Name
 		case *ast.StarExpr:
-			qualified += "*"
-			typ = rs.X
+			typ = t.X
+		case *ast.IndexExpr:
+			typ = t.X
+		case *ast.IndexListExpr:
+			typ = t.X
 		case *ast.ArrayType:
-			if rs.Len == nil {
-				// Slice type declaration.
-				qualified += "[]"
-			} else {
-				// Array type declaration.
-				qualified += "[" + rs.Len.(*ast.BasicLit).Value + "]"
-			}
-			typ = rs.Elt
+			typ = t.Elt
 		default:
-			// No more descent.
-			done = true
+			panic(fmt.Sprintf("unexpected receiver or embedded field type %T", t))
 		}
 	}
-
-	// Resolve a package selector.
-	sel, ok := typ.(*ast.SelectorExpr)
-	if ok {
-		qualified = qualified + sel.X.(*ast.Ident).Name + "."
-		typ = sel.Sel
-	}
-
-	// Figure out actual type name.
-	field = typ.(*ast.Ident).Name
-	qualified = qualified + field
-	return
 }
 
 // extractStateTag pulls the relevant state tag.
@@ -88,8 +78,8 @@ func extractStateTag(tag *ast.BasicLit) string {
 // scanFunctions is a set of functions passed to scanFields.
 type scanFunctions struct {
 	zerovalue func(name string)
-	normal    func(name string)
-	wait      func(name string)
+	normal    func(name string, typ ast.Expr)
+	wait      func(name string, typ ast.Expr)
 	value     func(name, typName string)
 }
 
@@ -110,7 +100,7 @@ func scanFields(ss *ast.StructType, fn scanFunctions) {
 		if field.Names == nil {
 			// Anonymous types can't be embedded, so we don't need
 			// to worry about providing a useful name here.
-			name, _ := resolveTypeName(field.Type)
+			name := declaredTypeName(field.Type)
 			scanField(name, field, fn)
 			continue
 		}
@@ -146,12 +136,12 @@ func scanField(name string, field *ast.Field, fn scanFunctions) {
 
 	case "":
 		if fn.normal != nil {
-			fn.normal(name)
+			fn.normal(name, field.Type)
 		}
 
 	case "wait":
 		if fn.wait != nil {
-			fn.wait(name)
+			fn.wait(name, field.Type)
 		}
 
 	case "manual", "nosave", "ignore":
@@ -164,6 +154,75 @@ func scanField(name string, field *ast.Field, fn scanFunctions) {
 			}
 		}
 	}
+}
+
+// predeclared maps predeclared basic type names to the suffixes of the
+// typed state.Sink and state.Source methods for them.
+var predeclared = map[string]string{
+	"bool":    "Bool",
+	"int":     "Int",
+	"int8":    "Int8",
+	"int16":   "Int16",
+	"int32":   "Int32",
+	"rune":    "Int32",
+	"int64":   "Int64",
+	"uint":    "Uint",
+	"uint8":   "Uint8",
+	"byte":    "Uint8",
+	"uint16":  "Uint16",
+	"uint32":  "Uint32",
+	"uint64":  "Uint64",
+	"uintptr": "Uintptr",
+	"float32": "Float32",
+	"float64": "Float64",
+	"string":  "String",
+}
+
+// localTypes maps the names of types declared in the package to their
+// definitions. Names with conflicting definitions (e.g. in files for
+// different architectures), or with type parameters, map to nil.
+type localTypes map[string]ast.Expr
+
+// add records a type declaration.
+func (lt localTypes) add(ts *ast.TypeSpec) {
+	if ts.TypeParams != nil {
+		lt[ts.Name.Name] = nil
+		return
+	}
+	if prev, ok := lt[ts.Name.Name]; ok && types.ExprString(prev) != types.ExprString(ts.Type) {
+		lt[ts.Name.Name] = nil
+		return
+	}
+	lt[ts.Name.Name] = ts.Type
+}
+
+// basic returns the predeclared basic type underlying typ, which must be
+// declared in the package or predeclared, and whether typ is that type
+// itself. It returns "" if there is no such type.
+func (lt localTypes) basic(typ ast.Expr) (string, bool) {
+	direct := true
+	for i := 0; i < 16; i++ {
+		switch x := typ.(type) {
+		case *ast.ParenExpr:
+			typ = x.X
+		case *ast.Ident:
+			def, local := lt[x.Name]
+			if !local {
+				if _, ok := predeclared[x.Name]; ok {
+					return x.Name, direct
+				}
+				return "", false
+			}
+			if def == nil {
+				return "", false
+			}
+			typ = def
+			direct = false
+		default:
+			return "", false
+		}
+	}
+	return "", false
 }
 
 func camelCased(name string) string {
@@ -186,20 +245,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Open the output file.
-	var (
-		outputFile *os.File
-		err        error
-	)
-	if *output == "" || *output == "-" {
-		outputFile = os.Stdout
-	} else {
-		outputFile, err = os.OpenFile(*output, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error opening output %q: %v", *output, err)
-		}
-		defer outputFile.Close()
-	}
+	var header, body bytes.Buffer
+	outputFile := &body
+	used := make(importSet)
 
 	// Set the statePrefix for below, depending on the import.
 	statePrefix := ""
@@ -215,9 +263,23 @@ func main() {
 	emitRegister := func(name string) {
 		initCalls = append(initCalls, fmt.Sprintf("%sRegister((*%s)(nil))", statePrefix, name))
 	}
+	// emitRegisterNoHooks registers a struct type without beforeSave and
+	// afterLoad methods, which the state package may save without calling
+	// its StateSave and StateLoad methods if all its fields are plain data.
+	emitRegisterNoHooks := func(name string) {
+		initCalls = append(initCalls, fmt.Sprintf("%sRegisterNoHooks((*%s)(nil))", statePrefix, name))
+	}
+	// emitRegisterStruct registers a struct type with generated StateSave
+	// and StateLoad methods.
+	emitRegisterStruct := func(name string) {
+		initCalls = append(initCalls, fmt.Sprintf("%sRegisterStruct((*%s)(nil))", statePrefix, name))
+	}
+	emitRegisterIdent := func(name, base string) {
+		initCalls = append(initCalls, fmt.Sprintf("%sRegisterIdent((*%s)(nil), (*%s)(nil))", statePrefix, name, base))
+	}
 
 	// Automated warning.
-	fmt.Fprint(outputFile, "// automatically generated by stateify.\n\n")
+	fmt.Fprint(&header, "// automatically generated by stateify.\n\n")
 
 	// Emit build constraints.
 	bcexpr, err := constraintutil.CombineFromFiles(flag.Args())
@@ -225,27 +287,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Failed to infer build constraints: %v", err)
 		os.Exit(1)
 	}
-	outputFile.WriteString(constraintutil.Lines(bcexpr))
+	header.WriteString(constraintutil.Lines(bcexpr))
 
 	// Emit the package name.
 	_, pkg := filepath.Split(*fullPkg)
-	fmt.Fprintf(outputFile, "package %s\n\n", pkg)
-
-	// Emit the imports lazily.
-	maybeEmitImports := sync.OnceFunc(func() {
-		// Emit the imports.
-		fmt.Fprint(outputFile, "import (\n")
-		fmt.Fprint(outputFile, " \"context\"\n")
-		if *statePkg != "" {
-			fmt.Fprintf(outputFile, "	\"%s\"\n", *statePkg)
-		}
-		if *imports != "" {
-			for _, i := range strings.Split(*imports, ",") {
-				fmt.Fprintf(outputFile, "	\"%s\"\n", i)
-			}
-		}
-		fmt.Fprint(outputFile, ")\n\n")
-	})
+	fmt.Fprintf(&header, "package %s\n\n", pkg)
 
 	files := make([]*ast.File, 0, len(flag.Args()))
 
@@ -263,6 +309,18 @@ func main() {
 		files = append(files, f)
 	}
 
+	// Collect the types declared in the package.
+	local := make(localTypes)
+	for _, f := range files {
+		for _, decl := range f.Decls {
+			if d, ok := decl.(*ast.GenDecl); ok && d.Tok == token.TYPE {
+				for _, spec := range d.Specs {
+					local.add(spec.(*ast.TypeSpec))
+				}
+			}
+		}
+	}
+
 	type method struct {
 		typeName   string
 		methodName string
@@ -274,7 +332,7 @@ func main() {
 	//
 	// While we do this, figure out the right receiver name. If there are
 	// multiple distinct receivers, then we will just pick the last one.
-	simpleMethods := make(map[method]struct{})
+	simpleMethods := make(map[method]*ast.File)
 	receiverNames := make(map[string]string)
 	for _, f := range files {
 		// Go over all functions.
@@ -289,11 +347,11 @@ func main() {
 			}
 
 			// Save the method and the receiver.
-			name, _ := resolveTypeName(d.Recv.List[0].Type)
+			name := declaredTypeName(d.Recv.List[0].Type)
 			simpleMethods[method{
 				typeName:   name,
 				methodName: d.Name.Name,
-			}] = struct{}{}
+			}] = f
 			if len(d.Recv.List[0].Names) > 0 {
 				receiverNames[name] = d.Recv.List[0].Names[0].Name
 			}
@@ -349,7 +407,6 @@ func main() {
 				}
 				switch x := ts.Type.(type) {
 				case *ast.StructType:
-					maybeEmitImports()
 					if isIdentType {
 						fmt.Fprintf(os.Stderr, "Cannot use `+stateify identtype` on a struct type (%v); must be a type definition of an identical type.", ts.Name.Name)
 						os.Exit(1)
@@ -358,31 +415,60 @@ func main() {
 					// Record the slot for each field.
 					fieldCount := 0
 					fields := make(map[string]int)
-					emitField := func(name string) {
+					emitField := func(name string, _ ast.Expr) {
 						fmt.Fprintf(outputFile, "		\"%s\",\n", name)
 						fields[name] = fieldCount
 						fieldCount++
 					}
 					emitFieldValue := func(name string, _ string) {
-						emitField(name)
+						emitField(name, nil)
 					}
+					// typedField returns the method suffix and argument
+					// for fields of predeclared basic types, or "".
+					typedField := func(name string, typ ast.Expr) (string, string) {
+						basic, direct := local.basic(typ)
+						if basic == "" {
+							return "", ""
+						}
+						if direct {
+							return predeclared[basic], fmt.Sprintf("&%s.%s", recv, name)
+						}
+						return predeclared[basic], fmt.Sprintf("(*%s)(&%s.%s)", basic, recv, name)
+					}
+					hasValues := false
 					emitLoadValue := func(name, typName string) {
-						fmt.Fprintf(outputFile, "	stateSourceObject.LoadValue(%d, new(%s), func(y any) { %s.load%s(ctx, y.(%s)) })\n", fields[name], typName, recv, camelCased(name), typName)
+						fmt.Fprintf(outputFile, "	stateSourceObject.LoadValueTo(%d, (*%s)(nil), %s)\n", fields[name], typName, recv)
+						hasValues = true
 					}
-					emitLoad := func(name string) {
+					emitLoadValueCase := func(name, typName string) {
+						fmt.Fprintf(outputFile, "	case %d:\n", fields[name])
+						fmt.Fprintf(outputFile, "		%s.load%s(ctx, stateValue.(%s))\n", recv, camelCased(name), typName)
+					}
+					emitLoad := func(name string, typ ast.Expr) {
+						if suffix, arg := typedField(name, typ); suffix != "" {
+							fmt.Fprintf(outputFile, "	stateSourceObject.Load%s(%d, %s)\n", suffix, fields[name], arg)
+							return
+						}
 						fmt.Fprintf(outputFile, "	stateSourceObject.Load(%d, &%s.%s)\n", fields[name], recv, name)
 					}
-					emitLoadWait := func(name string) {
+					emitLoadWait := func(name string, _ ast.Expr) {
 						fmt.Fprintf(outputFile, "	stateSourceObject.LoadWait(%d, &%s.%s)\n", fields[name], recv, name)
 					}
-					emitSaveValue := func(name, typName string) {
+					emitComputeValue := func(name, typName string) {
+						used.requireType(typName, f, simpleMethods[method{ts.Name.Name, "save" + camelCased(name)}], simpleMethods[method{ts.Name.Name, "load" + camelCased(name)}])
 						// Keep an explicit typName ascription as a compile-time
 						// check against code generation bugs while avoiding S1021.
 						fmt.Fprintf(outputFile, "	%sValue := %s.save%s()\n", name, recv, camelCased(name))
 						fmt.Fprintf(outputFile, "	_ = (%s)(%sValue)\n", typName, name)
+					}
+					emitSaveValue := func(name, _ string) {
 						fmt.Fprintf(outputFile, "	stateSinkObject.SaveValue(%d, %sValue)\n", fields[name], name)
 					}
-					emitSave := func(name string) {
+					emitSave := func(name string, typ ast.Expr, wait bool) {
+						if suffix, arg := typedField(name, typ); suffix != "" && !wait {
+							fmt.Fprintf(outputFile, "	stateSinkObject.Save%s(%d, %s)\n", suffix, fields[name], arg)
+							return
+						}
 						fmt.Fprintf(outputFile, "	stateSinkObject.Save(%d, &%s.%s)\n", fields[name], recv, name)
 					}
 					emitZeroCheck := func(name string) {
@@ -409,26 +495,37 @@ func main() {
 					// the code from compiling if a custom beforeSave was defined in a
 					// file not provided to this binary and prevents inherited methods
 					// from being called multiple times by overriding them.
-					if _, ok := simpleMethods[method{
+					_, hasBeforeSave := simpleMethods[method{
 						typeName:   ts.Name.Name,
 						methodName: "beforeSave",
-					}]; !ok && generateSaverLoader {
+					}]
+					if !hasBeforeSave && generateSaverLoader {
 						fmt.Fprintf(outputFile, "func (%s *%s) beforeSave() {}\n\n", recv, ts.Name.Name)
 					}
 
 					// Generate the save method.
 					//
-					// N.B. For historical reasons, we perform the value saves first,
-					// and perform the value loads last. There should be no dependency
-					// on this specific behavior, but the ability to specify slots
-					// allows a manual implementation to be order-dependent.
+					// Fields must be saved in the order in which they are loaded:
+					// normal fields first, then value fields. The values are
+					// computed before the normal fields are saved, since the save
+					// methods of value fields may modify other fields.
+					//
+					// N.B. There should be no dependency on field save/load
+					// ordering beyond StateSave and StateLoad matching, though the
+					// ability to specify explicit slots allows manual SaverLoader
+					// implementations to be order-dependent.
 					if generateSaverLoader {
+						used.add("context", packageImport{path: "context"})
 						fmt.Fprintf(outputFile, "// +checklocksignore\n")
 						fmt.Fprintf(outputFile, "func (%s *%s) StateSave(stateSinkObject %sSink) {\n", recv, ts.Name.Name, statePrefix)
 						fmt.Fprintf(outputFile, "	%s.beforeSave()\n", recv)
 						scanFields(x, scanFunctions{zerovalue: emitZeroCheck})
+						scanFields(x, scanFunctions{value: emitComputeValue})
+						scanFields(x, scanFunctions{
+							normal: func(name string, typ ast.Expr) { emitSave(name, typ, false) },
+							wait:   func(name string, typ ast.Expr) { emitSave(name, typ, true) },
+						})
 						scanFields(x, scanFunctions{value: emitSaveValue})
-						scanFields(x, scanFunctions{normal: emitSave, wait: emitSave})
 						fmt.Fprintf(outputFile, "}\n\n")
 					}
 
@@ -455,17 +552,39 @@ func main() {
 							// AfterLoad is called, the object encodes a dependency on
 							// referred objects (i.e. fields). This means that afterLoad
 							// will not be called until the other afterLoads are called.
-							fmt.Fprintf(outputFile, "	stateSourceObject.AfterLoad(func () { %s.afterLoad(ctx) })\n", recv)
+							fmt.Fprintf(outputFile, "	stateSourceObject.AfterLoadTo(%s)\n", recv)
 						}
 						fmt.Fprintf(outputFile, "}\n\n")
+
+						// Generate the methods called by LoadValueTo and
+						// AfterLoadTo.
+						if hasValues {
+							fmt.Fprintf(outputFile, "// +checklocksignore\n")
+							fmt.Fprintf(outputFile, "func (%s *%s) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {\n", recv, ts.Name.Name)
+							fmt.Fprintf(outputFile, "	switch stateSlot {\n")
+							scanFields(x, scanFunctions{value: emitLoadValueCase})
+							fmt.Fprintf(outputFile, "	}\n")
+							fmt.Fprintf(outputFile, "}\n\n")
+						}
+						if hasAfterLoad {
+							fmt.Fprintf(outputFile, "// +checklocksignore\n")
+							fmt.Fprintf(outputFile, "func (%s *%s) StateAfterLoad(ctx context.Context) {\n", recv, ts.Name.Name)
+							fmt.Fprintf(outputFile, "	%s.afterLoad(ctx)\n", recv)
+							fmt.Fprintf(outputFile, "}\n\n")
+						}
 					}
 
 					// Add to our registration.
-					emitRegister(ts.Name.Name)
+					switch {
+					case generateSaverLoader && !hasBeforeSave && !hasAfterLoad:
+						emitRegisterNoHooks(ts.Name.Name)
+					case generateSaverLoader:
+						emitRegisterStruct(ts.Name.Name)
+					default:
+						emitRegister(ts.Name.Name)
+					}
 
 				case *ast.Ident, *ast.SelectorExpr, *ast.ArrayType:
-					maybeEmitImports()
-
 					// Generate the info methods.
 					fmt.Fprintf(outputFile, "func (%s *%s) StateTypeName() string {\n", recv, ts.Name.Name)
 					fmt.Fprintf(outputFile, "	return \"%s.%s\"\n", *fullPkg, ts.Name.Name)
@@ -475,6 +594,7 @@ func main() {
 						fmt.Fprintf(outputFile, "func (%s *%s) StateFields() []string {\n", recv, ts.Name.Name)
 						fmt.Fprintf(outputFile, "	return nil\n")
 						fmt.Fprintf(outputFile, "}\n\n")
+						emitRegister(ts.Name.Name)
 					} else {
 						var typeName string
 						switch y := x.(type) {
@@ -486,6 +606,9 @@ func main() {
 								fmt.Fprintf(os.Stderr, "Cannot use non-ident %v (type %T) in type selector expression %v", y.X, y.X, y)
 								os.Exit(1)
 							}
+							if !used.fromFiles(expIdent.Name, true, f) {
+								log.Fatalf("no import for %q in identical type; use an explicit import alias in the defining file", expIdent.Name)
+							}
 							typeName = fmt.Sprintf("%s.%s", expIdent.Name, y.Sel.Name)
 						default:
 							fmt.Fprintf(os.Stderr, "Cannot use `+stateify identtype` on a non-identifier/non-selector type definition (%v => %v of type %T); must be a type definition of an identical type.", ts.Name.Name, x, x)
@@ -495,6 +618,7 @@ func main() {
 						fmt.Fprintf(outputFile, "	return (*%s)(%s).StateFields()\n", typeName, recv)
 						fmt.Fprintf(outputFile, "}\n\n")
 						if generateSaverLoader {
+							used.add("context", packageImport{path: "context"})
 							fmt.Fprintf(outputFile, "// +checklocksignore\n")
 							fmt.Fprintf(outputFile, "func (%s *%s) StateSave(stateSinkObject %sSink) {\n", recv, ts.Name.Name, statePrefix)
 							fmt.Fprintf(outputFile, "	(*%s)(%s).StateSave(stateSinkObject)\n", typeName, recv)
@@ -503,22 +627,39 @@ func main() {
 							fmt.Fprintf(outputFile, "func (%s *%s) StateLoad(ctx context.Context, stateSourceObject %sSource) {\n", recv, ts.Name.Name, statePrefix)
 							fmt.Fprintf(outputFile, "	(*%s)(%s).StateLoad(ctx, stateSourceObject)\n", typeName, recv)
 							fmt.Fprintf(outputFile, "}\n\n")
+							emitRegisterIdent(ts.Name.Name, typeName)
+						} else {
+							emitRegister(ts.Name.Name)
 						}
 					}
-
-					// See above.
-					emitRegister(ts.Name.Name)
 				}
 			}
 		}
 	}
 
 	if len(initCalls) > 0 {
+		if *statePkg != "" {
+			used.add(strings.TrimSuffix(statePrefix, "."), packageImport{path: *statePkg})
+		}
 		// Emit the init() function.
 		fmt.Fprintf(outputFile, "func init() {\n")
 		for _, ic := range initCalls {
 			fmt.Fprintf(outputFile, "	%s\n", ic)
 		}
 		fmt.Fprintf(outputFile, "}\n")
+	}
+	used.writeTo(&header)
+	header.Write(body.Bytes())
+	src, err := format.Source(header.Bytes())
+	if err != nil {
+		log.Fatal(err)
+	}
+	if *output == "" || *output == "-" {
+		_, err = os.Stdout.Write(src)
+	} else {
+		err = os.WriteFile(*output, src, 0644)
+	}
+	if err != nil {
+		log.Fatal(err)
 	}
 }

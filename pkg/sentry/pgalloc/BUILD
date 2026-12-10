@@ -1,5 +1,5 @@
 load("//pkg/sync/locking:locking.bzl", "declare_mutex")
-load("//tools:defs.bzl", "go_library", "go_test")
+load("//tools:defs.bzl", "go_library", "go_test", "proto_library")
 load("//tools/go_generics:defs.bzl", "go_template_instance")
 
 package(
@@ -110,6 +110,23 @@ go_template_instance(
 )
 
 go_template_instance(
+    name = "temp_ref_set",
+    out = "temp_ref_set.go",
+    imports = {
+        "memmap": "gvisor.dev/gvisor/pkg/sentry/memmap",
+    },
+    package = "pgalloc",
+    prefix = "tempRef",
+    template = "//pkg/segment:generic_set",
+    types = {
+        "Key": "uint64",
+        "Range": "memmap.FileRange",
+        "Value": "tempRefInfo",
+        "Functions": "tempRefSetFunctions",
+    },
+)
+
+go_template_instance(
     name = "unfree_set",
     out = "unfree_set.go",
     consts = {
@@ -168,11 +185,13 @@ go_library(
         "pgalloc.go",
         "pgalloc_unsafe.go",
         "save_restore.go",
+        "temp_ref_set.go",
         "unfree_set.go",
         "unwaste_set.go",
     ],
     visibility = ["//pkg/sentry:internal"],
     deps = [
+        ":pgalloc_metadata_go_proto",
         "//pkg/abi/linux",
         "//pkg/atomicbitops",
         "//pkg/bitmap",
@@ -197,6 +216,7 @@ go_library(
         "//pkg/syncevent",
         "//pkg/timing",
         "//pkg/usermem",
+        "@org_golang_google_protobuf//proto:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
@@ -205,13 +225,24 @@ go_test(
     name = "pgalloc_test",
     size = "small",
     srcs = [
+        "pagesize_amd64_test.go",
+        "pagesize_arm64_test.go",
         "pgalloc_64k_test.go",
         "pgalloc_test.go",
+        "save_restore_test.go",
     ],
-    library = ":pgalloc",
+    embed = [":pgalloc"],
     deps = [
         "//pkg/errors/linuxerr",
         "//pkg/hostarch",
+        "//pkg/memutil",
         "//pkg/sentry/memmap",
+        "//pkg/sentry/state/stateio",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
+)
+
+proto_library(
+    name = "pgalloc_metadata",
+    srcs = ["pgalloc.proto"],
 )

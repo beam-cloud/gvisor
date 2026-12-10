@@ -49,9 +49,10 @@ type ProcessMonitor interface {
 // Monitor is the default process monitor to be used by runsc.
 var Monitor ProcessMonitor = &LogMonitor{Next: runc.Monitor}
 
-// LogMonitor implements the runc.ProcessMonitor interface, logging the command
-// that is getting executed, and then forwarding the call to another
-// implementation.
+// LogMonitor implements the runc.ProcessMonitor interface. It logs each command
+// and forwards the call to another implementation, and it starts a command
+// that has a parent-death signal on an OS thread that does not exit before the
+// command; see startOnLockedThread.
 type LogMonitor struct {
 	Next ProcessMonitor
 }
@@ -59,6 +60,9 @@ type LogMonitor struct {
 // Start implements runc.ProcessMonitor.
 func (l *LogMonitor) Start(cmd *exec.Cmd) (chan runc.Exit, error) {
 	log.L.Debugf("Executing: %s", cmd.Args)
+	if cmd.SysProcAttr != nil && cmd.SysProcAttr.Pdeathsig != 0 {
+		return startOnLockedThread(l.Next, cmd)
+	}
 	return l.Next.Start(cmd)
 }
 
@@ -79,6 +83,9 @@ type Runsc struct {
 	LogFormat    runc.Format
 	PanicLog     string
 	Config       map[string]string
+	Debug        bool
+	DebugLog     string
+	DebugLogFD   *int
 }
 
 // List returns all containers created inside the provided runsc root directory.
@@ -274,7 +281,7 @@ func (o *RestoreOpts) args() []string {
 		out = append(out, "--detach")
 	}
 	if o.Direct {
-		out = append(out, "--direct")
+		out = append(out, "--direct-io=on")
 	}
 	if o.Background {
 		out = append(out, "--background")
@@ -293,12 +300,20 @@ func (r *Runsc) Restore(context context.Context, id string, cio runc.IO, opts *R
 
 // CheckpointOpts is a set of options to runsc.Checkpoint().
 type CheckpointOpts struct {
-	ImagePath    string
-	LeaveRunning bool
-	Direct       bool
+	ImagePath                 string
+	LeaveRunning              bool
+	Direct                    bool
+	Compression               string
+	ExcludeCommittedZeroPages bool
+	SaveRestoreExecArgv       string
+	SaveRestoreExecTimeout    string
+	CudaCheckpointPath        string
+	CudaCheckpointSequential  bool
+	WorkPath                  string
+	FSPath                    string
 }
 
-func (o *CheckpointOpts) args() []string {
+func (o *CheckpointOpts) checkpointArgs() []string {
 	var out []string
 	if o.ImagePath != "" {
 		out = append(out, fmt.Sprintf("--image-path=%s", o.ImagePath))
@@ -309,6 +324,44 @@ func (o *CheckpointOpts) args() []string {
 	if o.Direct {
 		out = append(out, "--direct")
 	}
+	if o.Compression != "" {
+		out = append(out, fmt.Sprintf("--compression=%s", o.Compression))
+	}
+	if o.ExcludeCommittedZeroPages {
+		out = append(out, "--exclude-committed-zero-pages")
+	}
+	if o.SaveRestoreExecArgv != "" {
+		out = append(out, fmt.Sprintf("--save-restore-exec-argv=%s", o.SaveRestoreExecArgv))
+	}
+	if o.SaveRestoreExecTimeout != "" {
+		out = append(out, fmt.Sprintf("--save-restore-exec-timeout=%s", o.SaveRestoreExecTimeout))
+	}
+	if o.CudaCheckpointPath != "" {
+		out = append(out, fmt.Sprintf("--cuda-checkpoint-path=%s", o.CudaCheckpointPath))
+	}
+	if o.CudaCheckpointSequential {
+		out = append(out, "--cuda-checkpoint-sequential")
+	}
+	if o.WorkPath != "" {
+		out = append(out, fmt.Sprintf("--work-path=%s", o.WorkPath))
+	}
+	return out
+}
+
+func (o *CheckpointOpts) fsCheckpointArgs() []string {
+	var out []string
+	if o.ImagePath != "" {
+		out = append(out, fmt.Sprintf("--image-path=%s", o.ImagePath))
+	}
+	if o.LeaveRunning {
+		out = append(out, "--leave-running")
+	}
+	if o.Direct {
+		out = append(out, "--direct")
+	}
+	if o.FSPath != "" {
+		out = append(out, fmt.Sprintf("--path=%s", o.FSPath))
+	}
 	return out
 }
 
@@ -316,12 +369,57 @@ func (o *CheckpointOpts) args() []string {
 func (r *Runsc) Checkpoint(context context.Context, id string, opts *CheckpointOpts) error {
 	args := []string{"checkpoint"}
 	if opts != nil {
-		args = append(args, opts.args()...)
+		args = append(args, opts.checkpointArgs()...)
 	}
 	if out, _, err := cmdOutput(r.command(context, append(args, id)...), true); err != nil {
 		return fmt.Errorf("unable to checkpoint: %w: %s", err, out)
 	}
 	return nil
+}
+
+// FSCheckpoint will fscheckpoint a container.
+func (r *Runsc) FSCheckpoint(context context.Context, id string, opts *CheckpointOpts) error {
+	args := []string{"fscheckpoint"}
+	if opts != nil {
+		args = append(args, opts.fsCheckpointArgs()...)
+	}
+	if out, _, err := cmdOutput(r.command(context, append(args, id)...), true); err != nil {
+		return fmt.Errorf("unable to fscheckpoint: %w: %s", err, out)
+	}
+	return nil
+}
+
+// WaitOpts specifies options for waiting.
+type WaitOpts struct {
+	Checkpoint   bool
+	Restore      bool
+	FSCheckpoint bool
+	FSRestore    bool
+	PID          int
+	RootPID      int
+}
+
+func (o *WaitOpts) args() []string {
+	var out []string
+	if o.Checkpoint {
+		out = append(out, "--checkpoint")
+	}
+	if o.Restore {
+		out = append(out, "--restore")
+	}
+	if o.FSCheckpoint {
+		out = append(out, "--fscheckpoint")
+	}
+	if o.FSRestore {
+		out = append(out, "--fsrestore")
+	}
+	if o.PID > 0 {
+		out = append(out, "--pid", strconv.Itoa(o.PID))
+	}
+	if o.RootPID > 0 {
+		out = append(out, "--rootpid", strconv.Itoa(o.RootPID))
+	}
+	return out
 }
 
 type waitResult struct {
@@ -334,6 +432,28 @@ func (r *Runsc) Wait(context context.Context, id string) (int, error) {
 	data, stderr, err := cmdOutput(r.command(context, "wait", id), false)
 	if err != nil {
 		return 0, fmt.Errorf("%w: %s", err, stderr)
+	}
+	var res waitResult
+	if err := json.Unmarshal(data, &res); err != nil {
+		return 0, err
+	}
+	return res.ExitStatus, nil
+}
+
+// WaitWithOptions waits for a container with options.
+func (r *Runsc) WaitWithOptions(context context.Context, id string, opts *WaitOpts) (int, error) {
+	args := []string{"wait"}
+	isCustomWait := false
+	if opts != nil {
+		args = append(args, opts.args()...)
+		isCustomWait = opts.Checkpoint || opts.Restore || opts.FSCheckpoint || opts.FSRestore
+	}
+	data, stderr, err := cmdOutput(r.command(context, append(args, id)...), false)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %s", err, stderr)
+	}
+	if isCustomWait {
+		return 0, nil
 	}
 	var res waitResult
 	if err := json.Unmarshal(data, &res); err != nil {
@@ -556,20 +676,16 @@ func (r *Runsc) Events(context context.Context, id string, interval time.Duratio
 	return c, nil
 }
 
-// Ps lists all the processes inside the container returning their pids.
-func (r *Runsc) Ps(context context.Context, id string) ([]int, error) {
-	data, stderr, err := cmdOutput(r.command(context, "ps", "--format", "json", id), false)
+// Ps runs `runsc ps` for the container, and returns an error if it fails.
+func (r *Runsc) Ps(context context.Context, id string) error {
+	_, stderr, err := cmdOutput(r.command(context, "ps", "--format", "json", id), false)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s", err, stderr)
+		return fmt.Errorf("%w: %s", err, stderr)
 	}
-	var pids []int
-	if err := json.Unmarshal(data, &pids); err != nil {
-		return nil, err
-	}
-	return pids, nil
+	return nil
 }
 
-// Top lists all the processes inside the container returning the full ps data.
+// Top returns the table that `runsc ps` prints.
 func (r *Runsc) Top(context context.Context, id string) (*runc.TopResults, error) {
 	data, stderr, err := cmdOutput(r.command(context, "ps", "--format", "table", id), false)
 	if err != nil {
@@ -600,6 +716,15 @@ func (r *Runsc) args() []string {
 	for k, v := range r.Config {
 		args = append(args, fmt.Sprintf("--%s=%s", k, v))
 	}
+	if r.Debug {
+		args = append(args, "--debug")
+	}
+	if r.DebugLog != "" {
+		args = append(args, fmt.Sprintf("--debug-log=%s", r.DebugLog))
+	}
+	if r.DebugLogFD != nil {
+		args = append(args, fmt.Sprintf("--debug-log-fd=%d", *r.DebugLogFD))
+	}
 	return args
 }
 
@@ -626,12 +751,17 @@ func (r *Runsc) runOrError(cmd *exec.Cmd) error {
 	return nil
 }
 
+// waitDelay force-closes a command's pipes this long after it dies, so Wait
+// cannot stay blocked on fds a grandchild inherited.
+var waitDelay = 5 * time.Second
+
 func (r *Runsc) command(context context.Context, args ...string) *exec.Cmd {
 	command := r.Command
 	if command == "" {
 		command = DefaultCommand
 	}
 	cmd := exec.CommandContext(context, command, append(r.args(), args...)...)
+	cmd.WaitDelay = waitDelay
 	cmd.SysProcAttr = &unix.SysProcAttr{
 		Setpgid: r.Setpgid,
 	}
@@ -663,8 +793,17 @@ func cmdOutput(cmd *exec.Cmd, combined bool) ([]byte, []byte, error) {
 	if err == nil && status != 0 {
 		err = fmt.Errorf("%q did not terminate successfully", cmd.Args[0])
 	}
+	// The buffers go back to the pool on return, so copy their contents out.
 	if stderr == nil {
-		return stdout.Bytes(), nil, err
+		return cloneBuf(stdout), nil, err
 	}
-	return stdout.Bytes(), stderr.Bytes(), err
+	return cloneBuf(stdout), cloneBuf(stderr), err
+}
+
+// cloneBuf returns a copy of b's contents that does not alias b.
+func cloneBuf(b *bytes.Buffer) []byte {
+	if b == nil {
+		return nil
+	}
+	return append([]byte(nil), b.Bytes()...)
 }

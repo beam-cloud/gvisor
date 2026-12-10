@@ -16,25 +16,33 @@
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include "absl/memory/memory.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/syscalls/linux/file_base.h"
-#include "test/util/capability_util.h"
 #include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
+#include "test/util/linux_capability_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -132,7 +140,7 @@ TEST_F(OpenTest, MustCreateExisting) {
 }
 
 TEST_F(OpenTest, ReadOnly) {
-  char buf;
+  char buf = 0;
   const FileDescriptor ro_file =
       ASSERT_NO_ERRNO_AND_VALUE(Open(test_file_name_, O_RDONLY));
 
@@ -142,7 +150,7 @@ TEST_F(OpenTest, ReadOnly) {
 }
 
 TEST_F(OpenTest, WriteOnly) {
-  char buf;
+  char buf = 0;
   const FileDescriptor wo_file =
       ASSERT_NO_ERRNO_AND_VALUE(Open(test_file_name_, O_WRONLY));
 
@@ -172,7 +180,7 @@ TEST_F(OpenTest, CreateWithAppend) {
 }
 
 TEST_F(OpenTest, ReadWrite) {
-  char buf;
+  char buf = 0;
   const FileDescriptor rw_file =
       ASSERT_NO_ERRNO_AND_VALUE(Open(test_file_name_, O_RDWR));
 
@@ -417,11 +425,69 @@ TEST_F(OpenTest, FileNotDirectory) {
               SyscallFailsWithErrno(ENOTDIR));
 }
 
+// A magic link to a file is refused by O_DIRECTORY and a trailing slash like
+// the file itself.
+TEST_F(OpenTest, MagicLinkToFileNotDirectory) {
+  auto file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDONLY));
+  const std::string link = "/proc/self/fd/" + std::to_string(fd.get());
+  EXPECT_THAT(open(link.c_str(), O_RDONLY | O_DIRECTORY),
+              SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_THAT(open((link + "/").c_str(), O_RDONLY),
+              SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_NO_ERRNO(Open(link, O_RDONLY));
+}
+
+// A magic link to an O_PATH file descriptor for a symlink refers to the
+// symlink, not to its target.
+TEST_F(OpenTest, MagicLinkToSymlink) {
+  auto file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  // /dev/shm is a tmpfs.
+  for (const std::string& parent :
+       {GetAbsoluteTestTmpdir(), std::string("/dev/shm")}) {
+    for (const std::string& target : {file.path(), NewTempAbsPath()}) {
+      auto link =
+          ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateSymlinkTo(parent, target));
+      const FileDescriptor fd =
+          ASSERT_NO_ERRNO_AND_VALUE(Open(link.path(), O_PATH | O_NOFOLLOW));
+      const std::string magic = "/proc/self/fd/" + std::to_string(fd.get());
+      EXPECT_THAT(open(magic.c_str(), O_RDONLY), SyscallFailsWithErrno(ELOOP))
+          << link.path() << " -> " << target;
+    }
+  }
+}
+
 TEST_F(OpenTest, SymlinkDirectory) {
   auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
   std::string link = NewTempAbsPath();
   ASSERT_THAT(symlink(dir.path().c_str(), link.c_str()), SyscallSucceeds());
   ASSERT_NO_ERRNO(Open(link, O_RDONLY | O_DIRECTORY));
+}
+
+TEST_F(OpenTest, SymlinkDirectoryNoFollow) {
+  auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  std::string link = NewTempAbsPath();
+  ASSERT_THAT(symlink(dir.path().c_str(), link.c_str()), SyscallSucceeds());
+  ASSERT_THAT(open(link.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW),
+              SyscallFailsWithErrno(ENOTDIR));
+  ASSERT_THAT(open(link.c_str(), O_RDONLY | O_NOFOLLOW),
+              SyscallFailsWithErrno(ELOOP));
+  ASSERT_NO_ERRNO(Open(dir.path(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
+}
+
+TEST_F(OpenTest, SymlinkDirectoryTrailingSlashNoFollow) {
+  auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  std::string link = NewTempAbsPath();
+  ASSERT_THAT(symlink(dir.path().c_str(), link.c_str()), SyscallSucceeds());
+  struct stat dir_stat;
+  ASSERT_THAT(stat(dir.path().c_str(), &dir_stat), SyscallSucceeds());
+  const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(link + "/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
+  struct stat fd_stat;
+  ASSERT_THAT(fstat(fd.get(), &fd_stat), SyscallSucceeds());
+  EXPECT_EQ(fd_stat.st_ino, dir_stat.st_ino);
+  ASSERT_NO_ERRNO(Open(link + "/", O_RDONLY | O_NOFOLLOW));
 }
 
 TEST_F(OpenTest, Null) {
@@ -545,6 +611,31 @@ TEST_F(OpenTest, OPathWithODirectory) {
               SyscallFailsWithErrno(ENOTDIR));
 }
 
+// Reopening a file through one of its FDs must reach that file even after its
+// name has been unlinked and reused for another file.
+TEST_F(OpenTest, ReopenDeletedFileWithReusedName) {
+  // Only runsc supports reopening unlinked files.
+  SKIP_IF(IsRunningOnGvisor() && !IsRunningOnRunsc());
+  // The test FUSE server opens files by path, so it can't reopen unlinked
+  // files.
+  SKIP_IF(getenv("GVISOR_FUSE_TEST"));
+
+  const std::string path = NewTempAbsPath();
+  // Creating the file read-only leaves the sandbox with only a read-only host
+  // FD, so the O_RDWR open below has to reopen the file.
+  const FileDescriptor ro =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY | O_CREAT | O_EXCL, 0644));
+  ASSERT_THAT(unlink(path.c_str()), SyscallSucceeds());
+  ASSERT_NO_ERRNO(CreateWithContents(path, "bbb", 0644));
+
+  const FileDescriptor rw = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(absl::StrCat("/proc/self/fd/", ro.get()), O_RDWR));
+  ASSERT_THAT(pwrite(rw.get(), "ccc", 3, 0), SyscallSucceedsWithValue(3));
+
+  EXPECT_THAT(GetContentsFD(ro.get()), IsPosixErrorOkAndHolds("ccc"));
+  EXPECT_THAT(GetContents(path), IsPosixErrorOkAndHolds("bbb"));
+}
+
 // Truncate operations that don't change file size should still update mtime
 // and ctime. Tests truncation via open(O_TRUNC), ftruncate(2), and truncate(2).
 TEST_F(OpenTest, TruncateNoSizeChangeUpdatesTimestamps) {
@@ -660,6 +751,42 @@ TEST_F(OpenTest, TruncateSizeChangeUpdatesTimestamps) {
   EXPECT_TRUE(ts_gt(after3.st_mtim, before3.st_mtim));
   EXPECT_TRUE(ts_gt(after3.st_ctim, before3.st_ctim));
 }
+
+#if defined(__aarch64__)
+// On arm64, if the first argument of a syscall equals one of the kernel's
+// internal restart codes (-513 / `-ERESTARTNOINTR`, etc.), the host kernel's
+// arch_do_signal_or_restart() must not cause the syscall to execute twice.
+// Under POSIX and Linux, openat(dirfd, pathname, ...) ignores dirfd when
+// pathname is an absolute path. This allows passing restart-code arguments in
+// dirfd while performing a real operation. With O_CREAT | O_EXCL, any second
+// execution would fail with EEXIST, verifying single execution without ptrace.
+// Running in a loop also verifies that the syscall fast path (syshandler)
+// handles restart arguments correctly if/when syscall patching is enabled.
+TEST_F(OpenTest, RestartArgumentNotExecutedTwiceLoop) {
+  for (int64_t arg : {-512, -513, -514, -516}) {
+    for (bool use_libc : {false, true}) {
+      for (int i = 0; i < 20; ++i) {
+        const std::string path = NewTempAbsPath();
+        int fd;
+        if (use_libc) {
+          fd = openat(static_cast<int>(arg), path.c_str(),
+                      O_CREAT | O_EXCL | O_RDWR, 0644);
+        } else {
+          fd = syscall(SYS_openat, arg, path.c_str(), O_CREAT | O_EXCL | O_RDWR,
+                       0644);
+        }
+        EXPECT_THAT(fd, SyscallSucceeds())
+            << "for arg " << arg << " (use_libc=" << use_libc << ", iter=" << i
+            << ")";
+        if (fd >= 0) {
+          EXPECT_THAT(close(fd), SyscallSucceeds());
+          EXPECT_THAT(unlink(path.c_str()), SyscallSucceeds());
+        }
+      }
+    }
+  }
+}
+#endif  // defined(__aarch64__)
 
 }  // namespace
 

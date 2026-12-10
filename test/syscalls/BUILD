@@ -6,6 +6,22 @@ package(
     licenses = ["notice"],
 )
 
+test_suite(
+    name = "save_restore",
+    tags = [
+        "manual",
+        "save_restore",
+    ],
+)
+
+test_suite(
+    name = "save_resume",
+    tags = [
+        "manual",
+        "save_resume",
+    ],
+)
+
 # Please keep syscall tests ordered alphabetically by name.
 
 syscall_test(
@@ -46,6 +62,8 @@ syscall_test(
 )
 
 syscall_test(
+    # ARCH_SET_GS permanently disables patching in the address space.
+    one_sandbox = False,
     test = "//test/syscalls/linux:arch_prctl_test",
 )
 
@@ -59,6 +77,10 @@ syscall_test(
     add_overlay = True,
     shard_count = more_shards,
     test = "//test/syscalls/linux:bind_test",
+)
+
+syscall_test(
+    test = "//test/syscalls/linux:bridge_test",
 )
 
 syscall_test(
@@ -77,9 +99,16 @@ syscall_test(
 
 syscall_test(
     size = "large",
-    mount_cgroup_v2 = True,
+    in_sandbox_cgroup = "v2",
     shard_count = more_shards,
     test = "//test/syscalls/linux:cgroup2_test",
+)
+
+# Transfers must run separately from tests that enter non-root memory cgroups:
+# memory charges survive task migration and cgroup removal and can pin controllers.
+syscall_test(
+    in_sandbox_cgroup = "v2",
+    test = "//test/syscalls/linux:cgroup2_transfer_test",
 )
 
 syscall_test(
@@ -165,6 +194,8 @@ syscall_test(
 )
 
 syscall_test(
+    # A failing case waits for the host to release the "idle" FIFO.
+    size = "large",
     add_host_fifo = True,
     one_sandbox = False,
     # Takes too long to run with S/R.
@@ -173,6 +204,11 @@ syscall_test(
     # Shared mode tests replace /tmp which hides the files created for
     # add_host_fifo. use_tmpfs makes shared mode be skipped.
     use_tmpfs = True,
+)
+
+syscall_test(
+    add_overlay = True,
+    test = "//test/syscalls/linux:copy_file_range_test",
 )
 
 syscall_test(
@@ -193,6 +229,12 @@ syscall_test(
 )
 
 syscall_test(
+    in_sandbox_cgroup = "v2",
+    test = "//test/syscalls/linux:cgroup2_ebpf_test",
+)
+
+syscall_test(
+    add_host_random = True,
     test = "//test/syscalls/linux:epoll_test",
 )
 
@@ -270,6 +312,10 @@ syscall_test(
 )
 
 syscall_test(
+    test = "//test/syscalls/linux:fpstate_stop_test",
+)
+
+syscall_test(
     add_fusefs = True,
     add_overlay = True,
     test = "//test/syscalls/linux:fsync_test",
@@ -295,6 +341,7 @@ syscall_test(
 )
 
 syscall_test(
+    add_fusefs = True,
     add_overlay = True,
     shard_count = most_shards,
     test = "//test/syscalls/linux:getdents_test",
@@ -360,6 +407,46 @@ syscall_test(
 )
 
 syscall_test(
+    add_overlay = True,
+    test = "//test/syscalls/linux:landlock_v1_test",
+)
+
+syscall_test(
+    add_fusefs = True,
+    test = "//test/syscalls/linux:landlock_v1_fuse_test",
+)
+
+syscall_test(
+    add_overlay = True,
+    test = "//test/syscalls/linux:landlock_v1_selftests_test",
+)
+
+syscall_test(
+    add_overlay = True,
+    test = "//test/syscalls/linux:landlock_v2_test",
+)
+
+syscall_test(
+    add_overlay = True,
+    test = "//test/syscalls/linux:landlock_v3_test",
+)
+
+syscall_test(
+    add_overlay = True,
+    test = "//test/syscalls/linux:landlock_v4_test",
+)
+
+syscall_test(
+    add_overlay = True,
+    test = "//test/syscalls/linux:landlock_v5_test",
+)
+
+syscall_test(
+    add_overlay = True,
+    test = "//test/syscalls/linux:landlock_v6_test",
+)
+
+syscall_test(
     add_fusefs = True,
     add_overlay = True,
     test = "//test/syscalls/linux:link_test",
@@ -380,6 +467,8 @@ syscall_test(
 )
 
 syscall_test(
+    # The test populates 512 MiB and keeps the mapping across restore.
+    size = "enormous",
     test = "//test/syscalls/linux:memory_accounting_test",
 )
 
@@ -414,6 +503,9 @@ syscall_test(
 
 syscall_test(
     timeout = "eternal",  # YES_I_REALLY_NEED_AN_ETERNAL_TEST
+    # This fixed page-table leak workload makes millions of calls and does not
+    # consume their trace output. Keep debug logs without per-syscall tracing.
+    args = ["--strace=false"],
     save = False,  # save tests incorrectly shorten timeout to "long"
     test = "//test/syscalls/linux:mmap_eternal_test",
 )
@@ -433,7 +525,6 @@ syscall_test(
 
 syscall_test(
     add_overlay = True,
-    save = False,
     test = "//test/syscalls/linux:mount_fd_test",
 )
 
@@ -461,7 +552,6 @@ syscall_test(
 
 syscall_test(
     add_hostinet = True,
-    netstack_sr = True,
     test = "//test/syscalls/linux:network_namespace_test",
 )
 
@@ -479,8 +569,18 @@ syscall_test(
 )
 
 syscall_test(
+    add_overlay = True,
+    test = "//test/syscalls/linux:openat2_test",
+)
+
+syscall_test(
+    add_overlay = True,
+    container = True,
+    test = "//test/syscalls/linux:overlay_test",
+)
+
+syscall_test(
     add_hostinet = True,
-    netstack_sr = True,
     test = "//test/syscalls/linux:packet_socket_dgram_test",
 )
 
@@ -514,6 +614,8 @@ syscall_test(
 syscall_test(
     size = "medium",
     add_hostinet = True,
+    # Host-network sockets also need descriptors in the sentry.
+    args = ["--host-nofile=131072"],
     # Takes too long under gotsan to run.
     tags = ["nogotsan"],
     test = "//test/syscalls/linux:ping_socket_test",
@@ -524,6 +626,10 @@ syscall_test(
     add_overlay = True,
     shard_count = more_shards,
     test = "//test/syscalls/linux:pipe_test",
+)
+
+syscall_test(
+    test = "//test/syscalls/linux:pointer_auth_test",
 )
 
 syscall_test(
@@ -577,6 +683,13 @@ syscall_test(
     test = "//test/syscalls/linux:proc_isolated_test",
 )
 
+# Linux's key quota is host-wide. Keep its readers and writers together and
+# prevent other local tests from overlapping this unsharded test target.
+syscall_test(
+    tags = ["exclusive-if-local"],
+    test = "//test/syscalls/linux:proc_keys_test",
+)
+
 syscall_test(
     add_hostinet = True,
     test = "//test/syscalls/linux:proc_net_test",
@@ -604,6 +717,8 @@ syscall_test(
 )
 
 syscall_test(
+    # Tracing disables syscall patching for the tracee's address space.
+    one_sandbox = False,
     test = "//test/syscalls/linux:ptrace_test",
 )
 
@@ -790,6 +905,13 @@ syscall_test(
 )
 
 syscall_test(
+    size = "large",
+    add_hostinet = True,
+    save = False,
+    test = "//test/syscalls/linux:socket_data_transfer_stress_test",
+)
+
+syscall_test(
     size = "medium",
     test = "//test/syscalls/linux:socket_domain_non_blocking_test",
 )
@@ -836,6 +958,7 @@ syscall_test(
 syscall_test(
     size = "large",
     add_hostinet = True,
+    limit_ephemeral_ports = True,
     shard_count = most_shards,
     # Takes too long for TSAN. Creates a lot of TCP sockets.
     tags = ["nogotsan"],
@@ -844,20 +967,17 @@ syscall_test(
 
 syscall_test(
     add_hostinet = True,
-    netstack_sr = True,
     test = "//test/syscalls/linux:socket_ipv4_udp_unbound_external_networking_test",
 )
 
 syscall_test(
     # TODO(b/446206378): TestJoinLeaveMulticast fails with add_hostinet.
-    netstack_sr = True,
     test = "//test/syscalls/linux:socket_ipv6_udp_unbound_external_networking_test",
 )
 
 syscall_test(
     size = "large",
     add_hostinet = True,
-    netstack_sr = True,
     shard_count = most_shards,
     test = "//test/syscalls/linux:socket_ip_tcp_generic_loopback_test",
 )
@@ -938,7 +1058,6 @@ syscall_test(
 
 syscall_test(
     add_hostinet = True,
-    netstack_sr = True,
     test = "//test/syscalls/linux:socket_ipv6_udp_unbound_loopback_netlink_test",
 )
 
@@ -959,7 +1078,6 @@ syscall_test(
 
 syscall_test(
     add_hostinet = True,
-    netstack_sr = True,
     test = "//test/syscalls/linux:socket_ip_unbound_netlink_test",
 )
 
@@ -980,6 +1098,11 @@ syscall_test(
 
 syscall_test(
     nftables = True,
+    save = False,
+    tags = [
+        "local",
+        "notap",
+    ],
     test = "//test/syscalls/linux:socket_netlink_netfilter_test",
 )
 
@@ -1035,6 +1158,7 @@ syscall_test(
 syscall_test(
     size = "large",
     add_hostinet = True,
+    limit_ephemeral_ports = True,
     # Takes too long to run with S/R.
     save = False,
     shard_count = most_shards,
@@ -1076,7 +1200,6 @@ syscall_test(
 
 syscall_test(
     size = "medium",
-    netstack_sr = True,
     shard_count = most_shards,
     test = "//test/syscalls/linux:socket_unix_stream_test",
 )
@@ -1087,9 +1210,6 @@ syscall_test(
 
 syscall_test(
     size = "medium",
-    # TODO(b/323000153): Test fails with S/R enabled during restore of abstract
-    # sockets. Fix this and then enable S/R.
-    save = False,
     test = "//test/syscalls/linux:socket_unix_unbound_abstract_test",
 )
 
@@ -1133,6 +1253,7 @@ syscall_test(
 syscall_test(
     add_fusefs = True,
     add_overlay = True,
+    requires_atime = True,
     test = "//test/syscalls/linux:stat_times_test",
 )
 
@@ -1145,6 +1266,7 @@ syscall_test(
 syscall_test(
     add_fusefs = True,
     add_overlay = True,
+    requires_atime = True,
     test = "//test/syscalls/linux:symlink_test",
 )
 
@@ -1158,6 +1280,10 @@ syscall_test(
     add_fusefs = True,
     add_overlay = True,
     test = "//test/syscalls/linux:sync_file_range_test",
+)
+
+syscall_test(
+    test = "//test/syscalls/linux:sysfs_cpu_topology_test",
 )
 
 syscall_test(
@@ -1209,10 +1335,6 @@ syscall_test(
 )
 
 syscall_test(
-    # TODO(b/318948806): tun.tunEndpoint is leaked.
-    leak_check = False,
-    # TODO(b/110961832): /dev/net/tun does not support S/R.
-    save = False,
     test = "//test/syscalls/linux:tuntap_test",
 )
 
@@ -1229,19 +1351,18 @@ syscall_test(
 syscall_test(
     size = "medium",
     add_hostinet = True,
-    netstack_sr = True,
     shard_count = more_shards,
     test = "//test/syscalls/linux:udp_socket_test",
 )
 
 syscall_test(
     add_hostinet = True,
-    netstack_sr = True,
     test = "//test/syscalls/linux:udp_raw_socket_test",
 )
 
 syscall_test(
     test = "//test/syscalls/linux:uidgid_test",
+    use_tmpfs = True,  # uidgid tests chown files to scratch IDs.
 )
 
 syscall_test(
@@ -1269,6 +1390,22 @@ syscall_test(
 
 syscall_test(
     test = "//test/syscalls/linux:vdso_test",
+)
+
+# Run on a host with an assigned, viable VFIO group. For example, pass
+# --test_env=TEST_VFIO_GROUP=/dev/vfio/6 and --test_env=TEST_VFIO_DEVICE=0000:01:00.0.
+syscall_test(
+    # Exercise the device gofer's RPC lookup and open.
+    add_directfs = False,
+    args = ["--add-host-vfio"],
+    save = False,
+    # The native and gVisor variants open the same exclusive device group.
+    tags = [
+        "exclusive-if-local",
+        "local",
+        "manual",
+    ],
+    test = "//test/syscalls/linux:vfio_pci_device_test",
 )
 
 syscall_test(
@@ -1305,6 +1442,11 @@ syscall_test(
 )
 
 syscall_test(
+    # Ptrace needs tracer threads in addition to the 1,000 guest threads.
+    size = "large",
+    # Per-syscall tracing dominates the million deliberately invalid close calls.
+    # Keep debug logs without formatting a trace for every call.
+    args = ["--strace=false"],
     test = "//test/syscalls/linux:processes_test",
 )
 
@@ -1324,6 +1466,7 @@ syscall_test(
     test = "//test/syscalls/linux:close_range_test",
 )
 
+# Internal socket-option tests depend on these generated test targets.
 syscall_test(
     save = False,
     test = "//test/syscalls/linux:socketopt_test",
@@ -1338,4 +1481,11 @@ syscall_test(
     add_fusefs = True,
     add_overlay = True,
     test = "//test/syscalls/linux:xattr_test",
+)
+
+syscall_test(
+    size = "large",
+    # TODO(b/546149934): These tests timeout with s/r, fix them and then enable.
+    save = False,
+    test = "//test/syscalls/linux:posix_acl_test",
 )

@@ -38,6 +38,7 @@ type SignalFileDescription struct {
 
 	// target is the original signal target task.
 	//
+	// TODO(b/171089913): Fix signalfd semantics.
 	// The semantics here are a bit broken. Linux will always use current
 	// for all reads, regardless of where the signalfd originated. We can't
 	// do exactly that because we need to plumb the context through
@@ -87,10 +88,13 @@ func (sfd *SignalFileDescription) Mask() linux.SignalSet {
 // SetMask sets the signal mask.
 func (sfd *SignalFileDescription) SetMask(mask linux.SignalSet) {
 	sfd.mu.Lock()
-	defer sfd.mu.Unlock()
 	sfd.target.SignalUnregister(&sfd.entry)
 	sfd.entry.Init(sfd, waiter.EventMask(mask))
 	sfd.target.SignalRegister(&sfd.entry)
+	sfd.mu.Unlock()
+
+	// A signal that was already pending may now be readable.
+	sfd.queue.Notify(waiter.EventIn)
 }
 
 // Read implements vfs.FileDescriptionImpl.Read.

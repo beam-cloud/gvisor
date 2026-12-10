@@ -26,8 +26,10 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/hostsyscall"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/ring0"
 	"gvisor.dev/gvisor/pkg/ring0/pagetables"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	ktime "gvisor.dev/gvisor/pkg/sentry/time"
 )
@@ -38,6 +40,20 @@ type kvmVcpuInit struct {
 }
 
 var vcpuInit kvmVcpuInit
+
+// ptrauthKeyRegs is the set of pointer authentication key registers.
+var ptrauthKeyRegs = [...]uint64{
+	_KVM_ARM64_REGS_APIAKEYLO_EL1,
+	_KVM_ARM64_REGS_APIAKEYHI_EL1,
+	_KVM_ARM64_REGS_APIBKEYLO_EL1,
+	_KVM_ARM64_REGS_APIBKEYHI_EL1,
+	_KVM_ARM64_REGS_APDAKEYLO_EL1,
+	_KVM_ARM64_REGS_APDAKEYHI_EL1,
+	_KVM_ARM64_REGS_APDBKEYLO_EL1,
+	_KVM_ARM64_REGS_APDBKEYHI_EL1,
+	_KVM_ARM64_REGS_APGAKEYLO_EL1,
+	_KVM_ARM64_REGS_APGAKEYHI_EL1,
+}
 
 // initArchState initializes architecture-specific state.
 func (m *machine) initArchState() error {
@@ -54,7 +70,7 @@ func (m *machine) initArchState() error {
 	// mechanism).
 	// If we create vCPU dynamically on ARM64, the timer for vCPU would mess
 	// up for a short time.
-	// For more detail, please refer to https://github.com/google/gvisor/issues/5739
+	// For more detail, please refer to https://github.com/gvisor/gvisor/issues/5739
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for i := 0; i < m.maxVCPUs; i++ {
@@ -62,6 +78,15 @@ func (m *machine) initArchState() error {
 			return err
 		}
 	}
+
+	// Cache the counter frequency.
+	if freq := ktime.CNTFRQ(); freq > 0 {
+		m.tscFrequency = freq
+	} else {
+		log.Warningf("CNTFRQ_EL0 reads back as zero; the counter frequency is unknown")
+	}
+	log.Debugf("Host counter frequency: %d Hz.", m.tscFrequency)
+
 	return nil
 }
 
@@ -78,6 +103,17 @@ func (c *vCPU) initArchState() error {
 	regGet.addr = uint64(reflect.ValueOf(&dataGet).Pointer())
 
 	vcpuInit.features[0] |= (1 << _KVM_ARM_VCPU_PSCI_0_2)
+	if hasPtrauth {
+		// Enable pointer authentication in the guest. Without this,
+		// KVM injects an undefined instruction exception for every
+		// non-hint PAC instruction (e.g. PACIA, RETAA, PACGA), which
+		// are UNDEFINED without FEAT_PAuth; applications compiled for
+		// armv8.3+ execute them unconditionally and would receive
+		// spurious SIGILLs. KVM requires both features to be set
+		// together.
+		vcpuInit.features[0] |= (1 << _KVM_ARM_VCPU_PTRAUTH_ADDRESS) |
+			(1 << _KVM_ARM_VCPU_PTRAUTH_GENERIC)
+	}
 	if errno := hostsyscall.RawSyscallErrno(
 		unix.SYS_IOCTL,
 		uintptr(c.fd),
@@ -86,8 +122,28 @@ func (c *vCPU) initArchState() error {
 		panic(fmt.Sprintf("error setting KVM_ARM_VCPU_INIT failed: %v", errno))
 	}
 
+	if hasPtrauth {
+		// Zero all pointer authentication keys.
+		//
+		// _SCTLR_EL1_DEFAULT keeps EnIA/EnIB/EnDA/EnDB clear, so the
+		// address authentication instructions execute as no-ops at both
+		// EL1 and EL0, matching a host with pointer authentication
+		// disabled (see disableHostPAC()). PACGA, however, is not
+		// gated by SCTLR_EL1 and always mixes in APGAKey_EL1, and KVM
+		// resets the key registers to an unspecified value. Zeroed
+		// keys keep PACGA results consistent across vCPUs, which is
+		// required because tasks are not pinned to vCPUs.
+		for _, id := range ptrauthKeyRegs {
+			data = 0
+			reg.id = id
+			if err := c.setOneRegister(&reg); err != nil {
+				return err
+			}
+		}
+	}
+
 	// tcr_el1
-	data = _TCR_TXSZ_VA48 | _TCR_CACHE_FLAGS | _TCR_SHARED | _TCR_TG_FLAGS |
+	data = _TCR_TXSZ_VA48 | _TCR_CACHE_FLAGS | _TCR_SHARED | tcrTGFlags() |
 		_TCR_ASID16 | _TCR_IPS_40BITS | _TCR_TBI0
 	reg.id = _KVM_ARM64_REGS_TCR_EL1
 	if err := c.setOneRegister(&reg); err != nil {
@@ -254,7 +310,7 @@ func (c *vCPU) setSystemTime() error {
 		upperThreshold := (((minimum << 3) + minimum) >> 3)
 		if iter >= minIterations && (current <= upperThreshold || minimum < 50) {
 			// Try to set the TSC
-			if err := c.setTSC(end + (minimum / 2)); err != nil {
+			if err := c.setTSC(end + (minimum / 2) + c.machine.tscOffset); err != nil {
 				return err
 			}
 			return nil
@@ -273,12 +329,6 @@ func (c *vCPU) loadSegments(tid uint64) {
 	c.tid.Store(tid)
 }
 
-// checkPAC is a quick check to see if the host CPU supports pointer
-// authentication to avoid having to do a host-syscall if it's unnecessary.
-//
-//go:nosplit
-func checkPAC() bool
-
 // addressPACKeys is the bitmask of every ARM64 address pointer
 // authentication key recognised by PR_PAC_SET_ENABLED_KEYS. The generic
 // authentication key (PR_PAC_APGAKEY) is NOT accepted by this prctl on
@@ -287,8 +337,12 @@ func checkPAC() bool
 const addressPACKeys = unix.PR_PAC_APIAKEY | unix.PR_PAC_APIBKEY |
 	unix.PR_PAC_APDAKEY | unix.PR_PAC_APDBKEY
 
-// disableHostPAC disables host pointer authentication for the calling
-// thread. This is necessary on ARM64 because the sentry's Go runtime runs
+// hostAddressAuth is whether the host supports address authentication
+// (HWCAP_PACA). It is set once by updateGlobalOnce, before any vCPU is bound.
+var hostAddressAuth bool
+
+// disableHostPAC disables host pointer authentication for the calling thread.
+// This is necessary on ARM64 because the sentry's Go runtime runs
 // inside the KVM guest at Guest EL1, where PAC instructions
 // (paciasp/autiasp) behave differently than at Host EL0. When the
 // sentry's Go runtime calls a VDSO function such as __kernel_getrandom,
@@ -308,20 +362,22 @@ const addressPACKeys = unix.PR_PAC_APIAKEY | unix.PR_PAC_APIBKEY |
 // mismatch without requiring any guest-side coordination.
 //
 // This is called from loadSegments, which runs every time a vCPU is
-// bound to a (potentially new) host thread. Each thread that ever
-// hosts a vCPU therefore has PAC disabled before it can trigger the
-// bluepill SIGILL path. The prctl is per-thread; calling it again on
-// a thread that already has PAC disabled is harmless and idempotent
-// at the kernel level.
+// bound to a (potentially new) host thread, so every thread that ever
+// hosts a vCPU has PAC disabled before it can enter the guest. Each
+// thread disables its own keys: a thread whose keys change while it is
+// between a paciasp and its autiasp returns through an address that its
+// keys no longer match, and crashes. Other threads, such as sysmon, call
+// the vDSO's clock_gettime (signed with pac-ret) at any time. The prctl is
+// per-thread; calling it again on a thread that already has PAC disabled
+// is harmless and idempotent at the kernel level.
 //
-// The prctl return value is intentionally ignored: it returns EINVAL
-// on kernels older than 5.13 (which lack PR_PAC_SET_ENABLED_KEYS) and
-// on hardware without address authentication, both of which imply the
-// crash cannot occur and there is nothing to fix.
+// The prctl is called only if the host supports address authentication
+// (HWCAP_PACA). Its error is ignored: it is EINVAL only on kernels older
+// than 5.13, which lack PR_PAC_SET_ENABLED_KEYS.
 //
 //go:nosplit
 func disableHostPAC() {
-	if !checkPAC() {
+	if !hostAddressAuth {
 		return
 	}
 	hostsyscall.RawSyscallErrno6(
@@ -353,15 +409,32 @@ func (c *vCPU) getOneRegister(reg *kvmOneReg) unix.Errno {
 		uintptr(unsafe.Pointer(reg)))
 }
 
-// SwitchToUser unpacks architectural-details.
-func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
-	// Check for canonical addresses.
-	if regs := switchOpts.Registers; !ring0.IsCanonical(regs.Pc) {
-		return nonCanonical(regs.Pc, int32(unix.SIGSEGV), info)
-	} else if !ring0.IsCanonical(regs.Sp) {
-		return nonCanonical(regs.Sp, int32(unix.SIGSEGV), info)
+// checkUserRegs reports whether user control registers are canonical, filling
+// info for the first one that is not.
+//
+// +checkescape:hard
+func checkUserRegs(regs *arch.Registers, info *linux.SignalInfo) bool {
+	switch {
+	case !ring0.IsCanonical(regs.Pc):
+		nonCanonical(regs.Pc, int32(unix.SIGSEGV), info)
+	case !ring0.IsCanonical(regs.Sp):
+		nonCanonical(regs.Sp, int32(unix.SIGSEGV), info)
+	default:
+		return true
 	}
+	return false
+}
 
+// SwitchToUser checks user registers, then switches to user mode.
+func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
+	if !checkUserRegs(switchOpts.Registers, info) {
+		return hostarch.NoAccess, platform.ErrContextSignal
+	}
+	return c.switchToUser(switchOpts, info)
+}
+
+// switchToUser switches to user mode. User registers must pass checkUserRegs.
+func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
 	// Assign PCIDs.
 	if c.PCIDs != nil {
 		var requireFlushPCID bool // Force a flush?

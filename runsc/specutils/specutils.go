@@ -19,8 +19,10 @@ package specutils
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -40,7 +42,6 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/flag"
-	"gvisor.dev/gvisor/runsc/specutils/seccomp"
 )
 
 // LINT.IfChange(features_annotations)
@@ -83,6 +84,15 @@ const (
 	//	"dev.gvisor.tar.rootfs.upper": "<path>"
 	//	"dev.gvisor.tar.rootfs.upper.<container-name>": "<path>"
 	AnnotationRootfsUpperTar = "dev.gvisor.tar.rootfs.upper"
+
+	// AnnotationProductName sets the value shown in
+	// /sys/devices/virtual/dmi/id/product_name. It applies to the whole
+	// sandbox and is read from the spec that creates the sandbox. Without it,
+	// the host's value is shown.
+	//
+	// Usage:
+	//	"dev.gvisor.dmi.product-name": "<name>"
+	AnnotationProductName = "dev.gvisor.dmi.product-name"
 
 	// annotationSeccomp indicates what seccomp rules was set to a given container.
 	//
@@ -135,6 +145,9 @@ func LogSpecCustomLogger(orig *specs.Spec, logSeccomp bool, logf func(format str
 			spec.Linux.Resources.Devices = nil
 		}
 	}
+	if spec.Process != nil {
+		spec.Process.Env = nil
+	}
 
 	out, err := json.MarshalIndent(spec, "", "  ")
 	if err != nil {
@@ -145,19 +158,30 @@ func LogSpecCustomLogger(orig *specs.Spec, logSeccomp bool, logf func(format str
 }
 
 // ValidateSpec validates that the spec is compatible with runsc.
-func ValidateSpec(spec *specs.Spec, conf *config.Config) error {
+//
+// noRootContainer requires the spec to have no Process and no Root.
+func ValidateSpec(spec *specs.Spec, conf *config.Config, noRootContainer bool) error {
 	// Mandatory fields.
-	if spec.Process == nil {
-		return fmt.Errorf("Spec.Process must be defined: %+v", spec)
-	}
-	if len(spec.Process.Args) == 0 {
-		return fmt.Errorf("Spec.Process.Arg must be defined: %+v", spec.Process)
-	}
-	if spec.Root == nil {
-		return fmt.Errorf("Spec.Root must be defined: %+v", spec)
-	}
-	if len(spec.Root.Path) == 0 {
-		return fmt.Errorf("Spec.Root.Path must be defined: %+v", spec.Root)
+	if noRootContainer {
+		if spec.Process != nil {
+			return fmt.Errorf("Spec.Process must not be defined with --no-root-container: %+v", spec.Process)
+		}
+		if spec.Root != nil {
+			return fmt.Errorf("Spec.Root must not be defined with --no-root-container: %+v", spec.Root)
+		}
+	} else {
+		if spec.Process == nil {
+			return fmt.Errorf("Spec.Process must be defined: %+v", spec)
+		}
+		if len(spec.Process.Args) == 0 {
+			return fmt.Errorf("Spec.Process.Arg must be defined: %+v", spec.Process)
+		}
+		if spec.Root == nil {
+			return fmt.Errorf("Spec.Root must be defined: %+v", spec)
+		}
+		if len(spec.Root.Path) == 0 {
+			return fmt.Errorf("Spec.Root.Path must be defined: %+v", spec.Root)
+		}
 	}
 
 	// Unsupported fields.
@@ -167,18 +191,25 @@ func ValidateSpec(spec *specs.Spec, conf *config.Config) error {
 	if spec.Windows != nil {
 		return fmt.Errorf("Spec.Windows is not supported: %+v", spec)
 	}
-	if len(spec.Process.SelinuxLabel) != 0 {
-		return fmt.Errorf("SELinux is not supported: %s", spec.Process.SelinuxLabel)
-	}
+	if spec.Process != nil {
+		if len(spec.Process.SelinuxLabel) != 0 {
+			return fmt.Errorf("SELinux is not supported: %s", spec.Process.SelinuxLabel)
+		}
 
-	// Docker uses AppArmor by default, so just log that it's being ignored.
-	if spec.Process.ApparmorProfile != "" {
-		log.Warningf("AppArmor profile %q is being ignored", spec.Process.ApparmorProfile)
+		// Docker uses AppArmor by default, so just log that it's being ignored.
+		if spec.Process.ApparmorProfile != "" {
+			log.Warningf("AppArmor profile %q is being ignored", spec.Process.ApparmorProfile)
+		}
 	}
 
 	if spec.Linux != nil && spec.Linux.RootfsPropagation != "" {
 		if err := validateRootfsPropagation(spec.Linux.RootfsPropagation); err != nil {
 			return err
+		}
+	}
+	if IsRootContainer(spec) {
+		if utsns, ok := GetNS(specs.UTSNamespace, spec); ok && utsns.Path != "" {
+			return fmt.Errorf("joining UTS namespace %q is not supported", utsns.Path)
 		}
 	}
 	for _, m := range spec.Mounts {
@@ -192,9 +223,16 @@ func ValidateSpec(spec *specs.Spec, conf *config.Config) error {
 		if !conf.AllowRootfsTarAnnotation {
 			return fmt.Errorf("rootfs tar annotation is disabled, use --allow-rootfs-tar-annotation to enable it")
 		}
+		if spec.Root == nil {
+			return fmt.Errorf("rootfs tar upper path is set but Spec.Root is not defined")
+		}
 		if spec.Root.Readonly {
 			return fmt.Errorf("rootfs tar upper path is set but rootfs is readonly")
 		}
+	}
+
+	if _, err := ProductName(spec); err != nil {
+		return err
 	}
 
 	// CRI specifies whether a container should start a new sandbox, or run
@@ -223,35 +261,59 @@ func absPath(base, rel string) string {
 	return filepath.Join(base, rel)
 }
 
-// OpenSpec opens an OCI runtime spec from the given bundle directory.
-func OpenSpec(bundleDir string) (*os.File, error) {
-	// The spec file must be named "config.json" inside the bundle directory.
-	return os.Open(filepath.Join(bundleDir, "config.json"))
+// CopySpec returns a sealed (read-only) copy of the given OCI runtime spec,
+// encoded as JSON. It can be passed around between processes to ensure they
+// all see the same spec as the caller.
+func CopySpec(spec *specs.Spec) (*os.File, error) {
+	data, err := json.Marshal(spec)
+	if err != nil {
+		return nil, fmt.Errorf("cannot encode spec: %w", err)
+	}
+	fd, err := unix.MemfdCreate("config.json", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
+	if err != nil {
+		return nil, fmt.Errorf("cannot create memfd: %w", err)
+	}
+	f := os.NewFile(uintptr(fd), "config.json")
+	if _, err := f.WriteAt(data, 0); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("cannot write spec copy: %w", err)
+	}
+	if _, err := unix.FcntlInt(f.Fd(), unix.F_ADD_SEALS, unix.F_SEAL_SEAL|unix.F_SEAL_SHRINK|unix.F_SEAL_GROW|unix.F_SEAL_WRITE); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("cannot seal spec copy: %w", err)
+	}
+	return f, nil
+}
+
+// SpecOpts says how to read a spec.
+type SpecOpts struct {
+	Conf *config.Config
+
+	// NoRootContainer requires the spec to have no Process and no Root.
+	NoRootContainer bool
 }
 
 // ReadSpec reads an OCI runtime spec from the given bundle directory.
 // ReadSpec also normalizes all potential relative paths into absolute
 // path, e.g. spec.Root.Path, mount.Source.
-func ReadSpec(bundleDir string, conf *config.Config) (*specs.Spec, error) {
-	specFile, err := OpenSpec(bundleDir)
+func ReadSpec(bundleDir string, opts SpecOpts) (*specs.Spec, error) {
+	specFile, err := os.Open(filepath.Join(bundleDir, "config.json"))
 	if err != nil {
 		return nil, fmt.Errorf("error opening spec file %q: %v", filepath.Join(bundleDir, "config.json"), err)
 	}
 	defer specFile.Close()
-	return ReadSpecFromFile(bundleDir, specFile, conf)
+	return ReadSpecFromFile(bundleDir, specFile, opts)
 }
 
-// ReadSpecFromFile reads an OCI runtime spec from the given file. It also fixes
-// up the spec so that the rest of the code doesn't need to worry about it.
+// ReadSpecFromFile reads an OCI runtime spec from the given file, from its
+// beginning and without moving its offset. It also fixes up the spec so that
+// the rest of the code doesn't need to worry about it.
 //  1. Normalizes all relative paths into absolute by prepending the bundle
 //     dir to them.
 //  2. Looks for flag overrides and applies them if any.
 //  3. Removes seccomp rules if `RuntimeDefault` was used.
-func ReadSpecFromFile(bundleDir string, specFile *os.File, conf *config.Config) (*specs.Spec, error) {
-	if _, err := specFile.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("error seeking to beginning of file %q: %v", specFile.Name(), err)
-	}
-	specBytes, err := io.ReadAll(specFile)
+func ReadSpecFromFile(bundleDir string, specFile *os.File, opts SpecOpts) (*specs.Spec, error) {
+	specBytes, err := io.ReadAll(io.NewSectionReader(specFile, 0, math.MaxInt64))
 	if err != nil {
 		return nil, fmt.Errorf("error reading spec from file %q: %v", specFile.Name(), err)
 	}
@@ -265,10 +327,10 @@ func ReadSpecFromFile(bundleDir string, specFile *os.File, conf *config.Config) 
 			log.Warningf("OCI spec file %q contains fields unknown to `runsc`: %v. Ignoring these fields and continuing anyway.", specFile.Name(), errStrictDecode)
 		}
 	}
-	if err := ValidateSpec(&spec, conf); err != nil {
+	if err := ValidateSpec(&spec, opts.Conf, opts.NoRootContainer); err != nil {
 		return nil, err
 	}
-	if err := fixSpec(&spec, bundleDir, conf); err != nil {
+	if err := fixSpec(&spec, bundleDir, opts.Conf); err != nil {
 		return nil, err
 	}
 	return &spec, nil
@@ -276,7 +338,9 @@ func ReadSpecFromFile(bundleDir string, specFile *os.File, conf *config.Config) 
 
 func fixSpec(spec *specs.Spec, bundleDir string, conf *config.Config) error {
 	// Turn any relative paths in the spec to absolute by prepending the bundleDir.
-	spec.Root.Path = absPath(bundleDir, spec.Root.Path)
+	if spec.Root != nil {
+		spec.Root.Path = absPath(bundleDir, spec.Root.Path)
+	}
 	for i := range spec.Mounts {
 		m := &spec.Mounts[i]
 		if m.Source != "" {
@@ -340,24 +404,62 @@ func FixConfig(conf *config.Config, spec *specs.Spec) error {
 			}
 		}
 	}
-	// Override does not validate the config. Validate once after all
-	// annotations have been applied: annotations are iterated in random map
-	// order, so interdependent flags (e.g. qdisc=tbf and qdisc-tbf-rate) may
+	// ApplyBundles and Override do not validate the config. Validate once after
+	// all annotations have been applied: individual flag annotations may resolve
+	// conflicts introduced by bundles, and annotations are iterated in random
+	// map order, so interdependent flags (e.g. qdisc=tbf and qdisc-tbf-rate) may
 	// be applied in an order that is only valid once complete.
 	return conf.Validate()
 }
 
-// ReadMounts reads mount list from a file.
-func ReadMounts(f *os.File) ([]specs.Mount, error) {
+// ResolvedMount is a mount of the spec after the gofer has set it up.
+type ResolvedMount struct {
+	Spec specs.Mount `json:"spec"`
+
+	// NonDir is true if the gofer serves the mount and its target is not a
+	// directory.
+	NonDir bool `json:"nonDir,omitempty"`
+}
+
+// ReadMounts reads the resolved mounts from a file.
+func ReadMounts(f *os.File) ([]ResolvedMount, error) {
 	bytes, err := io.ReadAll(f)
 	if err != nil {
 		return nil, fmt.Errorf("error reading mounts: %v", err)
 	}
-	var mounts []specs.Mount
+	var mounts []ResolvedMount
 	if err := json.Unmarshal(bytes, &mounts); err != nil {
 		return nil, fmt.Errorf("error unmarshaling mounts: %v\nJSON bytes:\n%s", err, string(bytes))
 	}
 	return mounts, nil
+}
+
+// ApplyResolvedMounts replaces the mounts of spec with the resolved mounts,
+// and copies NonDir to the gofer mount config of each mount that has one.
+// mountConfs holds the config of the root, then the configs of those mounts
+// in order. On error, nothing changes.
+func ApplyResolvedMounts(spec *specs.Spec, mountConfs []GoferMountConf, resolved []ResolvedMount) error {
+	numConfs := 1 // First config is for rootfs.
+	for _, m := range resolved {
+		if HasMountConfig(m.Spec) {
+			numConfs++
+		}
+	}
+	if numConfs != len(mountConfs) {
+		return fmt.Errorf("the root and the resolved mounts need %d gofer mount configs, but there are %d", numConfs, len(mountConfs))
+	}
+	mounts := make([]specs.Mount, 0, len(resolved))
+	mountIdx := 1 // First index is for rootfs.
+	for _, m := range resolved {
+		mounts = append(mounts, m.Spec)
+		if !HasMountConfig(m.Spec) {
+			continue
+		}
+		mountConfs[mountIdx].NonDir = m.NonDir
+		mountIdx++
+	}
+	spec.Mounts = mounts
+	return nil
 }
 
 // ChangeMountType changes m.Type to the specified type. It may do necessary
@@ -561,6 +663,33 @@ func IsErofsMount(m specs.Mount) bool {
 	return m.Type == "erofs"
 }
 
+// OpenRegularFile opens the regular file at path for reading. It checks the
+// file's type through an O_PATH FD first, so a FIFO can't block the open and a
+// device node's driver never runs.
+func OpenRegularFile(path string) (*os.File, error) {
+	p, err := os.OpenFile(path, unix.O_PATH|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer p.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(int(p.Fd()), &st); err != nil {
+		return nil, &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	// Check the type bits themselves, because Linux reports none for pidfds
+	// and other anonymous inodes, and os.FileMode.IsRegular accepts that.
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nil, &os.PathError{Op: "open", Path: path, Err: fmt.Errorf("not a regular file (mode: %#o)", st.Mode)}
+	}
+	// Reopening through the O_PATH FD opens the file that was checked, even if
+	// path now names another file.
+	f, err := os.Open(fmt.Sprintf("/proc/self/fd/%d", p.Fd()))
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: errors.Unwrap(err)}
+	}
+	return f, nil
+}
+
 // HasMountConfig returns true if the given mount has an associated GoferMountConf.
 func HasMountConfig(m specs.Mount) bool {
 	return IsGoferMount(m) || IsErofsMount(m)
@@ -620,6 +749,142 @@ func WaitForReady(pid int, timeout time.Duration, ready func() (bool, error)) er
 	return backoff.Retry(op, b)
 }
 
+// IsProcessRunning returns true if the process with the given PID and
+// ProcessIdentity is running, rather than a zombie. Nonpositive PIDs and
+// processes that no longer exist return false.
+func IsProcessRunning(pid int, identity uint64) (bool, error) {
+	if pid <= 0 {
+		return false, nil
+	}
+	pidfd, err := OpenProcess(pid, identity)
+	if err != nil {
+		if err == unix.ESRCH {
+			return false, nil
+		}
+		return false, fmt.Errorf("cannot open pidfd for process %d: %w", pid, err)
+	}
+	defer unix.Close(pidfd)
+
+	pfds := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}
+	for {
+		n, err := unix.Poll(pfds, 0)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("polling pidfd for process %d: %w", pid, err)
+		}
+		// A pidfd becomes readable (POLLIN) when the process exits (including when it is a zombie).
+		return n == 0, nil
+	}
+}
+
+const PIDFS_MAGIC = 0x50494446
+
+// ProcessIdentity returns an identifier of the process with the given PID
+// that is stable and unique. Returns 0 on hosts without `pidfs`.
+func ProcessIdentity(pid int) (uint64, error) {
+	pidfd, err := OpenProcess(pid, 0)
+	if err != nil {
+		return 0, fmt.Errorf("cannot open pidfd for process %d: %w", pid, err)
+	}
+	defer unix.Close(pidfd)
+	return pidfdIdentity(pidfd)
+}
+
+func pidfdIdentity(pidfd int) (uint64, error) {
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(pidfd, &fs); err != nil {
+		return 0, fmt.Errorf("cannot statfs pidfd: %w", err)
+	}
+	if fs.Type != PIDFS_MAGIC {
+		return 0, nil
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(pidfd, &st); err != nil {
+		return 0, fmt.Errorf("cannot stat pidfd: %w", err)
+	}
+	return st.Ino, nil
+}
+
+// OpenProcess returns a pidfd for the process with the given PID and
+// identity, or `unix.ESRCH` if there is no such process.
+// If `identity` is 0, is matches any process with the given PID.
+func OpenProcess(pid int, identity uint64) (int, error) {
+	pidfd, err := unix.PidfdOpen(pid, 0)
+	if err == unix.EINVAL {
+		return -1, unix.ESRCH // pid is a thread, not a process.
+	}
+	if err != nil || identity == 0 {
+		return pidfd, err
+	}
+	got, err := pidfdIdentity(pidfd)
+	if err == nil && got != identity {
+		err = unix.ESRCH
+	}
+	if err != nil {
+		unix.Close(pidfd)
+		return -1, err
+	}
+	return pidfd, nil
+}
+
+// KillProcess sends SIGKILL to the process with the given PID and
+// ProcessIdentity, if it exists.
+// If `identity` is zero, the process with PID `pid` is killed regardless
+// of its identity.
+func KillProcess(pid int, identity uint64) error {
+	pidfd, err := OpenProcess(pid, identity)
+	if err == unix.ESRCH {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cannot open pidfd for process %d: %w", pid, err)
+	}
+	defer unix.Close(pidfd)
+	if err := unix.PidfdSendSignal(pidfd, unix.SIGKILL, nil, 0); err != nil && err != unix.ESRCH {
+		return fmt.Errorf("cannot kill process %d: %w", pid, err)
+	}
+	return nil
+}
+
+// WaitForNonChildExit waits for the process with the given PID and
+// `identity` to exit, up to `timeout`
+// If `identity` is zero, match processes on `pid` alone.
+// `pid` must not be a child of the current process.
+// Returns immediately if the process does not exist.
+func WaitForNonChildExit(pid int, identity uint64, timeout time.Duration) error {
+	if pid <= 0 {
+		return fmt.Errorf("invalid pid: %d", pid)
+	}
+	pidfd, err := OpenProcess(pid, identity)
+	if err == unix.ESRCH {
+		return nil // Already gone.
+	}
+	if err != nil {
+		return fmt.Errorf("cannot open pidfd for process %d: %w", pid, err)
+	}
+	defer unix.Close(pidfd)
+	deadline := time.Now().Add(timeout)
+	for {
+		timeoutMS := int(time.Until(deadline).Milliseconds())
+		if timeoutMS <= 0 {
+			return fmt.Errorf("process %d is still running after %v", pid, timeout)
+		}
+		pfds := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}
+		n, err := unix.Poll(pfds, timeoutMS)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("polling pidfd for process %d: %v", pid, err)
+		}
+		if n > 0 {
+			return nil // The pidfd becomes "readable" when the process exits.
+		}
+	}
+}
+
 // OpenDebugLogFile opens a log file using 'logPattern' as location. If 'logPattern'
 // ends with '/', it's used as a directory with default file name. See OpenLogFile
 // for more details about variable substitutions.
@@ -629,6 +894,14 @@ func OpenDebugLogFile(logPattern string, opts log.FileOpts) (*os.File, error) {
 		logPattern += "runsc.log.%TIMESTAMP%.%COMMAND%.txt"
 	}
 	return log.OpenFile(logPattern, os.O_WRONLY|os.O_CREATE|os.O_APPEND, opts)
+}
+
+// OpenTruncatedLogFile expands logPattern with opts, creates missing parent
+// directories, and opens a regular file for writing and truncation. It rejects
+// trailing symlinks and non-regular files to avoid overwriting unexpected
+// targets or blocking on special files.
+func OpenTruncatedLogFile(logPattern string, opts log.FileOpts) (*os.File, error) {
+	return log.OpenFileWith(logPattern, opts, OpenAndTruncateRegularFile)
 }
 
 // LogFileOpts implements log.FileOpts for runsc log files.
@@ -747,17 +1020,49 @@ func SafeSetupAndMount(src, dst, typ string, flags uint32, procPath string) erro
 		if err := os.MkdirAll(parent, 0777); err != nil {
 			return fmt.Errorf("mkdir(%q) failed: %v", parent, err)
 		}
-		// Create the destination file if it does not exist.
-		f, err := os.OpenFile(dst, unix.O_CREAT, 0777)
-		if err != nil {
-			return fmt.Errorf("open(%q) failed: %v", dst, err)
+		if err := CreateMountPointFile(dst); err != nil {
+			return err
 		}
-		f.Close()
 	}
 
 	// Do the mount.
 	if err := SafeMount(src, dst, typ, uintptr(flags), "", procPath); err != nil {
-		return fmt.Errorf("mount(%q, %q, %d) failed: %v", src, dst, flags, err)
+		return fmt.Errorf("mount(%q, %q, %d) failed: %w", src, dst, flags, err)
+	}
+	return nil
+}
+
+// CreateMountPointFile creates an empty regular file at dst for a file mount
+// point. It does nothing if dst already exists, including as a symlink or
+// another file type: the caller must verify dst before it mounts on it. It
+// never follows symlinks in any path component of dst.
+func CreateMountPointFile(dst string) error {
+	how := &unix.OpenHow{
+		// O_CREAT|O_EXCL refuses to follow a symlink at the final path component
+		// and returns EEXIST for any existing path without opening it.
+		// RESOLVE_NO_SYMLINKS also rejects symlinks in parent components.
+		Flags:   unix.O_RDONLY | unix.O_CREAT | unix.O_EXCL | unix.O_NOFOLLOW | unix.O_NOCTTY | unix.O_CLOEXEC,
+		Mode:    0644,
+		Resolve: unix.RESOLVE_NO_SYMLINKS,
+	}
+	var (
+		fd  int
+		err error
+	)
+	for {
+		fd, err = unix.Openat2(unix.AT_FDCWD, dst, how)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		if err == unix.EEXIST {
+			return nil
+		}
+		return fmt.Errorf("creating mount point %q: %w", dst, err)
+	}
+	if err := unix.Close(fd); err != nil {
+		return fmt.Errorf("closing mount point %q: %w", dst, err)
 	}
 	return nil
 }
@@ -775,12 +1080,26 @@ type ErrSymlinkMount struct {
 // normal case with a destination consisting of a known root (/proc/root) and
 // symlink-free path (from resolveSymlink).
 func SafeMount(src, dst, fstype string, flags uintptr, data, procPath string) error {
+	fd, safePath, err := OpenMountTarget(dst, procPath)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	mountErr := unix.Mount(src, safePath, fstype, flags, data)
+	if mountErr != nil {
+		return fmt.Errorf("mount(%q, %q, %q, %#x, %q) failed: %w", src, safePath, fstype, flags, data, mountErr)
+	}
+	return nil
+}
+
+// OpenMountTarget pins dst and verifies its path through procfs. The caller
+// owns the returned O_PATH FD and can mount through its procfs path.
+func OpenMountTarget(dst, procPath string) (int, string, error) {
 	// Open the destination.
 	fd, err := unix.Open(dst, unix.O_PATH|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return fmt.Errorf("failed to safely mount: Open(%s, _, _): %w", dst, err)
+		return -1, "", fmt.Errorf("failed to safely mount: Open(%s, _, _): %w", dst, err)
 	}
-	defer unix.Close(fd)
 
 	// Use /proc/self/fd/ to verify that we opened the intended destination. This
 	// guards against dst being a symlink, in which case we could accidentally
@@ -791,17 +1110,15 @@ func SafeMount(src, dst, fstype string, flags uintptr, data, procPath string) er
 	safePath := filepath.Join(procPath, "self/fd", strconv.Itoa(fd))
 	target, err := os.Readlink(safePath)
 	if err != nil {
-		return fmt.Errorf("failed to safely mount: Readlink(%s): %w", safePath, err)
+		unix.Close(fd)
+		return -1, "", fmt.Errorf("failed to safely mount: Readlink(%s): %w", safePath, err)
 	}
 	if dst != target {
-		return &ErrSymlinkMount{fmt.Errorf("failed to safely mount: expected to open %s, but found %s", dst, target)}
+		unix.Close(fd)
+		return -1, "", &ErrSymlinkMount{fmt.Errorf("failed to safely mount: expected to open %s, but found %s", dst, target)}
 	}
 
-	mountErr := unix.Mount(src, safePath, fstype, flags, data)
-	if mountErr != nil {
-		return fmt.Errorf("mount(%q, %q, %q, %#x, %q) failed: %w", src, safePath, fstype, flags, data, mountErr)
-	}
-	return nil
+	return fd, safePath, nil
 }
 
 // RetryEintr retries the function until an error different than EINTR is
@@ -813,15 +1130,6 @@ func RetryEintr(f func() (uintptr, uintptr, error)) (uintptr, uintptr, error) {
 			return r1, r2, err
 		}
 	}
-}
-
-// GetOOMScoreAdj reads the given process' oom_score_adj
-func GetOOMScoreAdj(pid int) (int, error) {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/oom_score_adj", pid))
-	if err != nil {
-		return 0, err
-	}
-	return strconv.Atoi(strings.TrimSpace(string(data)))
 }
 
 // EnvVar looks for a variable value in the env slice assuming the following
@@ -917,6 +1225,41 @@ func RootfsTarUpperPath(spec *specs.Spec) string {
 	return spec.Annotations[AnnotationRootfsUpperTar]
 }
 
+// ProductName returns the value of the AnnotationProductName annotation, or
+// "" if the spec doesn't set it.
+func ProductName(spec *specs.Spec) (string, error) {
+	if spec == nil {
+		return "", nil
+	}
+	name, ok := spec.Annotations[AnnotationProductName]
+	if !ok {
+		return "", nil
+	}
+	// Linux reports an SMBIOS string of only spaces as empty
+	// (dmi_string_nosave), and sysfs has no DMI directory without a product
+	// name, so such a value cannot be shown.
+	if strings.Trim(name, " ") == "" {
+		return "", fmt.Errorf("annotation %s must not be empty", AnnotationProductName)
+	}
+	// SMBIOS strings are NUL-terminated.
+	if strings.ContainsRune(name, 0) {
+		return "", fmt.Errorf("annotation %s must not contain a NUL byte", AnnotationProductName)
+	}
+	return name, nil
+}
+
+// IsProcFDPath returns true if the path is a numeric procfs/devfd magic link
+// (e.g. /proc/self/fd/3, /proc/thread-self/fd/4, /dev/fd/5).
+func IsProcFDPath(path string) bool {
+	for _, prefix := range []string{"/proc/self/fd/", "/proc/thread-self/fd/", "/dev/fd/"} {
+		if suffix, ok := strings.CutPrefix(path, prefix); ok {
+			_, err := strconv.ParseUint(suffix, 10, 31)
+			return err == nil
+		}
+	}
+	return false
+}
+
 // AnnotationToBool parses the annotation value as a bool. On failure, it logs a warning and
 // returns false.
 func AnnotationToBool(spec *specs.Spec, annotation string) bool {
@@ -963,11 +1306,11 @@ func Features() *features.Features {
 				},
 				Seccomp: &features.Seccomp{
 					Enabled:        boolPtr(true),
-					Actions:        seccomp.KnownActions(),
-					Operators:      seccomp.KnownOperators(),
-					Archs:          seccomp.KnownArchs(),
-					KnownFlags:     seccomp.KnownFlags(),
-					SupportedFlags: seccomp.SupportedFlags(),
+					Actions:        knownSeccompActions(),
+					Operators:      knownSeccompOperators(),
+					Archs:          knownSeccompArchs(),
+					KnownFlags:     knownSeccompFlags(),
+					SupportedFlags: supportedSeccompFlags(),
 				},
 				Apparmor: &features.Apparmor{
 					Enabled: boolPtr(false),
@@ -997,6 +1340,7 @@ func Features() *features.Features {
 		// LINT.IfChange
 		annotations["dev.gvisor.container-name-remap."] = ""
 		annotations[AnnotationRootfsUpperTar] = ""
+		annotations[AnnotationProductName] = ""
 		annotations["dev.gvisor.internal.seccomp."] = ""
 		annotations["dev.gvisor.internal.seccomp.cont"] = "RuntimeDefault"
 		annotations[AnnotationTPU] = ""

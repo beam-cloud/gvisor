@@ -35,6 +35,7 @@ go_library(
         ":events_go_proto",
         "//pkg/abi/linux",
         "//pkg/abi/linux/errno",
+        "//pkg/atomicbitops",
         "//pkg/context",
         "//pkg/errors/linuxerr",
         "//pkg/eventchannel",
@@ -82,7 +83,20 @@ go_library(
 go_test(
     name = "netstack_test",
     srcs = ["stack_test.go"],
-    deps = [":netstack"],
+    deps = [
+        ":netstack",
+        "//pkg/abi/linux",
+        "//pkg/context",
+        "//pkg/marshal/primitive",
+        "//pkg/sentry/socket/netlink/nlmsg",
+        "//pkg/syserr",
+        "//pkg/tcpip",
+        "//pkg/tcpip/link/channel",
+        "//pkg/tcpip/link/loopback",
+        "//pkg/tcpip/network/ipv4",
+        "//pkg/tcpip/network/ipv6",
+        "//pkg/tcpip/stack",
+    ],
 )
 
 proto_library(

@@ -20,11 +20,12 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net"
+	"net/netip"
 	"reflect"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -42,12 +43,12 @@ import (
 )
 
 var (
-	addr1 = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"))
-	addr2 = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02"))
+	addr1 = netip.MustParseAddr("a00::1")
+	addr2 = netip.MustParseAddr("a00::2")
 	// The least significant 3 bytes are the same as addr2 so both addr2 and
 	// addr3 will have the same solicited-node address.
-	addr3 = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x02"))
-	addr4 = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x03"))
+	addr3 = netip.MustParseAddr("a00::100:2")
+	addr4 = netip.MustParseAddr("a00::100:3")
 )
 
 const (
@@ -74,7 +75,7 @@ func (m *fakeMulticastEventDispatcher) OnUnexpectedInputInterface(context stack.
 
 // testReceiveICMP tests receiving an ICMP packet from src to dst. want is the
 // expected Neighbor Advertisement received count after receiving the packet.
-func testReceiveICMP(t *testing.T, s *stack.Stack, e *channel.Endpoint, src, dst tcpip.Address, want uint64) {
+func testReceiveICMP(t *testing.T, s *stack.Stack, e *channel.Endpoint, src, dst netip.Addr, want uint64) {
 	t.Helper()
 
 	// Receive ICMP packet.
@@ -111,7 +112,7 @@ func testReceiveICMP(t *testing.T, s *stack.Stack, e *channel.Endpoint, src, dst
 
 // testReceiveUDP tests receiving a UDP packet from src to dst. want is the
 // expected UDP received count after receiving the packet.
-func testReceiveUDP(t *testing.T, s *stack.Stack, e *channel.Endpoint, src, dst tcpip.Address, want uint64) {
+func testReceiveUDP(t *testing.T, s *stack.Stack, e *channel.Endpoint, src, dst netip.Addr, want uint64) {
 	t.Helper()
 
 	wq := waiter.Queue{}
@@ -255,7 +256,7 @@ func compareFragments(packets []*stack.PacketBuffer, sourcePacket *stack.PacketB
 func TestReceiveOnAllNodesMulticastAddr(t *testing.T) {
 	tests := []struct {
 		name string
-		rxf  func(t *testing.T, s *stack.Stack, e *channel.Endpoint, src, dst tcpip.Address, want uint64)
+		rxf  func(t *testing.T, s *stack.Stack, e *channel.Endpoint, src, dst netip.Addr, want uint64)
 	}{
 		{"ICMP", testReceiveICMP},
 		{"UDP", testReceiveUDP},
@@ -280,13 +281,65 @@ func TestReceiveOnAllNodesMulticastAddr(t *testing.T) {
 	}
 }
 
+func TestDropOtherHostPackets(t *testing.T) {
+	tests := []struct {
+		name    string
+		pktType tcpip.PacketType
+		want    uint64
+	}{
+		{name: "host", pktType: tcpip.PacketHost, want: 1},
+		{name: "other host", pktType: tcpip.PacketOtherHost, want: 0},
+		{name: "broadcast", pktType: tcpip.PacketBroadcast, want: 1},
+		{name: "multicast", pktType: tcpip.PacketMulticast, want: 1},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			c := newTestContext()
+			defer c.cleanup()
+			s := c.s
+
+			e := channel.New(10, header.IPv6MinimumMTU, linkAddr1)
+			defer e.Close()
+			if err := s.CreateNIC(1, e); err != nil {
+				t.Fatalf("CreateNIC(1, _): %s", err)
+			}
+			protocolAddr := tcpip.ProtocolAddress{
+				Protocol:          ProtocolNumber,
+				AddressWithPrefix: tcpip.FullPrefix(addr2),
+			}
+			if err := s.AddProtocolAddress(1, protocolAddr, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress(1, %+v, {}): %s", protocolAddr, err)
+			}
+
+			hdr := make([]byte, header.IPv6MinimumSize)
+			header.IPv6(hdr).Encode(&header.IPv6Fields{
+				TransportProtocol: udp.ProtocolNumber,
+				HopLimit:          64,
+				SrcAddr:           addr1,
+				DstAddr:           addr2,
+			})
+			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+				Payload: buffer.MakeWithData(hdr),
+			})
+			pkt.PktType = test.pktType
+			received := s.Stats().IP.PacketsReceived
+			before := received.Value()
+			e.InjectInbound(ProtocolNumber, pkt)
+			pkt.DecRef()
+			if got := received.Value() - before; got != test.want {
+				t.Errorf("got PacketsReceived delta = %d, want %d", got, test.want)
+			}
+		})
+	}
+}
+
 // TestReceiveOnSolicitedNodeAddr tests that IPv6 endpoints receive ICMP and UDP
 // packets destined to the IPv6 solicited-node address of an assigned IPv6
 // address.
 func TestReceiveOnSolicitedNodeAddr(t *testing.T) {
 	tests := []struct {
 		name string
-		rxf  func(t *testing.T, s *stack.Stack, e *channel.Endpoint, src, dst tcpip.Address, want uint64)
+		rxf  func(t *testing.T, s *stack.Stack, e *channel.Endpoint, src, dst netip.Addr, want uint64)
 	}{
 		{"ICMP", testReceiveICMP},
 		{"UDP", testReceiveUDP},
@@ -319,7 +372,7 @@ func TestReceiveOnSolicitedNodeAddr(t *testing.T) {
 
 			protocolAddr2 := tcpip.ProtocolAddress{
 				Protocol:          ProtocolNumber,
-				AddressWithPrefix: addr2.WithPrefix(),
+				AddressWithPrefix: tcpip.FullPrefix(addr2),
 			}
 			if err := s.AddProtocolAddress(nicID, protocolAddr2, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr2, err)
@@ -331,7 +384,7 @@ func TestReceiveOnSolicitedNodeAddr(t *testing.T) {
 
 			protocolAddr3 := tcpip.ProtocolAddress{
 				Protocol:          ProtocolNumber,
-				AddressWithPrefix: addr3.WithPrefix(),
+				AddressWithPrefix: tcpip.FullPrefix(addr3),
 			}
 			if err := s.AddProtocolAddress(nicID, protocolAddr3, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr3, err)
@@ -375,12 +428,12 @@ func TestAddIpv6Address(t *testing.T) {
 
 	tests := []struct {
 		name string
-		addr tcpip.Address
+		addr netip.Addr
 	}{
 		// This test is in response to b/140943433.
 		{
 			"Nil",
-			tcpip.Address{},
+			netip.Addr{},
 		},
 		{
 			"ValidUnicast",
@@ -404,7 +457,7 @@ func TestAddIpv6Address(t *testing.T) {
 
 			protocolAddr := tcpip.ProtocolAddress{
 				Protocol:          ProtocolNumber,
-				AddressWithPrefix: test.addr.WithPrefix(),
+				AddressWithPrefix: tcpip.FullPrefix(test.addr),
 			}
 			if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr, err)
@@ -412,8 +465,8 @@ func TestAddIpv6Address(t *testing.T) {
 
 			if addr, err := s.GetMainNICAddress(nicID, ProtocolNumber); err != nil {
 				t.Fatalf("stack.GetMainNICAddress(%d, %d): %s", nicID, ProtocolNumber, err)
-			} else if addr.Address != test.addr {
-				t.Fatalf("got stack.GetMainNICAddress(%d, %d) = %s, want = %s", nicID, ProtocolNumber, addr.Address, test.addr)
+			} else if addr.Addr() != test.addr {
+				t.Fatalf("got stack.GetMainNICAddress(%d, %d) = %s, want = %s", nicID, ProtocolNumber, addr.Addr(), test.addr)
 			}
 		})
 	}
@@ -423,6 +476,8 @@ func TestReceiveIPv6ExtHdrs(t *testing.T) {
 	tests := []struct {
 		name                    string
 		extHdr                  func(nextHdr uint8) ([]byte, uint8)
+		payloadLength           *uint16
+		padding                 int
 		shouldAccept            bool
 		countersToBeIncremented func(*tcpip.Stats) []*tcpip.StatCounter
 		// Should we expect an ICMP response and if so, with what contents?
@@ -437,6 +492,86 @@ func TestReceiveIPv6ExtHdrs(t *testing.T) {
 			extHdr:       func(nextHdr uint8) ([]byte, uint8) { return nil, nextHdr },
 			shouldAccept: true,
 			expectICMP:   false,
+		},
+		{
+			name: "padded hopbyhop with UDP",
+			extHdr: func(nextHdr uint8) ([]byte, uint8) {
+				return []byte{nextHdr, 0, 0, 0, 0, 0, 0, 0}, hopByHopExtHdrID
+			},
+			padding:      64,
+			shouldAccept: true,
+		},
+		{
+			name: "padded hopbyhop with unknown next header",
+			extHdr: func(uint8) ([]byte, uint8) {
+				return []byte{unknownHdrID, 0, 0, 0, 0, 0, 0, 0}, hopByHopExtHdrID
+			},
+			padding:    64,
+			expectICMP: true,
+			ICMPType:   header.ICMPv6ParamProblem,
+			ICMPCode:   header.ICMPv6UnknownHeader,
+			pointer:    header.IPv6FixedHeaderSize,
+		},
+		{
+			name: "hopbyhop extends past payload length",
+			extHdr: func(nextHdr uint8) ([]byte, uint8) {
+				return []byte{nextHdr, 0, 0, 0, 0, 0, 0, 0}, hopByHopExtHdrID
+			},
+			payloadLength: new(uint16(7)),
+			countersToBeIncremented: func(stats *tcpip.Stats) []*tcpip.StatCounter {
+				return []*tcpip.StatCounter{stats.IP.MalformedPacketsReceived}
+			},
+		},
+		{
+			name: "truncated payload after hopbyhop",
+			extHdr: func(nextHdr uint8) ([]byte, uint8) {
+				return []byte{nextHdr, 0, 0, 0, 0, 0, 0, 0}, hopByHopExtHdrID
+			},
+			payloadLength: new(uint16(25)),
+			countersToBeIncremented: func(stats *tcpip.Stats) []*tcpip.StatCounter {
+				return []*tcpip.StatCounter{stats.IP.MalformedPacketsReceived}
+			},
+		},
+		{
+			name: "padded no next header",
+			extHdr: func(uint8) ([]byte, uint8) {
+				return nil, noNextHdrID
+			},
+			payloadLength: new(uint16(2)),
+			padding:       64,
+		},
+		{
+			name: "zero payload with no next header",
+			extHdr: func(uint8) ([]byte, uint8) {
+				return nil, noNextHdrID
+			},
+			payloadLength: new(uint16(0)),
+			padding:       64,
+		},
+		{
+			name: "unsupported jumbogram",
+			extHdr: func(nextHdr uint8) ([]byte, uint8) {
+				return []byte{nextHdr, 0, 0xc2, 4, 0, 1, 0, 0}, hopByHopExtHdrID
+			},
+			payloadLength: new(uint16(0)),
+			expectICMP:    true,
+			ICMPType:      header.ICMPv6ParamProblem,
+			ICMPCode:      header.ICMPv6ErroneousHeader,
+			pointer:       header.IPv6PayloadLenOffset,
+			countersToBeIncremented: func(stats *tcpip.Stats) []*tcpip.StatCounter {
+				return []*tcpip.StatCounter{stats.IP.MalformedPacketsReceived}
+			},
+		},
+		{
+			name: "zero payload with hopbyhop multicast",
+			extHdr: func(nextHdr uint8) ([]byte, uint8) {
+				return []byte{nextHdr, 0, 0, 0, 0, 0, 0, 0}, hopByHopExtHdrID
+			},
+			payloadLength: new(uint16(0)),
+			multicast:     true,
+			countersToBeIncremented: func(stats *tcpip.Stats) []*tcpip.StatCounter {
+				return []*tcpip.StatCounter{stats.IP.MalformedPacketsReceived}
+			},
 		},
 		{
 			name: "hopbyhop with router alert option",
@@ -933,7 +1068,7 @@ func TestReceiveIPv6ExtHdrs(t *testing.T) {
 			}
 			protocolAddr := tcpip.ProtocolAddress{
 				Protocol:          ProtocolNumber,
-				AddressWithPrefix: addr2.WithPrefix(),
+				AddressWithPrefix: tcpip.FullPrefix(addr2),
 			}
 			if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr, err)
@@ -978,7 +1113,7 @@ func TestReceiveIPv6ExtHdrs(t *testing.T) {
 			})
 			copy(u.Payload(), udpPayload)
 
-			dstAddr := tcpip.Address(addr2)
+			dstAddr := netip.Addr(addr2)
 			if test.multicast {
 				dstAddr = header.IPv6AllNodesMulticastAddress
 			}
@@ -993,6 +1128,9 @@ func TestReceiveIPv6ExtHdrs(t *testing.T) {
 
 			// Serialize IPv6 fixed header.
 			payloadLength := hdr.UsedLength()
+			if test.payloadLength != nil {
+				payloadLength = int(*test.payloadLength)
+			}
 			ip := header.IPv6(hdr.Prepend(header.IPv6MinimumSize))
 			ip.Encode(&header.IPv6Fields{
 				PayloadLength: uint16(payloadLength),
@@ -1017,10 +1155,16 @@ func TestReceiveIPv6ExtHdrs(t *testing.T) {
 				}
 			}
 
-			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
-				Payload: buffer.MakeWithData(hdr.View()),
-			})
+			payload := buffer.MakeWithData(hdr.View())
+			if test.padding != 0 {
+				payload.Append(buffer.NewViewSize(test.padding))
+			}
+			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: payload})
 			e.InjectInbound(ProtocolNumber, pkt)
+			wantPacketSize := min(hdr.UsedLength()+test.padding, header.IPv6MinimumSize+payloadLength)
+			if got := pkt.Size(); got != wantPacketSize {
+				t.Errorf("parsed packet size = %d, want %d", got, wantPacketSize)
+			}
 			pkt.DecRef()
 			for i := range counters {
 				if got := counters[i].Value(); got != 1 {
@@ -1053,7 +1197,7 @@ func TestReceiveIPv6ExtHdrs(t *testing.T) {
 				v := p.ToView()
 				defer v.Release()
 				pkt := v.AsSlice()
-				if got, want := len(pkt), header.IPv6FixedHeaderSize+header.ICMPv6MinimumSize+hdr.UsedLength(); got != want {
+				if got, want := len(pkt), header.IPv6FixedHeaderSize+header.ICMPv6MinimumSize+wantPacketSize; got != want {
 					t.Fatalf("got an ICMP packet of size = %d, want = %d", got, want)
 				}
 
@@ -1070,7 +1214,7 @@ func TestReceiveIPv6ExtHdrs(t *testing.T) {
 				if got, want := icm.TypeSpecific(), test.pointer; got != want {
 					t.Errorf("unexpected ICMPv6 pointer, got = %d, want = %d\n", got, want)
 				}
-				if diff := cmp.Diff([]byte(hdr.View()), originalPacket); diff != "" {
+				if diff := cmp.Diff([]byte(hdr.View())[:wantPacketSize], originalPacket); diff != "" {
 					t.Errorf("ICMPv6 payload mismatch (-want +got):\n%s", diff)
 				}
 				return
@@ -1088,7 +1232,7 @@ func TestReceiveIPv6ExtHdrs(t *testing.T) {
 			if diff := cmp.Diff(tcpip.ReadResult{
 				Count: len(udpPayload),
 				Total: len(udpPayload),
-			}, result, checker.IgnoreCmpPath("ControlMessages")); diff != "" {
+			}, result, checker.IgnoreCmpPath("ControlMessages"), cmpopts.EquateComparable(netip.Addr{})); diff != "" {
 				t.Errorf("Read: unexpected result (-want +got):\n%s", diff)
 			}
 			if diff := cmp.Diff(udpPayload, buf.Bytes()); diff != "" {
@@ -1106,13 +1250,13 @@ func TestReceiveIPv6ExtHdrs(t *testing.T) {
 
 // fragmentData holds the IPv6 payload for a fragmented IPv6 packet.
 type fragmentData struct {
-	srcAddr tcpip.Address
-	dstAddr tcpip.Address
+	srcAddr netip.Addr
+	dstAddr netip.Addr
 	nextHdr uint8
 	data    []byte
 }
 
-func udpGen(payload []byte, multiplier uint8, src, dst tcpip.Address) []byte {
+func udpGen(payload []byte, multiplier uint8, src, dst netip.Addr) []byte {
 	payloadLen := len(payload)
 	for i := 0; i < payloadLen; i++ {
 		payload[i] = uint8(i) * multiplier
@@ -1870,7 +2014,7 @@ func TestReceiveIPv6Fragments(t *testing.T) {
 			}
 			protocolAddr := tcpip.ProtocolAddress{
 				Protocol:          ProtocolNumber,
-				AddressWithPrefix: addr2.WithPrefix(),
+				AddressWithPrefix: tcpip.FullPrefix(addr2),
 			}
 			if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr, err)
@@ -2000,7 +2144,7 @@ func TestConcurrentFragmentWrites(t *testing.T) {
 	}
 	protocolAddr := tcpip.ProtocolAddress{
 		Protocol:          ProtocolNumber,
-		AddressWithPrefix: addr2.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(addr2),
 	}
 	if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr, err)
@@ -2067,8 +2211,8 @@ func TestInvalidIPv6Fragments(t *testing.T) {
 	)
 
 	var (
-		addr1 = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"))
-		addr2 = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02"))
+		addr1 = netip.MustParseAddr("a00::1")
+		addr2 = netip.MustParseAddr("a00::2")
 	)
 
 	type fragmentData struct {
@@ -2154,7 +2298,7 @@ func TestInvalidIPv6Fragments(t *testing.T) {
 			}
 			protocolAddr := tcpip.ProtocolAddress{
 				Protocol:          ProtocolNumber,
-				AddressWithPrefix: addr2.WithPrefix(),
+				AddressWithPrefix: tcpip.FullPrefix(addr2),
 			}
 			if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr, err)
@@ -2233,8 +2377,8 @@ func TestFragmentReassemblyTimeout(t *testing.T) {
 		data      = "TEST_FRAGMENT_REASSEMBLY_TIMEOUT"
 	)
 	var (
-		addr1 = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"))
-		addr2 = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02"))
+		addr1 = netip.MustParseAddr("a00::1")
+		addr2 = netip.MustParseAddr("a00::2")
 	)
 
 	type fragmentData struct {
@@ -2413,7 +2557,7 @@ func TestFragmentReassemblyTimeout(t *testing.T) {
 			}
 			protocolAddr := tcpip.ProtocolAddress{
 				Protocol:          ProtocolNumber,
-				AddressWithPrefix: addr2.WithPrefix(),
+				AddressWithPrefix: tcpip.FullPrefix(addr2),
 			}
 			if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr, err)
@@ -2632,22 +2776,18 @@ func buildRoute(t *testing.T, c testContext, ep stack.LinkEndpoint) *stack.Route
 		t.Fatalf("CreateNIC(1, _) failed: %s", err)
 	}
 	var (
-		src = tcpip.AddrFromSlice([]byte("\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"))
-		dst = tcpip.AddrFromSlice([]byte("\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02"))
+		src = netip.MustParseAddr("fc00::1")
+		dst = netip.MustParseAddr("fc00::2")
 	)
 	protocolAddr := tcpip.ProtocolAddress{
 		Protocol:          ProtocolNumber,
-		AddressWithPrefix: src.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(src),
 	}
 	if err := s.AddProtocolAddress(1, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", 1, protocolAddr, err)
 	}
 	{
-		mask := tcpip.MaskFrom("\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff")
-		subnet, err := tcpip.NewSubnet(dst, mask)
-		if err != nil {
-			t.Fatalf("NewSubnet(%s, %s) failed: %v", dst, mask, err)
-		}
+		subnet := tcpip.FullPrefix(dst)
 		s.SetRouteTable([]tcpip.Route{{
 			Destination: subnet,
 			NIC:         1,
@@ -2680,6 +2820,7 @@ func (lm *limitedMatcher) Match(stack.Hook, *stack.PacketBuffer, string, string)
 	return false, false
 }
 
+// +checklocksread:proto.mu.RWMutex
 func knownNICIDs(proto *protocol) []tcpip.NICID {
 	var nicIDs []tcpip.NICID
 
@@ -2709,6 +2850,20 @@ func TestClearEndpointFromProtocolOnClose(t *testing.T) {
 	}
 	if foundEP != ep {
 		t.Fatalf("found an incorrect endpoint mapped to nic id %d", nic.ID())
+	}
+
+	proto.forgetEndpoint(nic.ID())
+	ep.Restore()
+
+	proto.mu.Lock()
+	foundEPAfterRestore, hasEndpointAfterRestore := proto.mu.eps[nic.ID()]
+	nicIDs = knownNICIDs(proto)
+	proto.mu.Unlock()
+	if !hasEndpointAfterRestore {
+		t.Fatalf("expected Restore to re-register nic id %d in the protocol's known nic ids (%v)", nic.ID(), nicIDs)
+	}
+	if foundEPAfterRestore != ep {
+		t.Fatalf("found an incorrect endpoint mapped to nic id %d after Restore", nic.ID())
 	}
 
 	ep.Close()
@@ -2937,23 +3092,17 @@ const (
 )
 
 var (
-	incomingIPv6Addr = tcpip.AddressWithPrefix{
-		Address:   tcpip.AddrFromSlice(net.ParseIP("10::1").To16()),
-		PrefixLen: 64,
-	}
-	outgoingIPv6Addr = tcpip.AddressWithPrefix{
-		Address:   tcpip.AddrFromSlice(net.ParseIP("11::1").To16()),
-		PrefixLen: 64,
-	}
-	multicastIPv6Addr = tcpip.AddressWithPrefix{
-		Address:   tcpip.AddrFromSlice(net.ParseIP("ff00::").To16()),
-		PrefixLen: 64,
-	}
-	remoteIPv6Addr1        = tcpip.AddrFromSlice(net.ParseIP("10::2").To16())
-	remoteIPv6Addr2        = tcpip.AddrFromSlice(net.ParseIP("11::2").To16())
-	unreachableIPv6Addr    = tcpip.AddrFromSlice(net.ParseIP("12::2").To16())
-	linkLocalIPv6Addr      = tcpip.AddrFromSlice(net.ParseIP("fe80::").To16())
-	defaultEndpointConfigs = map[tcpip.NICID]tcpip.AddressWithPrefix{
+	incomingIPv6Addr = netip.PrefixFrom(netip.MustParseAddr("10::1"), 64)
+
+	outgoingIPv6Addr = netip.PrefixFrom(netip.MustParseAddr("11::1"), 64)
+
+	multicastIPv6Addr = netip.PrefixFrom(netip.MustParseAddr("ff00::"), 64)
+
+	remoteIPv6Addr1        = netip.MustParseAddr("10::2")
+	remoteIPv6Addr2        = netip.MustParseAddr("11::2")
+	unreachableIPv6Addr    = netip.MustParseAddr("12::2")
+	linkLocalIPv6Addr      = netip.MustParseAddr("fe80::")
+	defaultEndpointConfigs = map[tcpip.NICID]netip.Prefix{
 		incomingNICID: incomingIPv6Addr,
 		outgoingNICID: outgoingIPv6Addr,
 	}
@@ -2965,8 +3114,8 @@ func TestForwarding(t *testing.T) {
 		extHdr                               func(nextHdr uint8) ([]byte, uint8, checker.NetworkChecker)
 		TTL                                  uint8
 		payloadLength                        int
-		srcAddr                              tcpip.Address
-		dstAddr                              tcpip.Address
+		srcAddr                              netip.Addr
+		dstAddr                              netip.Addr
 		closeOutgoingEndpoint                bool
 		expectedPacketUnrouteableErrors      uint64
 		expectedInitializingSourceErrors     uint64
@@ -3227,15 +3376,15 @@ func TestForwarding(t *testing.T) {
 
 			s.SetRouteTable([]tcpip.Route{
 				{
-					Destination: incomingIPv6Addr.Subnet(),
+					Destination: incomingIPv6Addr.Masked(),
 					NIC:         incomingNICID,
 				},
 				{
-					Destination: outgoingIPv6Addr.Subnet(),
+					Destination: outgoingIPv6Addr.Masked(),
 					NIC:         outgoingNICID,
 				},
 				{
-					Destination: multicastIPv6Addr.Subnet(),
+					Destination: multicastIPv6Addr.Masked(),
 					NIC:         outgoingNICID,
 				},
 			})
@@ -3325,7 +3474,7 @@ func TestForwarding(t *testing.T) {
 				payload := stack.PayloadSince(reply.NetworkHeader())
 				defer payload.Release()
 				checker.IPv6(t, payload,
-					checker.SrcAddr(incomingIPv6Addr.Address),
+					checker.SrcAddr(incomingIPv6Addr.Addr()),
 					checker.DstAddr(test.srcAddr),
 					checker.TTL(DefaultTTL),
 					checker.ICMPv6(
@@ -3568,14 +3717,14 @@ func TestMulticastForwarding(t *testing.T) {
 			})
 
 			srcAddr := remoteIPv6Addr1
-			dstAddr := multicastIPv6Addr.Address
+			dstAddr := multicastIPv6Addr.Addr()
 
 			outgoingInterfaces := []stack.MulticastRouteOutgoingInterface{
 				{ID: outgoingNICID, MinTTL: multicastRouteMinTTL},
 			}
 			addresses := stack.UnicastSourceAndMulticastDestination{
 				Source:      srcAddr,
-				Destination: multicastIPv6Addr.Address,
+				Destination: multicastIPv6Addr.Addr(),
 			}
 
 			route := stack.MulticastRoute{
@@ -3664,7 +3813,7 @@ func TestMulticastForwarding(t *testing.T) {
 				payload := stack.PayloadSince(reply.NetworkHeader())
 				defer payload.Release()
 				checker.IPv6(t, payload,
-					checker.SrcAddr(incomingIPv6Addr.Address),
+					checker.SrcAddr(incomingIPv6Addr.Addr()),
 					checker.DstAddr(srcAddr),
 					checker.TTL(DefaultTTL),
 					checker.ICMPv6(
@@ -3755,18 +3904,12 @@ func TestMultiCounterStatsInitialization(t *testing.T) {
 func TestIcmpRateLimit(t *testing.T) {
 	var (
 		host1IPv6Addr = tcpip.ProtocolAddress{
-			Protocol: ProtocolNumber,
-			AddressWithPrefix: tcpip.AddressWithPrefix{
-				Address:   tcpip.AddrFromSlice(net.ParseIP("10::1").To16()),
-				PrefixLen: 64,
-			},
+			Protocol:          ProtocolNumber,
+			AddressWithPrefix: netip.PrefixFrom(netip.MustParseAddr("10::1"), 64),
 		}
 		host2IPv6Addr = tcpip.ProtocolAddress{
-			Protocol: ProtocolNumber,
-			AddressWithPrefix: tcpip.AddressWithPrefix{
-				Address:   tcpip.AddrFromSlice(net.ParseIP("10::2").To16()),
-				PrefixLen: 64,
-			},
+			Protocol:          ProtocolNumber,
+			AddressWithPrefix: netip.PrefixFrom(netip.MustParseAddr("10::2"), 64),
 		}
 	)
 	const icmpBurst = 5
@@ -3787,7 +3930,7 @@ func TestIcmpRateLimit(t *testing.T) {
 	}
 	s.SetRouteTable([]tcpip.Route{
 		{
-			Destination: host1IPv6Addr.AddressWithPrefix.Subnet(),
+			Destination: host1IPv6Addr.AddressWithPrefix.Masked(),
 			NIC:         nicID,
 		},
 	})
@@ -3809,8 +3952,8 @@ func TestIcmpRateLimit(t *testing.T) {
 				icmpH.SetChecksum(0)
 				icmpH.SetChecksum(header.ICMPv6Checksum(header.ICMPv6ChecksumParams{
 					Header: icmpH,
-					Src:    host2IPv6Addr.AddressWithPrefix.Address,
-					Dst:    host1IPv6Addr.AddressWithPrefix.Address,
+					Src:    host2IPv6Addr.AddressWithPrefix.Addr(),
+					Dst:    host1IPv6Addr.AddressWithPrefix.Addr(),
 				}))
 				payloadLength := hdr.UsedLength()
 				ip := header.IPv6(hdr.Prepend(header.IPv6MinimumSize))
@@ -3818,8 +3961,8 @@ func TestIcmpRateLimit(t *testing.T) {
 					PayloadLength:     uint16(payloadLength),
 					TransportProtocol: header.ICMPv6ProtocolNumber,
 					HopLimit:          1,
-					SrcAddr:           host2IPv6Addr.AddressWithPrefix.Address,
-					DstAddr:           host1IPv6Addr.AddressWithPrefix.Address,
+					SrcAddr:           host2IPv6Addr.AddressWithPrefix.Addr(),
+					DstAddr:           host1IPv6Addr.AddressWithPrefix.Addr(),
 				})
 				return hdr.View()
 			},
@@ -3835,8 +3978,8 @@ func TestIcmpRateLimit(t *testing.T) {
 				payload := stack.PayloadSince(p.NetworkHeader())
 				defer payload.Release()
 				checker.IPv6(t, payload,
-					checker.SrcAddr(host1IPv6Addr.AddressWithPrefix.Address),
-					checker.DstAddr(host2IPv6Addr.AddressWithPrefix.Address),
+					checker.SrcAddr(host1IPv6Addr.AddressWithPrefix.Addr()),
+					checker.DstAddr(host2IPv6Addr.AddressWithPrefix.Addr()),
 					checker.ICMPv6(
 						checker.ICMPv6Type(header.ICMPv6EchoReply),
 					))
@@ -3855,7 +3998,7 @@ func TestIcmpRateLimit(t *testing.T) {
 				})
 
 				// Calculate the UDP checksum and set it.
-				sum := header.PseudoHeaderChecksum(udp.ProtocolNumber, host2IPv6Addr.AddressWithPrefix.Address, host1IPv6Addr.AddressWithPrefix.Address, header.UDPMinimumSize)
+				sum := header.PseudoHeaderChecksum(udp.ProtocolNumber, host2IPv6Addr.AddressWithPrefix.Addr(), host1IPv6Addr.AddressWithPrefix.Addr(), header.UDPMinimumSize)
 				sum = checksum.Checksum(nil, sum)
 				udpH.SetChecksum(^udpH.CalculateChecksum(sum))
 
@@ -3865,8 +4008,8 @@ func TestIcmpRateLimit(t *testing.T) {
 					PayloadLength:     uint16(payloadLength),
 					TransportProtocol: header.UDPProtocolNumber,
 					HopLimit:          1,
-					SrcAddr:           host2IPv6Addr.AddressWithPrefix.Address,
-					DstAddr:           host1IPv6Addr.AddressWithPrefix.Address,
+					SrcAddr:           host2IPv6Addr.AddressWithPrefix.Addr(),
+					DstAddr:           host1IPv6Addr.AddressWithPrefix.Addr(),
 				})
 				return hdr.View()
 			},
@@ -3885,8 +4028,8 @@ func TestIcmpRateLimit(t *testing.T) {
 				payload := stack.PayloadSince(p.NetworkHeader())
 				defer payload.Release()
 				checker.IPv6(t, payload,
-					checker.SrcAddr(host1IPv6Addr.AddressWithPrefix.Address),
-					checker.DstAddr(host2IPv6Addr.AddressWithPrefix.Address),
+					checker.SrcAddr(host1IPv6Addr.AddressWithPrefix.Addr()),
+					checker.DstAddr(host2IPv6Addr.AddressWithPrefix.Addr()),
 					checker.ICMPv6(
 						checker.ICMPv6Type(header.ICMPv6DstUnreachable),
 					))
@@ -3916,8 +4059,8 @@ func TestRejectMartianMappedPackets(t *testing.T) {
 		wantSrcReceived uint64
 		wantDstReceived uint64
 		wantDelivered   uint64
-		srcAddr         tcpip.Address
-		dstAddr         tcpip.Address
+		srcAddr         netip.Addr
+		dstAddr         netip.Addr
 	}{
 		{
 			name:            "bad source",
@@ -3968,7 +4111,7 @@ func TestRejectMartianMappedPackets(t *testing.T) {
 
 			protocolAddr := tcpip.ProtocolAddress{
 				Protocol:          ProtocolNumber,
-				AddressWithPrefix: addr2.WithPrefix(),
+				AddressWithPrefix: tcpip.FullPrefix(addr2),
 			}
 			if err := stk.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr, err)
@@ -4013,7 +4156,7 @@ func TestRejectMartianMappedPackets(t *testing.T) {
 	}
 }
 
-func newTCPPacket6(t *testing.T, srcAddr, dstAddr tcpip.Address, hopLimit uint8, tcpChecksum uint16) *stack.PacketBuffer {
+func newTCPPacket6(t *testing.T, srcAddr, dstAddr netip.Addr, hopLimit uint8, tcpChecksum uint16) *stack.PacketBuffer {
 	t.Helper()
 	ipHeaderLength := header.IPv6MinimumSize
 	tcpHeaderLength := header.TCPMinimumSize
@@ -4077,11 +4220,11 @@ func TestForwardingTCPChecksum(t *testing.T) {
 
 	s.SetRouteTable([]tcpip.Route{
 		{
-			Destination: incomingIPv6Addr.Subnet(),
+			Destination: incomingIPv6Addr.Masked(),
 			NIC:         incomingNICID,
 		},
 		{
-			Destination: outgoingIPv6Addr.Subnet(),
+			Destination: outgoingIPv6Addr.Masked(),
 			NIC:         outgoingNICID,
 		},
 	})
@@ -4118,5 +4261,418 @@ func TestForwardingTCPChecksum(t *testing.T) {
 	payloadCsum := checksum.Checksum(tcpHeader.Payload(), 0)
 	if !tcpHeader.IsChecksumValid(src, dst, payloadCsum, payloadLength) {
 		t.Errorf("expected valid TCP checksum, but got invalid")
+	}
+}
+
+func TestRecalculateChecksum(t *testing.T) {
+	src := testutil.MustParse6("2001:db8::1")
+	dst := testutil.MustParse6("2001:db8::2")
+
+	// Expected checksums below are precomputed using a Python scapy lib.
+	tests := []struct {
+		name         string
+		pkt          *stack.PacketBuffer
+		wantChecksum uint16
+		wantErr      bool
+	}{
+		{
+			name: "UDP Zero Checksum (RFC 768 / RFC 8200 maps 0 to 0xFFFF)",
+			pkt: func() *stack.PacketBuffer {
+				payload := []byte{0x89, 0x65}
+				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+					ReserveHeaderBytes: header.IPv6MinimumSize + header.UDPMinimumSize,
+					Payload:            buffer.MakeWithView(buffer.NewViewWithData(payload)),
+				})
+				pkt.TransportProtocolNumber = header.UDPProtocolNumber
+
+				transportHdr := pkt.TransportHeader().Push(header.UDPMinimumSize)
+				header.UDP(transportHdr).Encode(&header.UDPFields{
+					SrcPort: 1234,
+					DstPort: 5678,
+					Length:  uint16(header.UDPMinimumSize + len(payload)),
+				})
+
+				ipHeader := header.IPv6(pkt.NetworkHeader().Push(header.IPv6MinimumSize))
+				ipHeader.Encode(&header.IPv6Fields{
+					PayloadLength:     uint16(header.UDPMinimumSize + len(payload)),
+					TransportProtocol: header.UDPProtocolNumber,
+					HopLimit:          64,
+					SrcAddr:           src,
+					DstAddr:           dst,
+				})
+				return pkt
+			}(),
+			wantChecksum: 0xFFFF,
+		},
+		{
+			name: "UDP Non Zero Checksum",
+			pkt: func() *stack.PacketBuffer {
+				payload := []byte{0x11, 0x22}
+				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+					ReserveHeaderBytes: header.IPv6MinimumSize + header.UDPMinimumSize,
+					Payload:            buffer.MakeWithView(buffer.NewViewWithData(payload)),
+				})
+				pkt.TransportProtocolNumber = header.UDPProtocolNumber
+
+				transportHdr := pkt.TransportHeader().Push(header.UDPMinimumSize)
+				header.UDP(transportHdr).Encode(&header.UDPFields{
+					SrcPort: 1234,
+					DstPort: 5678,
+					Length:  uint16(header.UDPMinimumSize + len(payload)),
+				})
+
+				ipHeader := header.IPv6(pkt.NetworkHeader().Push(header.IPv6MinimumSize))
+				ipHeader.Encode(&header.IPv6Fields{
+					PayloadLength:     uint16(header.UDPMinimumSize + len(payload)),
+					TransportProtocol: header.UDPProtocolNumber,
+					HopLimit:          64,
+					SrcAddr:           src,
+					DstAddr:           dst,
+				})
+				return pkt
+			}(),
+			wantChecksum: 0x7843,
+		},
+		{
+			name: "TCP",
+			pkt: func() *stack.PacketBuffer {
+				payload := []byte{0x11, 0x22}
+				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+					ReserveHeaderBytes: header.IPv6MinimumSize + header.TCPMinimumSize,
+					Payload:            buffer.MakeWithView(buffer.NewViewWithData(payload)),
+				})
+				pkt.TransportProtocolNumber = header.TCPProtocolNumber
+
+				transportHdr := pkt.TransportHeader().Push(header.TCPMinimumSize)
+				header.TCP(transportHdr).Encode(&header.TCPFields{
+					SrcPort:    1234,
+					DstPort:    5678,
+					SeqNum:     1,
+					AckNum:     1,
+					DataOffset: uint8(header.TCPMinimumSize),
+				})
+
+				ipHeader := header.IPv6(pkt.NetworkHeader().Push(header.IPv6MinimumSize))
+				ipHeader.Encode(&header.IPv6Fields{
+					PayloadLength:     uint16(header.TCPMinimumSize + len(payload)),
+					TransportProtocol: header.TCPProtocolNumber,
+					HopLimit:          64,
+					SrcAddr:           src,
+					DstAddr:           dst,
+				})
+				return pkt
+			}(),
+			wantChecksum: 0x284a,
+		},
+		{
+			name: "TCP with IPv6 Extension Headers (Hop-by-Hop)",
+			pkt: func() *stack.PacketBuffer {
+				payload := []byte{0x11, 0x22}
+				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+					ReserveHeaderBytes: header.IPv6MinimumSize + 8 + header.TCPMinimumSize,
+					Payload:            buffer.MakeWithView(buffer.NewViewWithData(payload)),
+				})
+				pkt.TransportProtocolNumber = header.TCPProtocolNumber
+
+				transportHdr := pkt.TransportHeader().Push(header.TCPMinimumSize)
+				header.TCP(transportHdr).Encode(&header.TCPFields{
+					SrcPort:    1234,
+					DstPort:    5678,
+					SeqNum:     1,
+					AckNum:     1,
+					DataOffset: uint8(header.TCPMinimumSize),
+				})
+
+				// Push IPv6 base header and 8-byte Hop-by-Hop extension header into NetworkHeader.
+				netHdr := pkt.NetworkHeader().Push(header.IPv6MinimumSize + 8)
+				ipHeader := header.IPv6(netHdr[:header.IPv6MinimumSize])
+				ipHeader.Encode(&header.IPv6Fields{
+					// Total IPv6 payload includes extension header (8 bytes) + TCP header + data.
+					PayloadLength:     uint16(8 + header.TCPMinimumSize + len(payload)),
+					TransportProtocol: tcpip.TransportProtocolNumber(header.IPv6HopByHopOptionsExtHdrIdentifier),
+					HopLimit:          64,
+					SrcAddr:           src,
+					DstAddr:           dst,
+				})
+				copy(netHdr[header.IPv6MinimumSize:], []byte{
+					uint8(header.TCPProtocolNumber), // Next header
+					0,                               // Hdr Ext Len (0 means 8 bytes total)
+					1, 4, 0, 0, 0, 0,                // PadN option
+				})
+				return pkt
+			}(),
+			wantChecksum: 0x284a,
+		},
+		{
+			name: "UDP with IPv6 Extension Headers (Destination Options)",
+			pkt: func() *stack.PacketBuffer {
+				payload := []byte{0x11, 0x22}
+				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+					ReserveHeaderBytes: header.IPv6MinimumSize + 8 + header.UDPMinimumSize,
+					Payload:            buffer.MakeWithView(buffer.NewViewWithData(payload)),
+				})
+				pkt.TransportProtocolNumber = header.UDPProtocolNumber
+
+				transportHdr := pkt.TransportHeader().Push(header.UDPMinimumSize)
+				header.UDP(transportHdr).Encode(&header.UDPFields{
+					SrcPort: 1234,
+					DstPort: 5678,
+					Length:  uint16(header.UDPMinimumSize + len(payload)),
+				})
+
+				// Push IPv6 base header and 8-byte Destination Options extension header into NetworkHeader.
+				netHdr := pkt.NetworkHeader().Push(header.IPv6MinimumSize + 8)
+				ipHeader := header.IPv6(netHdr[:header.IPv6MinimumSize])
+				ipHeader.Encode(&header.IPv6Fields{
+					// Total IPv6 payload includes extension header (8 bytes) + UDP header + data.
+					PayloadLength:     uint16(8 + header.UDPMinimumSize + len(payload)),
+					TransportProtocol: tcpip.TransportProtocolNumber(header.IPv6DestinationOptionsExtHdrIdentifier),
+					HopLimit:          64,
+					SrcAddr:           src,
+					DstAddr:           dst,
+				})
+				copy(netHdr[header.IPv6MinimumSize:], []byte{
+					uint8(header.UDPProtocolNumber), // Next header
+					0,                               // Hdr Ext Len (0 means 8 bytes total)
+					1, 4, 0, 0, 0, 0,                // PadN option
+				})
+				return pkt
+			}(),
+			wantChecksum: 0x7843,
+		},
+		{
+			name: "Invalid UDP packet (transport header too short)",
+			pkt: func() *stack.PacketBuffer {
+				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+					ReserveHeaderBytes: header.IPv6MinimumSize + 4,
+					Payload:            buffer.MakeWithView(buffer.NewViewSize(0)),
+				})
+				pkt.TransportProtocolNumber = header.UDPProtocolNumber
+
+				// Insufficient transport header size (< header.UDPMinimumSize).
+				pkt.TransportHeader().Push(4)
+
+				ipHeader := header.IPv6(pkt.NetworkHeader().Push(header.IPv6MinimumSize))
+				ipHeader.Encode(&header.IPv6Fields{
+					PayloadLength:     4,
+					TransportProtocol: header.UDPProtocolNumber,
+					HopLimit:          64,
+					SrcAddr:           src,
+					DstAddr:           dst,
+				})
+				return pkt
+			}(),
+			wantErr: true,
+		},
+		{
+			name: "Invalid TCP packet (transport header too short)",
+			pkt: func() *stack.PacketBuffer {
+				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+					ReserveHeaderBytes: header.IPv6MinimumSize + 10,
+					Payload:            buffer.MakeWithView(buffer.NewViewSize(0)),
+				})
+				pkt.TransportProtocolNumber = header.TCPProtocolNumber
+
+				// Insufficient transport header size (< header.TCPMinimumSize).
+				pkt.TransportHeader().Push(10)
+
+				ipHeader := header.IPv6(pkt.NetworkHeader().Push(header.IPv6MinimumSize))
+				ipHeader.Encode(&header.IPv6Fields{
+					PayloadLength:     10,
+					TransportProtocol: header.TCPProtocolNumber,
+					HopLimit:          64,
+					SrcAddr:           src,
+					DstAddr:           dst,
+				})
+				return pkt
+			}(),
+			wantErr: true,
+		},
+		{
+			name: "Invalid ICMPv6 packet (transport header too short)",
+			pkt: func() *stack.PacketBuffer {
+				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+					ReserveHeaderBytes: header.IPv6MinimumSize + 4,
+					Payload:            buffer.MakeWithView(buffer.NewViewSize(0)),
+				})
+				pkt.TransportProtocolNumber = header.ICMPv6ProtocolNumber
+
+				// Insufficient transport header size (< header.ICMPv6MinimumSize).
+				pkt.TransportHeader().Push(4)
+
+				ipHeader := header.IPv6(pkt.NetworkHeader().Push(header.IPv6MinimumSize))
+				ipHeader.Encode(&header.IPv6Fields{
+					PayloadLength:     4,
+					TransportProtocol: header.ICMPv6ProtocolNumber,
+					HopLimit:          64,
+					SrcAddr:           src,
+					DstAddr:           dst,
+				})
+				return pkt
+			}(),
+			wantErr: true,
+		},
+		{
+			name: "GSO NeedsCsum skips recalculation",
+			pkt: func() *stack.PacketBuffer {
+				payload := []byte{0x11, 0x22}
+				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+					ReserveHeaderBytes: header.IPv6MinimumSize + header.TCPMinimumSize,
+					Payload:            buffer.MakeWithView(buffer.NewViewWithData(payload)),
+				})
+				pkt.TransportProtocolNumber = header.TCPProtocolNumber
+				pkt.GSOOptions = stack.GSO{
+					Type:      stack.GSOTCPv6,
+					NeedsCsum: true,
+				}
+
+				transportHdr := pkt.TransportHeader().Push(header.TCPMinimumSize)
+				tcpHdr := header.TCP(transportHdr)
+				tcpHdr.Encode(&header.TCPFields{
+					SrcPort:    1234,
+					DstPort:    5678,
+					DataOffset: uint8(header.TCPMinimumSize),
+				})
+				tcpHdr.SetChecksum(0x1234)
+
+				ipHeader := header.IPv6(pkt.NetworkHeader().Push(header.IPv6MinimumSize))
+				ipHeader.Encode(&header.IPv6Fields{
+					PayloadLength:     uint16(header.TCPMinimumSize + len(payload)),
+					TransportProtocol: header.TCPProtocolNumber,
+					HopLimit:          64,
+					SrcAddr:           src,
+					DstAddr:           dst,
+				})
+				return pkt
+			}(),
+			wantChecksum: 0x1234,
+		},
+		{
+			name: "ICMPv6 Echo Request",
+			pkt: func() *stack.PacketBuffer {
+				payload := []byte{0x11, 0x22}
+				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+					ReserveHeaderBytes: header.IPv6MinimumSize + header.ICMPv6MinimumSize,
+					Payload:            buffer.MakeWithView(buffer.NewViewWithData(payload)),
+				})
+				pkt.TransportProtocolNumber = header.ICMPv6ProtocolNumber
+
+				transportHdr := pkt.TransportHeader().Push(header.ICMPv6MinimumSize)
+				icmpHdr := header.ICMPv6(transportHdr)
+				icmpHdr.SetType(header.ICMPv6EchoRequest)
+				icmpHdr.SetIdent(1234)
+				icmpHdr.SetSequence(1)
+
+				ipHeader := header.IPv6(pkt.NetworkHeader().Push(header.IPv6MinimumSize))
+				ipHeader.Encode(&header.IPv6Fields{
+					PayloadLength:     uint16(header.ICMPv6MinimumSize + len(payload)),
+					TransportProtocol: header.ICMPv6ProtocolNumber,
+					HopLimit:          64,
+					SrcAddr:           src,
+					DstAddr:           dst,
+				})
+				return pkt
+			}(),
+			wantChecksum: 0x0e51,
+		},
+		{
+			name: "ICMPv6 with IPv6 Extension Headers (Hop-by-Hop)",
+			pkt: func() *stack.PacketBuffer {
+				payload := []byte{0x11, 0x22}
+				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+					ReserveHeaderBytes: header.IPv6MinimumSize + 8 + header.ICMPv6MinimumSize,
+					Payload:            buffer.MakeWithView(buffer.NewViewWithData(payload)),
+				})
+				pkt.TransportProtocolNumber = header.ICMPv6ProtocolNumber
+
+				transportHdr := pkt.TransportHeader().Push(header.ICMPv6MinimumSize)
+				icmpHdr := header.ICMPv6(transportHdr)
+				icmpHdr.SetType(header.ICMPv6EchoRequest)
+				icmpHdr.SetIdent(1234)
+				icmpHdr.SetSequence(1)
+
+				// Push IPv6 base header and 8-byte Hop-by-Hop extension header into NetworkHeader.
+				netHdr := pkt.NetworkHeader().Push(header.IPv6MinimumSize + 8)
+				ipHeader := header.IPv6(netHdr[:header.IPv6MinimumSize])
+				ipHeader.Encode(&header.IPv6Fields{
+					// Total IPv6 payload includes extension header (8 bytes) + ICMPv6 header + data.
+					PayloadLength:     uint16(8 + header.ICMPv6MinimumSize + len(payload)),
+					TransportProtocol: tcpip.TransportProtocolNumber(header.IPv6HopByHopOptionsExtHdrIdentifier),
+					HopLimit:          64,
+					SrcAddr:           src,
+					DstAddr:           dst,
+				})
+				copy(netHdr[header.IPv6MinimumSize:], []byte{
+					uint8(header.ICMPv6ProtocolNumber), // Next header
+					0,                                  // Hdr Ext Len (0 means 8 bytes total)
+					1, 4, 0, 0, 0, 0,                   // PadN option
+				})
+				return pkt
+			}(),
+			wantChecksum: 0x0e51,
+		},
+		{
+			name: "RXChecksumValidated skips recalculation",
+			pkt: func() *stack.PacketBuffer {
+				payload := []byte{0x11, 0x22}
+				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+					ReserveHeaderBytes: header.IPv6MinimumSize + header.TCPMinimumSize,
+					Payload:            buffer.MakeWithView(buffer.NewViewWithData(payload)),
+				})
+				pkt.TransportProtocolNumber = header.TCPProtocolNumber
+				pkt.RXChecksumValidated = true
+
+				transportHdr := pkt.TransportHeader().Push(header.TCPMinimumSize)
+				tcpHdr := header.TCP(transportHdr)
+				tcpHdr.Encode(&header.TCPFields{
+					SrcPort:    1234,
+					DstPort:    5678,
+					DataOffset: uint8(header.TCPMinimumSize),
+				})
+				tcpHdr.SetChecksum(0x4321)
+
+				ipHeader := header.IPv6(pkt.NetworkHeader().Push(header.IPv6MinimumSize))
+				ipHeader.Encode(&header.IPv6Fields{
+					PayloadLength:     uint16(header.TCPMinimumSize + len(payload)),
+					TransportProtocol: header.TCPProtocolNumber,
+					HopLimit:          64,
+					SrcAddr:           src,
+					DstAddr:           dst,
+				})
+				return pkt
+			}(),
+			wantChecksum: 0x4321,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			pkt := test.pkt
+			defer pkt.DecRef()
+			err := recalculateChecksum(pkt)
+			if test.wantErr {
+				if err == nil {
+					t.Errorf("recalculateChecksum succeeded, wanted error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("recalculateChecksum failed: %s", err)
+			}
+
+			var gotChecksum uint16
+			switch pkt.TransportProtocolNumber {
+			case header.UDPProtocolNumber:
+				gotChecksum = header.UDP(pkt.TransportHeader().Slice()).Checksum()
+			case header.TCPProtocolNumber:
+				gotChecksum = header.TCP(pkt.TransportHeader().Slice()).Checksum()
+			case header.ICMPv6ProtocolNumber:
+				gotChecksum = header.ICMPv6(pkt.TransportHeader().Slice()).Checksum()
+			}
+
+			if gotChecksum != test.wantChecksum {
+				t.Errorf("got checksum = 0x%04x, want 0x%04x", gotChecksum, test.wantChecksum)
+			}
+		})
 	}
 }

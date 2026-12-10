@@ -18,11 +18,11 @@ package ports
 
 import (
 	"math"
+	"net/netip"
 
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
 const (
@@ -30,7 +30,7 @@ const (
 )
 
 var (
-	anyIPAddress = tcpip.Address{}
+	anyIPAddress = netip.Addr{}
 )
 
 // Reservation describes a port reservation.
@@ -42,11 +42,9 @@ type Reservation struct {
 	// Transport is the transport protocol to which the reservation applies.
 	Transport tcpip.TransportProtocolNumber
 
-	// Addr is the address of the local endpoint.
-	Addr tcpip.Address
-
-	// Port is the local port number.
-	Port uint16
+	// Local is the local address and port. An invalid address with a nonzero
+	// port represents a wildcard binding.
+	Local netip.AddrPort
 
 	// Flags describe features of the reservation.
 	Flags Flags
@@ -54,15 +52,8 @@ type Reservation struct {
 	// BindToDevice is the NIC to which the reservation applies.
 	BindToDevice tcpip.NICID
 
-	// Dest is the destination address.
-	Dest tcpip.FullAddress
-}
-
-func (rs Reservation) dst() destination {
-	return destination{
-		rs.Dest.Addr,
-		rs.Dest.Port,
-	}
+	// Dest is the destination address and port.
+	Dest netip.AddrPort
 }
 
 // +stateify savable
@@ -72,18 +63,12 @@ type portDescriptor struct {
 	port      uint16
 }
 
-// +stateify savable
-type destination struct {
-	addr tcpip.Address
-	port uint16
-}
-
 // destToCounter maps each destination to the FlagCounter that represents
 // endpoints to that destination.
 //
 // destToCounter is never empty. When it has no elements, it is removed from
 // the map that references it.
-type destToCounter map[destination]FlagCounter
+type destToCounter map[netip.AddrPort]FlagCounter
 
 // intersectionFlags calculates the intersection of flag bit values which affect
 // the specified destination.
@@ -98,13 +83,13 @@ func (dc destToCounter) intersectionFlags(res Reservation) (BitFlags, int) {
 	var count int
 
 	for dest, counter := range dc {
-		if dest == res.dst() {
+		if dest == res.Dest {
 			intersection &= counter.SharedFlags()
 			count++
 			continue
 		}
 		// Wildcard destinations affect all destinations for TupleOnly.
-		if dest.addr == anyIPAddress || res.Dest.Addr == anyIPAddress {
+		if dest.Addr() == anyIPAddress || res.Dest.Addr() == anyIPAddress {
 			// Only bitwise and the TupleOnlyFlag.
 			intersection &= (^TupleOnlyFlag) | counter.SharedFlags()
 			count++
@@ -127,9 +112,15 @@ type deviceToDest map[tcpip.NICID]destToCounter
 // If either of the port reuse flags is enabled on any of the nodes, all nodes
 // sharing a port must share at least one reuse flag. This matches Linux's
 // behavior.
+//
+// Reuse flags only apply to a specified port. A port picked for a reservation
+// without a port (!portSpecified) must not be in use, whatever its flags.
 func (dd deviceToDest) isAvailable(res Reservation, portSpecified bool) bool {
 	flagBits := res.Flags.Bits()
 	if res.BindToDevice == 0 {
+		if !portSpecified {
+			return false
+		}
 		intersection := FlagMask
 		for _, dest := range dd {
 			flags, count := dest.intersectionFlags(res)
@@ -143,9 +134,6 @@ func (dd deviceToDest) isAvailable(res Reservation, portSpecified bool) bool {
 				return false
 			}
 		}
-		if !portSpecified && res.Transport == header.TCPProtocolNumber {
-			return false
-		}
 		return true
 	}
 
@@ -158,7 +146,7 @@ func (dd deviceToDest) isAvailable(res Reservation, portSpecified bool) bool {
 			if intersection&flagBits == 0 {
 				return false
 			}
-			if !portSpecified && res.Transport == header.TCPProtocolNumber {
+			if !portSpecified {
 				return false
 			}
 		}
@@ -171,7 +159,7 @@ func (dd deviceToDest) isAvailable(res Reservation, portSpecified bool) bool {
 			if intersection&flagBits == 0 {
 				return false
 			}
-			if !portSpecified && res.Transport == header.TCPProtocolNumber {
+			if !portSpecified {
 				return false
 			}
 		}
@@ -181,13 +169,13 @@ func (dd deviceToDest) isAvailable(res Reservation, portSpecified bool) bool {
 }
 
 // addrToDevice maps IP addresses to NICs that have port reservations.
-type addrToDevice map[tcpip.Address]deviceToDest
+type addrToDevice map[netip.Addr]deviceToDest
 
 // isAvailable checks whether an IP address is available to bind to. If the
 // address is the "any" address, check all other addresses. Otherwise, just
 // check against the "any" address and the provided address.
 func (ad addrToDevice) isAvailable(res Reservation, portSpecified bool) bool {
-	if res.Addr == anyIPAddress {
+	if res.Local.Addr() == anyIPAddress {
 		// If binding to the "any" address then check that there are no
 		// conflicts with all addresses.
 		for _, devices := range ad {
@@ -206,7 +194,7 @@ func (ad addrToDevice) isAvailable(res Reservation, portSpecified bool) bool {
 	}
 
 	// Check that this is no conflict with the provided address.
-	if devices, ok := ad[res.Addr]; ok {
+	if devices, ok := ad[res.Local.Addr()]; ok {
 		if !devices.isAvailable(res, portSpecified) {
 			return false
 		}
@@ -219,18 +207,27 @@ func (ad addrToDevice) isAvailable(res Reservation, portSpecified bool) bool {
 //
 // +stateify savable
 type PortManager struct {
-	// mu protects allocatedPorts.
 	// LOCK ORDERING: mu > ephemeralMu.
 	mu sync.RWMutex `state:"nosave"`
+
 	// allocatedPorts is a nesting of maps that ultimately map Reservations
 	// to FlagCounters describing whether the Reservation is valid and can
 	// be reused.
+	//
+	// mu also protects nested maps reached through allocatedPorts. Their
+	// helper receivers have no reference to this PortManager, so checklocks
+	// cannot express those helpers' owner-lock precondition.
+	//
+	// +checklocks:mu
 	allocatedPorts map[portDescriptor]addrToDevice
 
-	// ephemeralMu protects firstEphemeral and numEphemeral.
-	ephemeralMu    sync.RWMutex `state:"nosave"`
+	ephemeralMu sync.RWMutex `state:"nosave"`
+
+	// +checklocks:ephemeralMu
 	firstEphemeral uint16
-	numEphemeral   uint16
+
+	// +checklocks:ephemeralMu
+	numEphemeral uint16
 }
 
 // NewPortManager creates new PortManager.
@@ -251,6 +248,11 @@ type PortTester func(port uint16) (good bool, err tcpip.Error)
 // possible ephemeral ports, allowing the caller to decide whether a given port
 // is suitable for its needs, and stopping when a port is found or an error
 // occurs.
+//
+// testPort is called synchronously without ephemeralMu held. Locks held by
+// the caller remain held during the callback.
+//
+// +checklocksexclude:pm.ephemeralMu
 func (pm *PortManager) PickEphemeralPort(rng rand.RNG, testPort PortTester) (port uint16, err tcpip.Error) {
 	pm.ephemeralMu.RLock()
 	firstEphemeral := pm.firstEphemeral
@@ -289,18 +291,24 @@ func pickEphemeralPort(offset uint32, first, count uint16, testPort PortTester) 
 // An optional PortTester can be passed in which if provided will be used to
 // test if the picked port can be used. The function should return true if the
 // port is safe to use, false otherwise.
+//
+// testPort is called synchronously with pm.mu held and must not call methods
+// that acquire the same pm.mu.
+//
+// +checklocksexclude:pm.mu
+// +checklocksexclude:pm.ephemeralMu
 func (pm *PortManager) ReservePort(rng rand.RNG, res Reservation, testPort PortTester) (reservedPort uint16, err tcpip.Error) {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 
 	// If a port is specified, just try to reserve it for all network
 	// protocols.
-	if res.Port != 0 {
+	if res.Local.Port() != 0 {
 		if !pm.reserveSpecificPortLocked(res, true /* portSpecified */) {
 			return 0, &tcpip.ErrPortInUse{}
 		}
 		if testPort != nil {
-			ok, err := testPort(res.Port)
+			ok, err := testPort(res.Local.Port())
 			if err != nil {
 				pm.releasePortLocked(res)
 				return 0, err
@@ -310,23 +318,25 @@ func (pm *PortManager) ReservePort(rng rand.RNG, res Reservation, testPort PortT
 				return 0, &tcpip.ErrPortInUse{}
 			}
 		}
-		return res.Port, nil
+		return res.Local.Port(), nil
 	}
 
-	// A port wasn't specified, so try to find one.
+	// A port wasn't specified, so try to find one. PickEphemeralPort calls
+	// this callback synchronously with pm.mu still held, but checklocks
+	// analyzes passed callbacks without the caller's lock state.
 	return pm.PickEphemeralPort(rng, func(p uint16) (bool, tcpip.Error) {
-		res.Port = p
-		if !pm.reserveSpecificPortLocked(res, false /* portSpecified */) {
+		res.Local = netip.AddrPortFrom(res.Local.Addr(), p)
+		if !pm.reserveSpecificPortLocked(res, false /* portSpecified */) { // +checklocksignore
 			return false, nil
 		}
 		if testPort != nil {
 			ok, err := testPort(p)
 			if err != nil {
-				pm.releasePortLocked(res)
+				pm.releasePortLocked(res) // +checklocksignore
 				return false, err
 			}
 			if !ok {
-				pm.releasePortLocked(res)
+				pm.releasePortLocked(res) // +checklocksignore
 				return false, nil
 			}
 		}
@@ -336,10 +346,12 @@ func (pm *PortManager) ReservePort(rng rand.RNG, res Reservation, testPort PortT
 
 // reserveSpecificPortLocked tries to reserve the given port on all given
 // protocols.
+//
+// +checklocks:pm.mu
 func (pm *PortManager) reserveSpecificPortLocked(res Reservation, portSpecified bool) bool {
 	// Make sure the port is available.
 	for _, network := range res.Networks {
-		desc := portDescriptor{network, res.Transport, res.Port}
+		desc := portDescriptor{network, res.Transport, res.Local.Port()}
 		if addrs, ok := pm.allocatedPorts[desc]; ok {
 			if !addrs.isAvailable(res, portSpecified) {
 				return false
@@ -349,18 +361,18 @@ func (pm *PortManager) reserveSpecificPortLocked(res Reservation, portSpecified 
 
 	// Reserve port on all network protocols.
 	flagBits := res.Flags.Bits()
-	dst := res.dst()
+	dst := res.Dest
 	for _, network := range res.Networks {
-		desc := portDescriptor{network, res.Transport, res.Port}
+		desc := portDescriptor{network, res.Transport, res.Local.Port()}
 		addrToDev, ok := pm.allocatedPorts[desc]
 		if !ok {
 			addrToDev = make(addrToDevice)
 			pm.allocatedPorts[desc] = addrToDev
 		}
-		devToDest, ok := addrToDev[res.Addr]
+		devToDest, ok := addrToDev[res.Local.Addr()]
 		if !ok {
 			devToDest = make(deviceToDest)
-			addrToDev[res.Addr] = devToDest
+			addrToDev[res.Local.Addr()] = devToDest
 		}
 		destToCntr := devToDest[res.BindToDevice]
 		if destToCntr == nil {
@@ -376,9 +388,11 @@ func (pm *PortManager) reserveSpecificPortLocked(res Reservation, portSpecified 
 }
 
 // ReserveTuple adds a port reservation for the tuple on all given protocol.
+//
+// +checklocksexclude:pm.mu
 func (pm *PortManager) ReserveTuple(res Reservation) bool {
 	flagBits := res.Flags.Bits()
-	dst := res.dst()
+	dst := res.Dest
 
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
@@ -389,16 +403,16 @@ func (pm *PortManager) ReserveTuple(res Reservation) bool {
 
 	// Reserve port on all network protocols.
 	for _, network := range res.Networks {
-		desc := portDescriptor{network, res.Transport, res.Port}
+		desc := portDescriptor{network, res.Transport, res.Local.Port()}
 		addrToDev, ok := pm.allocatedPorts[desc]
 		if !ok {
 			addrToDev = make(addrToDevice)
 			pm.allocatedPorts[desc] = addrToDev
 		}
-		devToDest, ok := addrToDev[res.Addr]
+		devToDest, ok := addrToDev[res.Local.Addr()]
 		if !ok {
 			devToDest = make(deviceToDest)
-			addrToDev[res.Addr] = devToDest
+			addrToDev[res.Local.Addr()] = devToDest
 		}
 		destToCntr := devToDest[res.BindToDevice]
 		if destToCntr == nil {
@@ -428,6 +442,8 @@ func (pm *PortManager) ReserveTuple(res Reservation) bool {
 
 // ReleasePort releases the reservation on a port/IP combination so that it can
 // be reserved by other endpoints.
+//
+// +checklocksexclude:pm.mu
 func (pm *PortManager) ReleasePort(res Reservation) {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
@@ -435,15 +451,18 @@ func (pm *PortManager) ReleasePort(res Reservation) {
 	pm.releasePortLocked(res)
 }
 
+// releasePortLocked releases a reservation without dropping the caller's lock.
+//
+// +checklocks:pm.mu
 func (pm *PortManager) releasePortLocked(res Reservation) {
-	dst := res.dst()
+	dst := res.Dest
 	for _, network := range res.Networks {
-		desc := portDescriptor{network, res.Transport, res.Port}
+		desc := portDescriptor{network, res.Transport, res.Local.Port()}
 		addrToDev, ok := pm.allocatedPorts[desc]
 		if !ok {
 			continue
 		}
-		devToDest, ok := addrToDev[res.Addr]
+		devToDest, ok := addrToDev[res.Local.Addr()]
 		if !ok {
 			continue
 		}
@@ -468,7 +487,7 @@ func (pm *PortManager) releasePortLocked(res Reservation) {
 		if len(devToDest) > 0 {
 			continue
 		}
-		delete(addrToDev, res.Addr)
+		delete(addrToDev, res.Local.Addr())
 		if len(addrToDev) > 0 {
 			continue
 		}
@@ -478,6 +497,8 @@ func (pm *PortManager) releasePortLocked(res Reservation) {
 
 // PortRange returns the UDP and TCP inclusive range of ephemeral ports used in
 // both IPv4 and IPv6.
+//
+// +checklocksexclude:pm.ephemeralMu
 func (pm *PortManager) PortRange() (uint16, uint16) {
 	pm.ephemeralMu.RLock()
 	defer pm.ephemeralMu.RUnlock()
@@ -486,6 +507,8 @@ func (pm *PortManager) PortRange() (uint16, uint16) {
 
 // SetPortRange sets the UDP and TCP IPv4 and IPv6 ephemeral port range
 // (inclusive).
+//
+// +checklocksexclude:pm.ephemeralMu
 func (pm *PortManager) SetPortRange(start uint16, end uint16) tcpip.Error {
 	if start > end {
 		return &tcpip.ErrInvalidPortRange{}

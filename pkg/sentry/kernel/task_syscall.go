@@ -173,7 +173,7 @@ func (t *Task) executeSyscall(sysno uintptr, args arch.SyscallArguments) (rval u
 				Errorno: int64(ExtractErrno(err, int(sysno))),
 			},
 		}
-		fields := seccheck.Global.GetFieldSet(seccheck.GetPointForSyscall(seccheck.SyscallRawEnter, sysno))
+		fields := seccheck.Global.GetFieldSet(seccheck.GetPointForSyscall(seccheck.SyscallRawExit, sysno))
 		if !fields.Context.Empty() {
 			info.ContextData = &pb.ContextData{}
 			LoadSeccheckData(t, fields.Context, info.ContextData)
@@ -233,15 +233,50 @@ func (t *Task) doSyscall() taskRunState {
 	tmp := uintptr(unix.ENOSYS)
 	t.Arch().SetReturn(-tmp)
 
+	if next, ok := t.ptraceSyscallEnter(); ok {
+		return next
+	}
+	return t.doSyscallSeccomp(sysno, args, syscallStageEntry)
+}
+
+// syscallStage identifies the ptrace stop, if any, that a syscall resumes
+// from before its seccomp filters run.
+type syscallStage uint8
+
+const (
+	// syscallStageEntry is a syscall that did not stop for ptrace.
+	syscallStageEntry syscallStage = iota
+
+	// syscallStageAfterSyscallEnterStop is a syscall that resumes from
+	// ptrace syscall-enter-stop.
+	syscallStageAfterSyscallEnterStop
+
+	// syscallStageAfterSeccompStop is a syscall that resumes from a
+	// PTRACE_EVENT_SECCOMP stop.
+	syscallStageAfterSeccompStop
+)
+
+// doSyscallSeccomp checks seccomp filters, then invokes the syscall if they
+// allow it.
+//
+// After a PTRACE_EVENT_SECCOMP stop, a SECCOMP_RET_TRACE result allows the
+// syscall. After syscall-enter-stop, a sysno of -1 skips the syscall: a tracer
+// at syscall-enter-stop skips a syscall by setting its number to -1. This also
+// skips a -1 that the application passed.
+func (t *Task) doSyscallSeccomp(sysno uintptr, args arch.SyscallArguments, stage syscallStage) taskRunState {
 	// Check seccomp filters. The nil check is for performance (as seccomp use
 	// is rare), not needed for correctness.
-	if t.seccomp.Load() != nil {
-		switch r := t.checkSeccompSyscall(int32(sysno), args, hostarch.Addr(t.Arch().IP())); r {
+	if t.seccomp.Load() != nil && !t.consumeSeccompRestartSyscallBypass(sysno) {
+		switch r := t.checkSeccompSyscall(int32(sysno), args, hostarch.Addr(t.Arch().IP()), stage == syscallStageAfterSeccompStop); r {
 		case linux.SECCOMP_RET_ERRNO, linux.SECCOMP_RET_TRAP:
 			t.Debugf("Syscall %d: denied by seccomp", sysno)
 			return (*runSyscallExit)(nil)
 		case linux.SECCOMP_RET_ALLOW:
 			// ok
+		case linux.SECCOMP_RET_KILL_PROCESS:
+			t.Debugf("Syscall %d: killed by seccomp (process)", sysno)
+			t.PrepareGroupExit(linux.WaitStatusTerminationSignal(linux.SIGSYS))
+			return (*runExit)(nil)
 		case linux.SECCOMP_RET_KILL_THREAD:
 			t.Debugf("Syscall %d: killed by seccomp", sysno)
 			t.PrepareExit(linux.WaitStatusTerminationSignal(linux.SIGSYS))
@@ -253,11 +288,15 @@ func (t *Task) doSyscall() taskRunState {
 			panic(fmt.Sprintf("Unknown seccomp result %d", r))
 		}
 	}
+	if stage == syscallStageAfterSyscallEnterStop && sysno == ^uintptr(0) {
+		return (*runSyscallExit)(nil)
+	}
 
 	syscallCounter.Increment()
-	return t.doSyscallEnter(sysno, args)
+	return t.doSyscallInvoke(sysno, args)
 }
 
+// +stateify savable
 type runSyscallAfterPtraceEventSeccomp struct{}
 
 func (*runSyscallAfterPtraceEventSeccomp) execute(t *Task) taskRunState {
@@ -269,18 +308,11 @@ func (*runSyscallAfterPtraceEventSeccomp) execute(t *Task) taskRunState {
 	sysno := t.Arch().SyscallNo()
 	// "The tracer can skip the system call by changing the syscall number to
 	// -1." - Documentation/prctl/seccomp_filter.txt
-	if sysno == ^uintptr(0) {
+	if int32(sysno) < 0 {
 		return (*runSyscallExit)(nil).execute(t)
 	}
 	args := t.Arch().SyscallArgs()
-	return t.doSyscallEnter(sysno, args)
-}
-
-func (t *Task) doSyscallEnter(sysno uintptr, args arch.SyscallArguments) taskRunState {
-	if next, ok := t.ptraceSyscallEnter(); ok {
-		return next
-	}
-	return t.doSyscallInvoke(sysno, args)
+	return t.doSyscallSeccomp(sysno, args, syscallStageAfterSeccompStop)
 }
 
 // +stateify savable
@@ -289,19 +321,16 @@ type runSyscallAfterSyscallEnterStop struct{}
 func (*runSyscallAfterSyscallEnterStop) execute(t *Task) taskRunState {
 	if sig := linux.Signal(t.ptraceCode); sig.IsValid() {
 		t.tg.signalHandlers.mu.Lock()
-		t.sendSignalLocked(SignalInfoPriv(sig), false /* group */)
+		t.sendForcedSignalLocked(SignalInfoPriv(sig), false /* group */)
 		t.tg.signalHandlers.mu.Unlock()
 	}
 	if t.killed() {
 		return (*runInterrupt)(nil)
 	}
 	sysno := t.Arch().SyscallNo()
-	if sysno == ^uintptr(0) {
-		return (*runSyscallExit)(nil)
-	}
 	args := t.Arch().SyscallArgs()
 
-	return t.doSyscallInvoke(sysno, args)
+	return t.doSyscallSeccomp(sysno, args, syscallStageAfterSyscallEnterStop)
 }
 
 // +stateify savable
@@ -310,7 +339,7 @@ type runSyscallAfterSysemuStop struct{}
 func (*runSyscallAfterSysemuStop) execute(t *Task) taskRunState {
 	if sig := linux.Signal(t.ptraceCode); sig.IsValid() {
 		t.tg.signalHandlers.mu.Lock()
-		t.sendSignalLocked(SignalInfoPriv(sig), false /* group */)
+		t.sendForcedSignalLocked(SignalInfoPriv(sig), false /* group */)
 		t.tg.signalHandlers.mu.Unlock()
 	}
 	if t.killed() {
@@ -389,8 +418,8 @@ func (t *Task) doVsyscall(addr hostarch.Addr, sysno uintptr) taskRunState {
 	// to syscall ABI because they both use RDI, RSI, and RDX for the first three
 	// arguments and none of the vsyscalls uses more than two arguments.
 	args := t.Arch().SyscallArgs()
-	if t.seccomp.Load() != nil {
-		switch r := t.checkSeccompSyscall(int32(sysno), args, addr); r {
+	if t.seccomp.Load() != nil && !t.consumeSeccompRestartSyscallBypass(sysno) {
+		switch r := t.checkSeccompSyscall(int32(sysno), args, addr, false /* recheckAfterTrace */); r {
 		case linux.SECCOMP_RET_ERRNO, linux.SECCOMP_RET_TRAP:
 			t.Debugf("vsyscall %d, caller %x: denied by seccomp", sysno, t.Arch().Value(caller))
 			return (*runApp)(nil)
@@ -399,6 +428,10 @@ func (t *Task) doVsyscall(addr hostarch.Addr, sysno uintptr) taskRunState {
 		case linux.SECCOMP_RET_TRACE:
 			t.Debugf("vsyscall %d, caller %x: stopping for PTRACE_EVENT_SECCOMP", sysno, t.Arch().Value(caller))
 			return &runVsyscallAfterPtraceEventSeccomp{addr, sysno, caller}
+		case linux.SECCOMP_RET_KILL_PROCESS:
+			t.Debugf("vsyscall %d: killed by seccomp (process)", sysno)
+			t.PrepareGroupExit(linux.WaitStatusTerminationSignal(linux.SIGSYS))
+			return (*runExit)(nil)
 		case linux.SECCOMP_RET_KILL_THREAD:
 			t.Debugf("vsyscall %d: killed by seccomp", sysno)
 			t.PrepareExit(linux.WaitStatusTerminationSignal(linux.SIGSYS))

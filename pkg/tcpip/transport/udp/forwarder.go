@@ -49,11 +49,13 @@ func NewForwarder(s *stack.Stack, handler ForwarderHandler) *Forwarder {
 // This function is expected to be passed as an argument to the
 // stack.SetTransportProtocolHandler function.
 func (f *Forwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
-	return f.handler(&ForwarderRequest{
-		stack: f.stack,
-		id:    id,
-		pkt:   pkt.Clone(),
-	})
+	r := NewForwarderRequest(f.stack, id, pkt)
+	handled := f.handler(r)
+	if !handled && r.pkt != nil {
+		r.pkt.DecRef()
+		r.pkt = nil
+	}
+	return handled
 }
 
 // ForwarderRequest represents a session request received by the forwarder and
@@ -65,12 +67,13 @@ type ForwarderRequest struct {
 	pkt   *stack.PacketBuffer
 }
 
-// NewForwarderRequest creates a new ForwarderRequest.
+// NewForwarderRequest creates a new ForwarderRequest and takes a reference on
+// the packet.
 func NewForwarderRequest(stack *stack.Stack, id stack.TransportEndpointID, pkt *stack.PacketBuffer) *ForwarderRequest {
 	return &ForwarderRequest{
 		stack: stack,
 		id:    id,
-		pkt:   pkt,
+		pkt:   pkt.Clone(),
 	}
 }
 
@@ -82,17 +85,22 @@ func (r *ForwarderRequest) ID() stack.TransportEndpointID {
 
 // CreateEndpoint creates a connected UDP endpoint for the session request.
 func (r *ForwarderRequest) CreateEndpoint(queue *waiter.Queue) (tcpip.Endpoint, tcpip.Error) {
+	defer func() {
+		r.pkt.DecRef()
+		r.pkt = nil
+	}()
+
 	ep := newEndpoint(r.stack, r.pkt.NetworkProtocolNumber, queue)
 	ep.mu.Lock()
 	defer ep.mu.Unlock()
 
 	netHdr := r.pkt.Network()
-	if err := ep.net.Bind(tcpip.FullAddress{NIC: r.pkt.NICID, Addr: netHdr.DestinationAddress(), Port: r.id.LocalPort}); err != nil {
+	if err := ep.net.Bind(tcpip.FullAddress{NIC: r.pkt.NICID, Addr: netHdr.DestinationAddress(), Port: r.id.Local.Port()}); err != nil {
 		ep.closeLocked()
 		return nil, err
 	}
 
-	if err := ep.net.Connect(tcpip.FullAddress{NIC: r.pkt.NICID, Addr: netHdr.SourceAddress(), Port: r.id.RemotePort}); err != nil {
+	if err := ep.net.Connect(tcpip.FullAddress{NIC: r.pkt.NICID, Addr: netHdr.SourceAddress(), Port: r.id.Remote.Port()}); err != nil {
 		ep.closeLocked()
 		return nil, err
 	}
@@ -102,8 +110,8 @@ func (r *ForwarderRequest) CreateEndpoint(queue *waiter.Queue) (tcpip.Endpoint, 
 		return nil, err
 	}
 
-	ep.localPort = r.id.LocalPort
-	ep.remotePort = r.id.RemotePort
+	ep.localPort = r.id.Local.Port()
+	ep.remotePort = r.id.Remote.Port()
 	ep.effectiveNetProtos = []tcpip.NetworkProtocolNumber{r.pkt.NetworkProtocolNumber}
 	ep.boundPortFlags = ep.portFlags
 

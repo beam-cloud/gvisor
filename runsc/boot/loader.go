@@ -18,8 +18,10 @@ package boot
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"runtime"
+	runtimedebug "runtime/debug"
 	"strconv"
 	"strings"
 	gtime "time"
@@ -27,7 +29,9 @@ import (
 	"github.com/moby/sys/capability"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/coverage"
@@ -37,33 +41,50 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/metric"
+	"gvisor.dev/gvisor/pkg/pinring"
 	"gvisor.dev/gvisor/pkg/rand"
+	"gvisor.dev/gvisor/pkg/rdma"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/control"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
+	"gvisor.dev/gvisor/pkg/sentry/devices/rdmaproxy/cxproxy"
+	"gvisor.dev/gvisor/pkg/sentry/devices/rdmaproxy/efaproxy"
+	"gvisor.dev/gvisor/pkg/sentry/devices/rdmaproxy/genericproxy"
 	"gvisor.dev/gvisor/pkg/sentry/fdimport"
 	cgroup2fs "gvisor.dev/gvisor/pkg/sentry/fsimpl/cgroup2fs"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/user"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/version"
 	"gvisor.dev/gvisor/pkg/sentry/loader"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	_ "gvisor.dev/gvisor/pkg/sentry/platform/platforms" // register all platforms.
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
+	"gvisor.dev/gvisor/pkg/sentry/socket/hostinet" // Top-level inet provider.
 	"gvisor.dev/gvisor/pkg/sentry/socket/netfilter"
+	_ "gvisor.dev/gvisor/pkg/sentry/socket/netlink" // Register supported socket providers.
+	_ "gvisor.dev/gvisor/pkg/sentry/socket/netlink/netfilter"
+	rdmanetlink "gvisor.dev/gvisor/pkg/sentry/socket/netlink/rdma"
+	_ "gvisor.dev/gvisor/pkg/sentry/socket/netlink/route"
+	_ "gvisor.dev/gvisor/pkg/sentry/socket/netlink/uevent"
+	"gvisor.dev/gvisor/pkg/sentry/socket/netstack" // Top-level inet provider.
 	"gvisor.dev/gvisor/pkg/sentry/socket/plugin"
+	_ "gvisor.dev/gvisor/pkg/sentry/socket/unix"
+	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 	"gvisor.dev/gvisor/pkg/sentry/time"
 	"gvisor.dev/gvisor/pkg/sentry/uniqueid"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sentry/watchdog"
 	"gvisor.dev/gvisor/pkg/sighandling"
+	pkgstate "gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/link/ethernet"
@@ -78,38 +99,14 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/raw"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+	"gvisor.dev/gvisor/pkg/timing"
 	"gvisor.dev/gvisor/runsc/boot/filter"
 	pf "gvisor.dev/gvisor/runsc/boot/portforward"
 	"gvisor.dev/gvisor/runsc/boot/pprof"
+	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/profile"
 	"gvisor.dev/gvisor/runsc/specutils"
-
-	// Top-level inet providers.
-	"gvisor.dev/gvisor/pkg/sentry/socket/hostinet"
-	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
-
-	// Include other supported socket providers.
-	_ "gvisor.dev/gvisor/pkg/sentry/socket/netlink"
-	_ "gvisor.dev/gvisor/pkg/sentry/socket/netlink/netfilter"
-	_ "gvisor.dev/gvisor/pkg/sentry/socket/netlink/route"
-	_ "gvisor.dev/gvisor/pkg/sentry/socket/netlink/uevent"
-	_ "gvisor.dev/gvisor/pkg/sentry/socket/unix"
-)
-
-// ContainerRuntimeState is the runtime state of a container.
-type ContainerRuntimeState int
-
-const (
-	// RuntimeStateInvalid used just in case of error.
-	RuntimeStateInvalid ContainerRuntimeState = iota
-	// RuntimeStateCreating indicates that the container is being
-	// created, but has not started running yet.
-	RuntimeStateCreating
-	// RuntimeStateRunning indicates that the container is running.
-	RuntimeStateRunning
-	// RuntimeStateStopped indicates that the container has stopped.
-	RuntimeStateStopped
 )
 
 type containerInfo struct {
@@ -228,8 +225,20 @@ type Loader struct {
 	// should be called when a sandbox is destroyed.
 	stopProfiling func()
 
+	// startupTimertracks overall sandbox startup.
+	// It is *not* owned by the Loader. See `Args.StartupTimer`.
+	startupTimer *timing.Timer
+
 	// PreSeccompCallback is called right before installing seccomp filters.
 	PreSeccompCallback func()
+
+	// PostStartCallback, if set, is called once Run has successfully started
+	// the sandbox, right before the result is reported to the controller (and
+	// thus before `runsc start` returns).
+	PostStartCallback func()
+
+	// procSelfFD is initialized from Args.ProcSelfFD, or -1 once closed.
+	procSelfFD int
 
 	// restoreDone is used to wait for restore to complete. Note that this may be
 	// much after the sandbox has started because under some configurations, the
@@ -239,20 +248,47 @@ type Loader struct {
 	// sandboxID is the ID for the whole sandbox.
 	sandboxID string
 
+	noRootContainer noRootContainer
+
 	// mountHints provides extra information about mounts for containers that
 	// apply to the entire pod.
-	mountHints *PodMountHints
+	mountHints *sentryapi.PodMountHints
 
 	// productName is the value to show in
 	// /sys/devices/virtual/dmi/id/product_name.
 	productName string
+
+	// rdmaSysfs is the host sysfs snapshot for RDMA device topology, or
+	// nil when disabled.
+	rdmaSysfs *rdma.Snapshot
 
 	// cpuQuota and cpuPeriod are the raw host CFS settings that should be
 	// exposed through sandbox cgroupfs.
 	cpuQuota  int64
 	cpuPeriod int64
 
+	// lifecycleCPUs are the CPUs that checkpoint and restore can use.
+	lifecycleCPUs lifecycleCPUs
+
 	hostTHP HostTHP
+
+	// startupHeapReleasePending is true while a goroutine waits to return
+	// the free Sentry heap memory to the host. See
+	// Loader.releaseStartupHeapWhenIdle.
+	startupHeapReleasePending atomicbitops.Bool
+
+	// freeOSMemory is runtimedebug.FreeOSMemory, replaced in tests.
+	freeOSMemory func()
+
+	// saveMu serializes save operations. Saves can be requested concurrently:
+	// autosave in save-resume mode is triggered by any task executing the
+	// trigger syscall, and checkpoints may be requested concurrently via the
+	// control API. Overlapping saves race: post-save cleanup
+	// (Kernel.BeforeResume) runs outside Kernel.extMu, so save N's cleanup can
+	// clear state that save N+1's in-progress Kernel.SaveTo has just set up.
+	//
+	// Lock order: saveMu is taken before mu.
+	saveMu sync.Mutex
 
 	// mu guards the fields below.
 	mu sync.Mutex
@@ -265,6 +301,13 @@ type Loader struct {
 	//
 	// +checklocks:mu
 	sharedMounts map[string]*vfs.Mount
+
+	// cgroup2Mount is an internal mount of the cgroup2fs singleton used to
+	// manage per-container cgroups. It is only set when InSandboxCgroup is
+	// InSandboxCgroupV2.
+	//
+	// +checklocks:mu
+	cgroup2Mount *vfs.Mount
 
 	// processes maps containers init process and invocation of exec. Root
 	// processes are keyed with container ID and pid=0, while exec invocations
@@ -286,10 +329,22 @@ type Loader struct {
 	// +checklocks:mu
 	containerSpecs map[string]*specs.Spec
 
+	// nextUnnamed is the number added to the name of the next container
+	// registered without a name.
+	//
+	// +checklocks:mu
+	nextUnnamed int
+
 	// failedToStart is a set of container IDs that failed to start.
 	//
 	// +checklocks:mu
 	failedToStart map[string]struct{}
+
+	// hostFS is the access to the host filesystem that the seccomp filters
+	// allow.
+	//
+	// +checklocks:mu
+	hostFS filter.HostFSAccess
 
 	// portForwardProxies is a list of active port forwarding connections.
 	//
@@ -311,20 +366,67 @@ type Loader struct {
 	// savings contains the restore savings (eg CPU and wall time saved).
 	//
 	// +checklocks:mu
-	savings Savings
+	savings sentryapi.Savings
 
 	fsRestore *fsRestore
 
 	// networkArgs contains the routes and links which were scraped from the
 	// host network namespace during sandbox creation.
-	networkArgs *CreateLinksAndRoutesArgs
+	//
+	// +checklocks:mu
+	networkArgs *sentryapi.CreateLinksAndRoutesArgs
+
+	// pinRing accumulates host FDs to pin before seccomp filters are
+	// installed.
+	pinRing pinring.PinRing
 
 	// fsSaveFDs are FDs used for user-triggered filesystem checkpoint saving.
+	//
+	// +checklocks:mu
 	fsSaveFDs []*fd.FD
 
 	// fsSaveCheckpointGofer is true if fsSaveFDs contains only one FD, which
 	// is a socket connected to a checkpoint gofer.
 	fsSaveCheckpointGofer bool
+
+	// hostinetNetDevFile is the pre-opened /proc/net/dev file for hostinet restore.
+	//
+	// Restore initializes both hostinet files before taking mu.
+	// ConfigureNetwork transfers them while mu is held; restore closes
+	// any unconsumed files without mu. checklocks cannot express this
+	// phase-dependent ownership.
+	hostinetNetDevFile *os.File
+
+	// hostinetNetSNMPFile is the pre-opened /proc/net/snmp file for hostinet restore.
+	hostinetNetSNMPFile *os.File
+
+	// hostinetPortRange is read before restore installs seccomp filters. A nil
+	// value means no destination host configuration is awaiting transfer.
+	hostinetPortRange *[2]uint16
+}
+
+// noRootContainer is the state of a sandbox with no root container.
+type noRootContainer struct {
+	enabled  bool
+	exit     chan struct{}
+	exitOnce sync.Once
+}
+
+// stop releases waitExit. It is idempotent.
+func (n *noRootContainer) stop() {
+	n.exitOnce.Do(func() { close(n.exit) })
+}
+
+// waitExit blocks until stop is called. Tasks can still be running.
+func (n *noRootContainer) waitExit() {
+	<-n.exit
+}
+
+// stopIfKilled stops a no-root-container sandbox once its kernel is killed.
+func (l *Loader) stopIfKilled() {
+	if l.noRootContainer.enabled && l.k.TaskSet().IsExiting() {
+		l.noRootContainer.stop()
+	}
 }
 
 // execID uniquely identifies a sentry process that is executed in a container.
@@ -344,10 +446,33 @@ type execProcess struct {
 	// pidnsPath is the pid namespace path in spec
 	pidnsPath string
 
+	// pidns is the PID namespace that pidnsPath refers to. It is set together
+	// with pidnsPath and holds a reference that is released when this
+	// execProcess is removed from Loader.processes (or by Loader.Destroy).
+	//
+	// Containers joining a PID namespace look this up instead of deriving it
+	// from tg, which is nil until the container actually starts. Keeping the
+	// namespace here means the mapping stays valid even if the container that
+	// created it never starts, and that the namespace is not leaked.
+	//
+	// Invariant: pidns is non-nil whenever pidnsPath has been set.
+	pidns *kernel.PIDNamespace
+
+	// cgroupnsPath is the cgroup namespace path in spec
+	cgroupnsPath string
+
 	// hostTTY is present when creating a sub-container with terminal enabled.
 	// TTY file is passed during container create and must be saved until
 	// container start.
 	hostTTY *fd.FD
+}
+
+// releasePIDNamespace drops the PID namespace reference held by ep, if any.
+func (ep *execProcess) releasePIDNamespace(ctx context.Context) {
+	if ep.pidns != nil {
+		ep.pidns.DecRef(ctx)
+		ep.pidns = nil
+	}
 }
 
 // fdMapping maps guest to host file descriptors. Guest file descriptors are
@@ -355,14 +480,6 @@ type execProcess struct {
 type fdMapping struct {
 	guest int
 	host  *fd.FD
-}
-
-// FDMapping is a helper type to represent a mapping from guest to host file
-// descriptors. In contrast to the unexported fdMapping type, it does not imply
-// file ownership.
-type FDMapping struct {
-	Guest int
-	Host  int
 }
 
 // Args are the arguments for New().
@@ -376,6 +493,14 @@ type Args struct {
 	// ControllerFD is the FD to the URPC controller. The Loader takes ownership
 	// of this FD and may close it at any time.
 	ControllerFD int
+	// PinRingFD is the FD of the donated pin ring where the sentry registers
+	// its expensive-to-release files into. See `//pkg/pinring`.
+	// -1 if there is no ring.
+	PinRingFD int
+	// CPUDMALatencyFD is an FD for /dev/cpu_dma_latency that the boot
+	// process opened to cap host CPU idle states. The Loader takes
+	// ownership of it. -1 if unset.
+	CPUDMALatencyFD int
 	// Device is an optional argument that is passed to the platform. The Loader
 	// takes ownership of this file and may close it at any time.
 	Device *fd.FD
@@ -390,9 +515,13 @@ type Args struct {
 	StdioFDs []int
 	// PassFDs are user-supplied FD mappings from host to guest descriptors.
 	// The Loader takes ownership of these FDs and may close them at any time.
-	PassFDs []FDMapping
+	PassFDs []sentryapi.FDMapping
 	// ExecFD is the host file descriptor used for program execution.
 	ExecFD int
+	// ProcSelfFD is a directory FD to procfs' self/fd. Required with directfs,
+	// -1 otherwise. It must stay open for the lifetime of the sandbox unless
+	// the Loader closes it when no directfs access is needed.
+	ProcSelfFD int
 	// GoferFilestoreFDs are FDs to the regular files that will back the tmpfs or
 	// overlayfs mount for certain gofer mounts.
 	GoferFilestoreFDs []int
@@ -402,6 +531,9 @@ type Args struct {
 	GoferMountConfs []specutils.GoferMountConf
 	// NumCPU is the number of CPUs to create inside the sandbox.
 	NumCPU int
+	// LifecycleNumCPU is the number of CPUs that the sandbox can use during
+	// checkpoint and restore. `NumCPU` takes precedence if larger.
+	LifecycleNumCPU int
 	// CPUQuota and CPUPeriod are the raw host CFS settings that should be
 	// reflected by sandbox cgroupfs.
 	CPUQuota  int64
@@ -416,6 +548,10 @@ type Args struct {
 	// ProductName is the value to show in
 	// /sys/devices/virtual/dmi/id/product_name.
 	ProductName string
+
+	// RDMASysfs is the host sysfs snapshot for RDMA device topology, or
+	// nil when disabled.
+	RDMASysfs *rdma.Snapshot
 	// PodInitConfigFD is the file descriptor to a file passed in the
 	//	--pod-init-config flag
 	PodInitConfigFD int
@@ -436,7 +572,9 @@ type Args struct {
 	// If SaveCheckpointGofer is true, Args.SaveFDs contains only one FD, which
 	// is a socket connected to a checkpoint gofer.
 	SaveCheckpointGofer bool
-	// FSRestoreFDs are FDs used for filesystem checkpoint restore.
+	// FSRestoreFDs are FDs used for filesystem checkpoint restore. For local
+	// checkpoints, contains 4 FDs (manifest, multi-tar, pages metadata, pages)
+	// per bundle.
 	FSRestoreFDs []*fd.FD
 	// If FSRestoreCheckpointGofer is true, Args.FSRestoreFDs contains only one
 	// FD, which is a socket connected to a checkpoint gofer.
@@ -449,6 +587,14 @@ type Args struct {
 	// RootfsUpperTarFD is the file descriptor to the tar file containing the rootfs
 	// upper layer changes.
 	RootfsUpperTarFD int
+	// NoRootContainer boots without a root container; Spec then has neither
+	// Process nor Root. See Loader.noRootContainer.
+	NoRootContainer bool
+
+	// StartupTimer tracks overall sandbox startup.
+	// The `Loader` records midpoints on it as it goes through loader creation
+	// and sandbox startup. The `Loader` does not take ownership of it.
+	StartupTimer *timing.Timer
 }
 
 // HostTHP holds host transparent hugepage settings.
@@ -466,7 +612,14 @@ const (
 	// startingStdioFD is the starting stdioFD number used during sandbox
 	// start and restore. This makes sure the stdioFDs are always the same
 	// on initial start and on restore.
-	startingStdioFD = 256
+	// It must be above the highest FD number that donation can assign at boot
+	// (donated FDs are numbered densely from 3, and should ideally be such
+	// that adding 2 to it (i.e. index stderr gets) does *not* cross a
+	// power of 2. See `//runsc/prewarmer/prewarmer.c` for some fun Linux
+	// kernel lore that explains why.
+	// LINT.IfChange
+	startingStdioFD = 253
+	// LINT.ThenChange(../prewarmer/prewarmer.c)
 
 	// containerSpecsKey is the key used to add and pop the container specs to the
 	// kernel during save/restore.
@@ -499,6 +652,23 @@ func getRootCredentials(spec *specs.Spec, conf *config.Config, userNs *auth.User
 	return creds
 }
 
+// shouldEnableClockMonotonicRaw reports whether CLOCK_MONOTONIC_RAW should be
+// exposed as a distinct clock tracking the host's CLOCK_MONOTONIC_RAW, rather
+// than aliasing CLOCK_MONOTONIC as it does by default.
+//
+// This exists for GPU profiling: profilers such as Nsight Systems/CUPTI anchor
+// the GPU timeline in the host's CLOCK_MONOTONIC_RAW domain, which drifts from
+// CLOCK_MONOTONIC by NTP frequency adjustment. When nvproxy grants
+// CapProfiling, the sandbox must therefore serve a CLOCK_MONOTONIC_RAW in that
+// same (absolute, unadjusted) domain. It is enabled only in that case.
+func shouldEnableClockMonotonicRaw(spec *specs.Spec, conf *config.Config) bool {
+	if !specutils.NVProxyEnabled(spec, conf) {
+		return false
+	}
+	caps, err := specutils.NVProxyDriverCapsAllowed(conf)
+	return err == nil && caps&nvconf.CapProfiling != 0
+}
+
 // New initializes a new kernel loader configured by spec.
 // New also handles setting up a kernel for restoring a container.
 func New(args Args) (*Loader, error) {
@@ -507,31 +677,56 @@ func New(args Args) (*Loader, error) {
 		stopProfilingRuntime()
 		metric.StopProfilingMetrics()
 	}
-
-	// Initialize seccheck points.
-	seccheck.Initialize()
+	pkgstate.EnableGraphEngine(args.Conf.StateEngine == config.StateEngineGraph)
 
 	// We initialize the rand package now to make sure /dev/urandom is pre-opened
 	// on kernels that do not support getrandom(2).
 	if err := rand.Init(); err != nil {
 		return nil, fmt.Errorf("setting up rand: %w", err)
 	}
+	args.StartupTimer.Reached("RNG initialized")
 
 	if err := usage.Init(); err != nil {
 		return nil, fmt.Errorf("setting up memory usage: %w", err)
 	}
+	args.StartupTimer.Reached("memory usage initialized")
 
 	if specutils.NVProxyEnabled(args.Spec, args.Conf) {
 		nvproxy.Init()
+		args.StartupTimer.Reached("nvproxy initialized")
+	}
+	if specutils.RDMAEnabled(args.Spec, args.Conf) {
+		cxproxy.Init()
+		efaproxy.Init()
+		genericproxy.Init()
+		version.UseRDMARelease()
+		args.StartupTimer.Reached("RDMA proxy initialized")
+	}
+
+	// Publish the RDMA sysfs snapshot to the NETLINK_RDMA nldev shim before
+	// any application socket can exist. rdma-core discovers devices and binds
+	// userspace providers through nldev (RDMA_NLDEV_ATTR_UVERBS_DRIVER_ID);
+	// providers without a PCI-ID match table (e.g. libirdma) are unusable
+	// without it. A nil snapshot leaves the protocol unregistered-equivalent:
+	// socket(AF_NETLINK, ..., NETLINK_RDMA) fails as on a host without RDMA.
+	if args.RDMASysfs != nil {
+		rdmanetlink.Init(args.RDMASysfs)
 	}
 
 	eid := execID{cid: args.ID}
 	l := &Loader{
-		sandboxID:             args.ID,
+		sandboxID:    args.ID,
+		freeOSMemory: runtimedebug.FreeOSMemory,
+		noRootContainer: noRootContainer{
+			enabled: args.NoRootContainer,
+			exit:    make(chan struct{}),
+		},
 		processes:             map[execID]*execProcess{eid: {}},
 		sharedMounts:          make(map[string]*vfs.Mount),
 		stopProfiling:         stopProfiling,
+		startupTimer:          args.StartupTimer,
 		productName:           args.ProductName,
+		rdmaSysfs:             args.RDMASysfs,
 		cpuQuota:              args.CPUQuota,
 		cpuPeriod:             args.CPUPeriod,
 		hostTHP:               args.HostTHP,
@@ -543,12 +738,18 @@ func New(args Args) (*Loader, error) {
 		fsSaveFDs:             args.FSSaveFDs,
 		fsSaveCheckpointGofer: args.FSSaveCheckpointGofer,
 	}
+	l.restoreDone = sync.NewCond(&l.mu)
 
 	if args.NumCPU == 0 {
 		args.NumCPU = runtime.NumCPU()
 	}
-	log.Infof("CPUs: %d", args.NumCPU)
 	gomaxprocs.SetBase(args.NumCPU)
+	l.lifecycleCPUs.init(args.LifecycleNumCPU, args.NumCPU)
+	log.Infof("CPUs: %d, lifecycle CPUs: %d", args.NumCPU, l.lifecycleCPUs.num)
+	if len(args.FSRestoreFDs) != 0 || args.RootfsUpperTarFD >= 0 {
+		l.lifecycleCPUs.holdForRestore()
+	}
+	args.StartupTimer.Reached("GOMAXPROCS set")
 
 	// Start filesystem checkpoint restore as soon as possible to maximize
 	// parallel loading.
@@ -557,7 +758,7 @@ func New(args Args) (*Loader, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to set up filesystem checkpoint restore: %w", err)
 		}
-		fsr, err := startFSRestore(&fsrOpts)
+		fsr, err := startFSRestore(fsrOpts)
 		if err != nil {
 			return nil, fmt.Errorf("failed to start filesystem checkpoint restore: %w", err)
 		}
@@ -580,6 +781,7 @@ func New(args Args) (*Loader, error) {
 	// used.
 	newfd := startingStdioFD
 
+	remapStart := gtime.Now()
 	for _, stdioFD := range args.StdioFDs {
 		// Check that newfd is unused to avoid clobbering over it.
 		if _, err := unix.FcntlInt(uintptr(newfd), unix.F_GETFD, 0); !errors.Is(err, unix.EBADF) {
@@ -597,6 +799,7 @@ func New(args Args) (*Loader, error) {
 		_ = unix.Close(stdioFD)
 		newfd++
 	}
+	log.Infof("Remapped stdio FDs to [%d, %d] in %v", startingStdioFD, newfd-1, gtime.Since(remapStart)) // Load-bearing log message! See `//runsc/prewarmer/prewarmer_speedup_test.go` which parses this log line.
 	for _, goferFD := range args.GoferFDs {
 		l.root.goferFDs = append(l.root.goferFDs, fd.New(goferFD))
 	}
@@ -609,6 +812,14 @@ func New(args Args) (*Loader, error) {
 	if args.ExecFD >= 0 {
 		l.root.execFD = fd.New(args.ExecFD)
 	}
+	if args.Conf.DirectFS {
+		if args.ProcSelfFD < 0 {
+			return nil, fmt.Errorf("directfs requires ProcSelfFD")
+		}
+		gofer.SetProcSelfFD(args.ProcSelfFD)
+	}
+	l.procSelfFD = args.ProcSelfFD
+	stateio.SetDirectWrites(args.Conf.Checkpointable == config.CheckpointableDirectIO)
 
 	for _, customFD := range args.PassFDs {
 		l.root.passFDs = append(l.root.passFDs, fdMapping{
@@ -616,6 +827,7 @@ func New(args Args) (*Loader, error) {
 			guest: customFD.Guest,
 		})
 	}
+	args.StartupTimer.Reached("donated FDs ingested")
 
 	if args.RootfsUpperTarFD >= 0 {
 		if l.fsRestore != nil {
@@ -625,10 +837,20 @@ func New(args Args) (*Loader, error) {
 	}
 
 	// Create kernel and platform.
-	p, err := createPlatform(args.Conf, args.NumCPU, args.Device, args.ID)
+	l.pinRing.FD = args.PinRingFD
+	if args.CPUDMALatencyFD >= 0 {
+		if l.pinRing.Exists() {
+			l.pinRing.Add(args.CPUDMALatencyFD)
+		} else {
+			log.Infof("PERF: No pin ring to hold /dev/cpu_dma_latency; not capping host CPU idle states")
+		}
+		unix.Close(args.CPUDMALatencyFD)
+	}
+	p, err := createPlatform(args.Conf, args.NumCPU, args.Device, args.ID, args.StartupTimer, &l.pinRing, 0 /* tscOffset */)
 	if err != nil {
 		return nil, fmt.Errorf("creating platform: %w", err)
 	}
+	args.StartupTimer.Reached("platform created")
 	if args.Conf.Platform == "kvm" && specutils.NVProxyEnabled(args.Spec, args.Conf) {
 		if caps, err := specutils.NVProxyDriverCapsAllowed(args.Conf); err == nil && caps&nvconf.CapCompute != 0 {
 			log.Warningf("Application cudaMallocManaged() is flaky on -platform=kvm, see gvisor.dev/docs/user_guide/gpu/#platforms")
@@ -639,6 +861,7 @@ func New(args Args) (*Loader, error) {
 		NvidiaDriverVersion: args.NvidiaDriverVersion,
 		AllowSUID:           args.Conf.AllowSUID,
 		IOUringEnabled:      args.Conf.IOUring,
+		LandlockEnabled:     args.Conf.Landlock == config.LandlockEnabled,
 	}
 
 	// Create memory file.
@@ -651,6 +874,7 @@ func New(args Args) (*Loader, error) {
 		return nil, fmt.Errorf("creating memory file: %w", err)
 	}
 	l.k.SetMemoryFile(mf)
+	args.StartupTimer.Reached("memory file created")
 
 	// Create VDSO.
 	//
@@ -659,25 +883,32 @@ func New(args Args) (*Loader, error) {
 	if err != nil {
 		return nil, fmt.Errorf("creating vdso: %w", err)
 	}
+	args.StartupTimer.Reached("VDSO prepared")
 
 	// Create timekeeper.
 	tk := kernel.NewTimekeeper()
-	params := kernel.NewVDSOParamPage(l.k.MemoryFile(), vdso.ParamPage.FileRange())
-	tk.SetClocks(time.NewCalibratedClocks(), params)
+	params := kernel.NewVDSOParamPage(l.k.MemoryFile(), vdso.ParamsFileRange())
+	tk.SetClocks(time.NewCalibratedClocks(shouldEnableClockMonotonicRaw(args.Spec, args.Conf)), params)
+	args.StartupTimer.Reached("timekeeper configured")
 
 	if err := enableStrace(args.Conf); err != nil {
 		return nil, fmt.Errorf("enabling strace: %w", err)
 	}
 
-	creds := getRootCredentials(args.Spec, args.Conf, nil /* UserNamespace */)
-	if creds == nil {
-		return nil, fmt.Errorf("getting root credentials")
+	rootUserNs := auth.NewRootUserNamespace()
+	var creds *auth.Credentials
+	if !args.NoRootContainer {
+		creds = getRootCredentials(args.Spec, args.Conf, rootUserNs)
+		if creds == nil {
+			return nil, fmt.Errorf("getting root credentials")
+		}
 	}
 	// Create root network namespace/stack.
-	netns, err := newRootNetworkNamespace(args.Conf, tk, creds.UserNamespace, l.k)
+	netns, err := newRootNetworkNamespace(args.Conf, tk, rootUserNs, l.k)
 	if err != nil {
 		return nil, fmt.Errorf("creating network: %w", err)
 	}
+	args.StartupTimer.Reached("network stack created")
 
 	if args.TotalHostMem > 0 {
 		// tmpfs needs to know the amount of total physical RAM to calculate size limits.
@@ -711,6 +942,12 @@ func New(args Args) (*Loader, error) {
 		}
 		cpufs = afs
 	}
+	// Systrap uses the GS base register for syscall patching, and must be informed
+	// via a arch_prctl(SET_GS, ...) call to safely give control of it
+	// back to the guest.
+	if args.Conf.Platform == "systrap" {
+		cpufs = cpufs.UnsetFSGSBASE()
+	}
 
 	maxFDLimit := kernel.MaxFdLimit
 	if args.Spec.Linux != nil && args.Spec.Linux.Sysctl != nil {
@@ -730,23 +967,27 @@ func New(args Args) (*Loader, error) {
 	if err = l.k.Init(kernel.InitKernelArgs{
 		FeatureSet:           cpufs.Fixed(),
 		Timekeeper:           tk,
-		RootUserNamespace:    creds.UserNamespace,
+		RootUserNamespace:    rootUserNs,
 		RootNetworkNamespace: netns,
 		ApplicationCores:     uint(args.NumCPU),
 		Vdso:                 vdso,
 		VdsoParams:           params,
-		RootUTSNamespace:     kernel.NewUTSNamespace(args.Spec.Hostname, args.Spec.Domainname, creds.UserNamespace),
-		RootIPCNamespace:     kernel.NewIPCNamespace(creds.UserNamespace),
-		RootPIDNamespace:     kernel.NewRootPIDNamespace(creds.UserNamespace),
+		RootUTSNamespace:     kernel.NewUTSNamespace(args.Spec.Hostname, args.Spec.Domainname, rootUserNs),
+		RootIPCNamespace:     kernel.NewIPCNamespace(rootUserNs),
+		RootPIDNamespace:     kernel.NewRootPIDNamespace(rootUserNs),
 		MaxFDLimit:           maxFDLimit,
 		Cgroup2FSInit:        cgroup2fs.NewFilesystem,
+		SignalUnkillable:     signalUnkillablePolicy(args.Conf.SignalUnkillablePolicy),
+		DumpGoroutinesSignal: linux.Signal(args.Conf.DumpGoroutinesSignal),
 	}); err != nil {
 		return nil, fmt.Errorf("initializing kernel: %w", err)
 	}
+	args.StartupTimer.Reached("kernel initialized")
 
-	if err := registerFilesystems(l.k, &l.root); err != nil {
+	if err := registerFilesystems(l.k, &l.root, l.rdmaSysfs); err != nil {
 		return nil, fmt.Errorf("registering filesystems: %w", err)
 	}
+	args.StartupTimer.Reached("filesystems registered")
 
 	// Turn on packet logging if enabled.
 	if args.Conf.LogPackets {
@@ -764,20 +1005,33 @@ func New(args Args) (*Loader, error) {
 	}
 	l.watchdog = watchdog.New(l.k, dogOpts)
 
-	procArgs, err := createProcessArgs(args.ID, args.Spec, args.Conf, creds, l.k, l.k.RootPIDNamespace())
-	if err != nil {
-		return nil, fmt.Errorf("creating init process for root container: %w", err)
+	// Populate the default limit set: it needs getrlimit(2), which the seccomp
+	// filters later deny.
+	if _, err := defaults.get(); err != nil {
+		return nil, fmt.Errorf("getting default limits: %w", err)
 	}
-	l.root.procArgs = procArgs
+
+	if !args.NoRootContainer {
+		procArgs, err := createProcessArgs(args.ID, args.Spec, args.Conf, creds, l.k, l.k.RootPIDNamespace())
+		if err != nil {
+			return nil, fmt.Errorf("creating init process for root container: %w", err)
+		}
+		l.root.procArgs = procArgs
+	} else {
+		l.k.RootPIDNamespace().ReserveInitTID()
+	}
+	args.StartupTimer.Reached("process args created")
 
 	if err := initCompatLogs(args.UserLogFD); err != nil {
 		return nil, fmt.Errorf("initializing compat logs: %w", err)
 	}
+	args.StartupTimer.Reached("compat logs initialized")
 
-	l.mountHints, err = NewPodMountHints(args.Spec)
+	l.mountHints, err = sentryapi.NewPodMountHints(args.Spec)
 	if err != nil {
 		return nil, fmt.Errorf("creating pod mount hints: %w", err)
 	}
+	args.StartupTimer.Reached("mount hints parsed")
 
 	// Set up host mount that will be used for imported fds.
 	hostFilesystem, err := host.NewFilesystem(l.k.VFS())
@@ -785,7 +1039,8 @@ func New(args Args) (*Loader, error) {
 		return nil, fmt.Errorf("failed to create hostfs filesystem: %w", err)
 	}
 	defer hostFilesystem.DecRef(l.k.SupervisorContext())
-	l.k.SetHostMount(l.k.VFS().NewDisconnectedMount(hostFilesystem, nil, &vfs.MountOptions{}))
+	l.k.SetHostMount(l.k.VFS().NewDisconnectedMount(hostFilesystem, nil, &vfs.MountOptions{Internal: true}))
+	args.StartupTimer.Reached("host FS mount created")
 
 	if args.PodInitConfigFD >= 0 {
 		if err := setupSeccheck(args.PodInitConfigFD, args.SinkFDs); err != nil {
@@ -818,17 +1073,43 @@ func New(args Args) (*Loader, error) {
 	}
 	l.ctrl = ctrl
 
-	// Only start serving after Loader is set to controller and controller is set
-	// to Loader, because they are both used in the urpc methods.
-	if err := ctrl.srv.StartServing(); err != nil {
-		return nil, fmt.Errorf("starting control server: %w", err)
-	}
-
 	return l, nil
 }
 
+// StartControlServer starts serving control RPCs, including those that might
+// have been backlogged while the sandbox was booting.
+func (l *Loader) StartControlServer() {
+	l.ctrl.srv.StartServing()
+	l.startupTimer.Reached("control server started")
+}
+
 // ConfigureNetwork implements inet.NetworkArgs.ConfigureNetwork.
+//
+// Startup calls this directly before installing seccomp filters. Restore
+// calls it synchronously through Kernel.LoadFrom after installing filters.
+// Both callers hold l.mu, but the restore interface call cannot convey this
+// concrete lock contract to checklocks.
+//
+// +checklocks:l.mu
 func (l *Loader) ConfigureNetwork(s inet.Stack) error {
+	if h, ok := s.(*hostinet.Stack); ok {
+		if l.hostinetPortRange != nil {
+			h.SetHostConfig(l.hostinetNetDevFile, l.hostinetNetSNMPFile, *l.hostinetPortRange)
+			l.hostinetNetDevFile = nil
+			l.hostinetNetSNMPFile = nil
+			l.hostinetPortRange = nil
+		}
+		return nil
+	}
+
+	if eps, ok := s.(*netstack.Stack); ok {
+		// A stack restored from a checkpoint has the setting it was saved
+		// with.
+		if err := setTCPDelayedACK(eps.Stack, l.root.conf.TCPDelayedACK); err != nil {
+			return err
+		}
+	}
+
 	if l.networkArgs == nil {
 		return nil
 	}
@@ -908,7 +1189,11 @@ func createProcessArgs(id string, spec *specs.Spec, conf *config.Config, creds *
 // Note that this will block until all open control server connections have
 // been closed. For that reason, this should NOT be called in a defer, because
 // a panic in a control server rpc would then hang forever.
+//
+// +checklocksexclude:l.mu
+// +checklocksexclude:l.k.fsSaveMu
 func (l *Loader) Destroy() {
+	l.noRootContainer.stop()
 	if l.stopSignalForwarding != nil {
 		l.stopSignalForwarding()
 	}
@@ -919,11 +1204,21 @@ func (l *Loader) Destroy() {
 	for _, m := range l.sharedMounts {
 		m.DecRef(ctx)
 	}
+	// Release PID namespaces held by containers that were never destroyed
+	// individually, e.g. the root container.
+	for _, ep := range l.processes {
+		ep.releasePIDNamespace(ctx)
+	}
+	if l.cgroup2Mount != nil {
+		l.cgroup2Mount.DecRef(ctx)
+		l.cgroup2Mount = nil
+	}
 	l.mu.Unlock()
 
 	// Wake up all checkpoint waiters. This must be done before the controller
 	// is stopped, since its stop sequence requires all pending RPCs to complete.
 	l.k.SignalAllCheckpointWaiters(fmt.Errorf("Loader destroyed"))
+	l.k.SignalAllFSSaveWaiters(fmt.Errorf("Loader destroyed"))
 
 	// Stop the control server. This will indirectly stop any
 	// long-running control operations that are in flight, e.g.
@@ -961,7 +1256,7 @@ func (l *Loader) Destroy() {
 	refs.OnExit()
 }
 
-func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxID string) (platform.Platform, error) {
+func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxID string, startupTimer *timing.Timer, pinRing *pinring.PinRing, tscOffset uint64) (platform.Platform, error) {
 	platformName := conf.Platform
 	p, err := platform.Lookup(conf.Platform)
 	if err != nil {
@@ -969,14 +1264,32 @@ func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxI
 	}
 
 	log.Infof("Platform: %s", platformName)
-	return p.New(platform.Options{
+	plat, err := p.New(platform.Options{
 		DeviceFile:             deviceFile,
 		DisableSyscallPatching: platformName == "systrap" && conf.SystrapDisableSyscallPatching,
 		DisableFastPath:        platformName == "systrap" && conf.SystrapDisableFastPath,
 		ApplicationCores:       numCPU,
 		UseCPUNums:             platformName == "kvm" && conf.UseCPUNums,
+		TSCOffset:              tscOffset,
 		SandboxID:              sandboxID,
+		StartupTimer:           startupTimer,
+		PinRing:                pinRing,
 	})
+	if err != nil {
+		return nil, err
+	}
+	// Sentry timekeeping must run in the same TSC domain as the guest, so
+	// publish the offset the platform actually applied. Platforms that cannot
+	// offset the guest TSC leave the sentry in the host TSC domain, and the
+	// caller is responsible for warning about the resulting time jump.
+	var offset int64
+	if top, ok := plat.(platform.TSCAdjustablePlatform); ok {
+		offset = int64(top.TSCOffset())
+	}
+	if err := time.SetTSCOffset(offset); err != nil {
+		return nil, fmt.Errorf("platform %q: %w", platformName, err)
+	}
+	return plat, nil
 }
 
 func createMemoryFile(appHugePages bool, hostTHP HostTHP, memoryLimit uint64) (*pgalloc.MemoryFile, error) {
@@ -996,13 +1309,13 @@ func createMemoryFile(appHugePages bool, hostTHP HostTHP, memoryLimit uint64) (*
 	if appHugePages {
 		switch hostTHP.ShmemEnabled {
 		case "":
-			log.Infof("Disabling application huge pages: host shmem_enabled is unknown")
+			log.Infof("PERF: Disabling application huge pages: host shmem_enabled is unknown")
 		case "never", "deny":
-			log.Infof("Disabling application huge pages: host shmem_enabled is %q", hostTHP.ShmemEnabled)
+			log.Infof("PERF: Disabling application huge pages: host shmem_enabled is %q", hostTHP.ShmemEnabled)
 		case "advise":
 			switch hostTHP.Defrag {
 			case "":
-				log.Infof("Disabling application huge pages: host shmem_enabled is %q, host defrag is unknown", hostTHP.ShmemEnabled)
+				log.Infof("PERF: Disabling application huge pages: host shmem_enabled is %q, host defrag is unknown", hostTHP.ShmemEnabled)
 			case "always", "defer", "never":
 				// Allocations on MADV_HUGEPAGE pages will invoke direct
 				// compaction ("always"), wake kcompactd ("defer"), or do
@@ -1017,9 +1330,9 @@ func createMemoryFile(appHugePages bool, hostTHP HostTHP, memoryLimit uint64) (*
 				// compaction whereas allocations on host private anonymous
 				// memory mappings will not, so using MADV_HUGEPAGE may degrade
 				// performance.
-				log.Infof("Disabling application huge pages: host shmem_enabled is %q, host defrag is %q", hostTHP.ShmemEnabled, hostTHP.Defrag)
+				log.Infof("PERF: Disabling application huge pages: host shmem_enabled is %q, host defrag is %q", hostTHP.ShmemEnabled, hostTHP.Defrag)
 			default:
-				log.Warningf("Disabling application huge pages: host shmem_enabled is %q, host defrag is unknown value %q", hostTHP.ShmemEnabled, hostTHP.Defrag)
+				log.Warningf("PERF: Disabling application huge pages: host shmem_enabled is %q, host defrag is unknown value %q", hostTHP.ShmemEnabled, hostTHP.Defrag)
 			}
 		case "always", "within_size":
 			log.Infof("Enabling application huge pages: host shmem_enabled is %q", hostTHP.ShmemEnabled)
@@ -1032,7 +1345,7 @@ func createMemoryFile(appHugePages bool, hostTHP HostTHP, memoryLimit uint64) (*
 			// The kernel will ignore MADV_NOHUGEPAGE, so don't bother.
 			mfopts.ExpectHugepages = true
 		default:
-			log.Warningf("Disabling application huge pages: host shmem_enabled is unknown value %q", hostTHP.ShmemEnabled)
+			log.Warningf("PERF: Disabling application huge pages: host shmem_enabled is unknown value %q", hostTHP.ShmemEnabled)
 		}
 	}
 
@@ -1044,10 +1357,187 @@ func createMemoryFile(appHugePages bool, hostTHP HostTHP, memoryLimit uint64) (*
 	return mf, nil
 }
 
-// installSeccompFilters installs sandbox seccomp filters with the host.
-func (l *Loader) installSeccompFilters() error {
+// hostFSAccess returns the host filesystem seccomp level to install for
+// containers, starting from at least minAccess when directfs is enabled.
+func (l *Loader) hostFSAccess(minAccess filter.HostFSAccess, containers []*containerInfo) filter.HostFSAccess {
+	if !l.root.conf.DirectFS {
+		return filter.HostFSNone
+	}
+	// The seccomp filters cannot change after the sandbox starts, and the
+	// mounts of the containers that start later are not known yet.
+	if l.noRootContainer.enabled || specutils.SpecContainerType(l.root.spec) != specutils.ContainerTypeUnspecified {
+		return filter.HostFSReadWrite
+	}
+	access := max(minAccess, filter.HostFSNone)
+	if access >= filter.HostFSReadWrite {
+		return filter.HostFSReadWrite
+	}
+	for _, cont := range containers {
+		need, err := containerHostFSAccess(cont.conf, cont.spec, cont.goferMountConfs, l.mountHints, cont.devGoferFD != nil)
+		if err != nil {
+			return filter.HostFSReadWrite
+		}
+		access = max(access, need)
+		if access >= filter.HostFSReadWrite {
+			return filter.HostFSReadWrite
+		}
+	}
+	if access > filter.HostFSNone && access < filter.HostFSReadWrite {
+		// Precompiled seccomp programs only exist for HostFSNone and
+		// HostFSReadWrite when a device proxy is enabled.
+		hasDeviceProxy := specutils.NVProxyEnabled(l.root.spec, l.root.conf) ||
+			specutils.TPUProxyEnabled(l.root.spec, l.root.conf) ||
+			specutils.RDMAEnabled(l.root.spec, l.root.conf)
+		if hasDeviceProxy {
+			return filter.HostFSReadWrite
+		}
+	}
+	return access
+}
+
+func (l *Loader) rootHostFSAccess() filter.HostFSAccess {
+	return l.hostFSAccess(filter.HostFSNone, []*containerInfo{&l.root})
+}
+
+// restoreHostFSAccess returns the host filesystem seccomp level to install
+// when restoring containers from a checkpoint with the given metadata.
+func (l *Loader) restoreHostFSAccess(containers []*containerInfo, metadata map[string]string) (filter.HostFSAccess, error) {
+	// The restored mounts are those of the checkpointed sandbox. They can
+	// need more access than the mounts of the given containers if the
+	// configuration changed after the checkpoint.
+	saved, err := savedHostFSAccess(metadata)
+	if err != nil {
+		return filter.HostFSNone, err
+	}
+	return l.hostFSAccess(saved, containers), nil
+}
+
+// savedHostFSAccess returns the access to the host filesystem that the seccomp
+// filters of a checkpointed sandbox allowed, from the metadata of its
+// checkpoint. Missing or unrecognized metadata returns an error.
+func savedHostFSAccess(metadata map[string]string) (filter.HostFSAccess, error) {
+	saved, ok := metadata[hostFSKey]
+	if !ok {
+		return filter.HostFSNone, fmt.Errorf("missing %q checkpoint metadata", hostFSKey)
+	}
+	for access := filter.HostFSNone; access <= filter.HostFSReadWrite; access++ {
+		if access.String() == saved {
+			return access, nil
+		}
+	}
+	return filter.HostFSNone, fmt.Errorf("invalid %q checkpoint metadata value %q", hostFSKey, saved)
+}
+
+// hostFSAccessForSave returns the host filesystem seccomp level to record in
+// checkpoint metadata. It returns an error if the sandbox has not yet installed
+// seccomp filters.
+//
+// +checklocksexclude:l.mu
+func (l *Loader) hostFSAccessForSave() (filter.HostFSAccess, error) {
+	l.mu.Lock()
+	state := l.state
+	hostFS := l.hostFS
+	l.mu.Unlock()
+	switch state {
+	case started, restoringStarted, restored:
+	default:
+		return filter.HostFSNone, fmt.Errorf("cannot checkpoint sandbox in state %s", state)
+	}
+	if l.root.conf.DisableSeccomp && l.root.conf.DirectFS {
+		return filter.HostFSReadWrite, nil
+	}
+	return hostFS, nil
+}
+
+// +checklocksexclude:l.mu
+func (l *Loader) checkDirectFSMount() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.root.conf.DisableSeccomp && l.hostFS < filter.HostFSReadWrite {
+		return fmt.Errorf("cannot mount a directfs filesystem: the seccomp filters of the sandbox only allow %v access to the host filesystem", l.hostFS)
+	}
+	return nil
+}
+
+// containerHostFSAccess returns the access to the host filesystem that the
+// Sentry needs for the gofer mounts and the device gofer of a container.
+func containerHostFSAccess(conf *config.Config, spec *specs.Spec, mountConfs []specutils.GoferMountConf, mountHints *sentryapi.PodMountHints, hasDevGofer bool) (filter.HostFSAccess, error) {
+	if !conf.DirectFS {
+		return filter.HostFSNone, nil
+	}
+	if len(mountConfs) == 0 {
+		return filter.HostFSNone, fmt.Errorf("missing root gofer mount config")
+	}
+	if err := checkRootfsConf(mountConfs[0]); err != nil {
+		return filter.HostFSNone, err
+	}
+	if hasDevGofer {
+		return filter.HostFSReadWrite, nil
+	}
+	need := hostFSAccess(conf, mountConfs[0], mountConfs[0].ShouldUseOverlayfs())
+	if need == filter.HostFSReadWrite {
+		return need, nil
+	}
+	mounts, err := mountInfos(compileMounts(spec, conf), mountConfs, mountHints)
+	if err != nil {
+		return filter.HostFSNone, err
+	}
+	for i := range mounts {
+		m := &mounts[i]
+		// Shared master mounts have no overlay.
+		need = max(need, hostFSAccess(conf, m.goferMountConf, m.goferMountConf.ShouldUseOverlayfs() && !m.shared()))
+	}
+	return need, nil
+}
+
+// +checklocks:l.mu
+func (l *Loader) checkSubcontainerHostFSAccess(conf *config.Config, spec *specs.Spec, mountConfs []specutils.GoferMountConf, hasDevGofer bool, cid string) error {
+	if l.root.conf.DisableSeccomp {
+		return nil
+	}
+	need, err := containerHostFSAccess(conf, spec, mountConfs, l.mountHints, hasDevGofer)
+	if err != nil {
+		return err
+	}
+	if need <= l.hostFS {
+		return nil
+	}
+	if !l.root.conf.DirectFS {
+		return fmt.Errorf("container %q needs %v access to the host filesystem, but directfs is disabled for the sandbox", cid, need)
+	}
+	if !l.noRootContainer.enabled && specutils.SpecContainerType(l.root.spec) == specutils.ContainerTypeUnspecified {
+		return fmt.Errorf("container %q needs %v access to the host filesystem, but the seccomp filters of the sandbox only allow %v (annotate the root container as a sandbox or use --no-root-container for multi-container sandboxes)", cid, need, l.hostFS)
+	}
+	return fmt.Errorf("container %q needs %v access to the host filesystem, but the seccomp filters of the sandbox only allow %v", cid, need, l.hostFS)
+}
+
+func (l *Loader) prepareSeccompFilters(hostFS filter.HostFSAccess) error {
+	if hostFS < filter.HostFSNone || hostFS > filter.HostFSReadWrite {
+		return fmt.Errorf("invalid host filesystem access level: %v", hostFS)
+	}
+	if l.procSelfFD == 0 {
+		return fmt.Errorf("invalid procSelfFD: 0")
+	}
+	if !l.root.conf.DisableSeccomp && hostFS != filter.HostFSNone && l.procSelfFD < 0 {
+		return fmt.Errorf("host filesystem access level %v requires procSelfFD", hostFS)
+	}
 	if l.PreSeccompCallback != nil {
 		l.PreSeccompCallback()
+		l.startupTimer.Reached("pre-seccomp callback done")
+	}
+	if !l.root.conf.DisableSeccomp && hostFS == filter.HostFSNone && l.procSelfFD > 0 {
+		gofer.SetProcSelfFD(-1)
+		if err := unix.Close(l.procSelfFD); err != nil {
+			return fmt.Errorf("closing procSelfFD: %w", err)
+		}
+		l.procSelfFD = -1
+	}
+	return nil
+}
+
+func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
+	if err := l.prepareSeccompFilters(hostFS); err != nil {
+		return err
 	}
 	if l.root.conf.DisableSeccomp {
 		log.Warningf("*** SECCOMP WARNING: syscall filter is DISABLED. Running in less secure mode.")
@@ -1067,20 +1557,32 @@ func (l *Loader) installSeccompFilters() error {
 				return fmt.Errorf("NVIDIA capabilities: %w", err)
 			}
 		}
+		madvFree, err := filter.HostSupportsMadvFree()
+		if err != nil {
+			return err
+		}
+		if !madvFree {
+			log.Infof("SECURITY: Host kernel does not support MADV_FREE, falling back to MADV_DONTNEED")
+		}
 		opts := filter.Options{
 			Platform:              l.k.Platform.SeccompInfo(),
 			HostNetwork:           hostnet,
 			HostNetworkRawSockets: hostnet && l.root.conf.EnableRaw,
-			HostFilesystem:        l.root.conf.DirectFS,
+			HostFS:                hostFS,
+			NoMadvFree:            !madvFree,
+			CheckpointDirectIO:    l.root.conf.Checkpointable == config.CheckpointableDirectIO,
+			ProcSelfFD:            uint32(l.procSelfFD),
 			ProfileEnable:         l.root.conf.ProfileEnable,
 			NVProxy:               nvproxyEnabled,
 			NVProxyCaps:           nvproxyCaps,
 			TPUProxy:              specutils.TPUProxyEnabled(l.root.spec, l.root.conf),
+			RDMAProxy:             specutils.RDMAEnabled(l.root.spec, l.root.conf),
 			ControllerFD:          uint32(l.ctrl.srv.FD()),
 			CgoEnabled:            config.CgoEnabled,
 			PluginNetwork:         l.root.conf.Network == config.NetworkPlugin,
+			VendorSyscalls:        filter.HostVendorSyscalls(),
 		}
-		if err := filter.Install(opts); err != nil {
+		if err := filter.Install(opts, l.startupTimer); err != nil {
 			return fmt.Errorf("installing seccomp filters: %w", err)
 		}
 	}
@@ -1088,8 +1590,13 @@ func (l *Loader) installSeccompFilters() error {
 }
 
 // Run runs the root container.
+//
+// +checklocksexclude:l.mu
 func (l *Loader) Run() error {
 	err := l.run()
+	if err == nil && l.PostStartCallback != nil {
+		l.PostStartCallback()
+	}
 	l.ctrl.manager.startResultChan <- err
 	if err != nil {
 		// Give the controller some time to send the error to the
@@ -1102,6 +1609,26 @@ func (l *Loader) Run() error {
 	return nil
 }
 
+// startupHeapReleaseIdleDelay is how long the application must stay idle
+// before the Sentry returns its free startup heap memory to the host.
+const startupHeapReleaseIdleDelay = 250 * gtime.Millisecond
+
+// releaseStartupHeapWhenIdle returns the free Sentry heap memory to the host
+// when the application is next idle for startupHeapReleaseIdleDelay. If a
+// release is already pending, it does nothing.
+func (l *Loader) releaseStartupHeapWhenIdle() {
+	if !l.startupHeapReleasePending.CompareAndSwap(false, true) {
+		return
+	}
+	k := l.k
+	go func() {
+		k.WaitForIdle(startupHeapReleaseIdleDelay)
+		l.startupHeapReleasePending.Store(false)
+		l.freeOSMemory()
+	}()
+}
+
+// +checklocksexclude:l.mu
 func (l *Loader) run() error {
 	if l.root.conf.Network == config.NetworkHost {
 		// Delay host network configuration to this point because network namespace
@@ -1111,6 +1638,7 @@ func (l *Loader) run() error {
 		if err := s.Configure(l.root.conf.EnableRaw); err != nil {
 			return err
 		}
+		l.startupTimer.Reached("host network configured")
 	}
 
 	l.mu.Lock()
@@ -1132,43 +1660,55 @@ func (l *Loader) run() error {
 			if err := l.ConfigureNetwork(l.k.RootNetworkNamespace().Stack()); err != nil {
 				return err
 			}
+			l.startupTimer.Reached("network configured")
+		}
+
+		if err := l.pinRing.Finalize(); err != nil {
+			log.Warningf("PERF: Cannot pin files to the pin ring: %v. This slows down gVisor sandbox teardown.", err)
 		}
 
 		// Finally done with all configuration. Setup filters before user code
 		// is loaded.
-		if err := l.installSeccompFilters(); err != nil {
+		hostFS := l.rootHostFSAccess()
+		if err := l.installSeccompFilters(hostFS); err != nil {
 			return err
 		}
+		l.hostFS = hostFS
+		l.startupTimer.Reached("seccomp filters installed")
 
-		// Create the root container init task. It will begin running
-		// when the kernel is started.
-		var (
-			tg  *kernel.ThreadGroup
-			err error
-		)
-		tg, ep.tty, err = l.createContainerProcess(&l.root)
-		if err != nil {
-			return err
-		}
+		if !l.noRootContainer.enabled {
+			// Create the root container init task. It will begin running
+			// when the kernel is started.
+			l.root.procArgs.StartupTimeline = l.startupTimer.Fork("root container")
+			var (
+				tg  *kernel.ThreadGroup
+				err error
+			)
+			tg, ep.tty, err = l.createContainerProcess(&l.root)
+			if err != nil {
+				return err
+			}
+			l.startupTimer.Reached("root container created")
 
-		if seccheck.Global.Enabled(seccheck.PointContainerStart) {
-			evt := pb.Start{
-				Id:       l.sandboxID,
-				Cwd:      l.root.spec.Process.Cwd,
-				Args:     l.root.spec.Process.Args,
-				Terminal: l.root.spec.Process.Terminal,
+			if seccheck.Global.Enabled(seccheck.PointContainerStart) {
+				evt := pb.Start{
+					Id:       l.sandboxID,
+					Cwd:      l.root.spec.Process.Cwd,
+					Args:     l.root.spec.Process.Args,
+					Terminal: l.root.spec.Process.Terminal,
+				}
+				fields := seccheck.Global.GetFieldSet(seccheck.PointContainerStart)
+				if fields.Local.Contains(seccheck.FieldContainerStartEnv) {
+					evt.Env = l.root.spec.Process.Env
+				}
+				if !fields.Context.Empty() {
+					evt.ContextData = &pb.ContextData{}
+					kernel.LoadSeccheckData(tg.Leader(), fields.Context, evt.ContextData)
+				}
+				_ = seccheck.Global.SentToSinks(func(c seccheck.Sink) error {
+					return c.ContainerStart(context.Background(), fields, &evt)
+				})
 			}
-			fields := seccheck.Global.GetFieldSet(seccheck.PointContainerStart)
-			if fields.Local.Contains(seccheck.FieldContainerStartEnv) {
-				evt.Env = l.root.spec.Process.Env
-			}
-			if !fields.Context.Empty() {
-				evt.ContextData = &pb.ContextData{}
-				kernel.LoadSeccheckData(tg.Leader(), fields.Context, evt.ContextData)
-			}
-			_ = seccheck.Global.SentToSinks(func(c seccheck.Sink) error {
-				return c.ContainerStart(context.Background(), fields, &evt)
-			})
 		}
 	case restoringUnstarted:
 		// If we are restoring, we do not want to create a process.
@@ -1176,9 +1716,16 @@ func (l *Loader) run() error {
 		return fmt.Errorf("Loader.Run() called in unexpected state=%s", l.state)
 	}
 
-	ep.tg = l.k.GlobalInit()
+	if !l.noRootContainer.enabled {
+		ep.tg = l.k.GlobalInit()
+	}
 	if ns, ok := specutils.GetNS(specs.PIDNamespace, l.root.spec); ok {
+		// The root container's process always runs in the root PID namespace.
+		// Record it alongside the path so that a subcontainer naming the same
+		// path joins it.
 		ep.pidnsPath = ns.Path
+		ep.pidns = l.k.RootPIDNamespace()
+		ep.pidns.IncRef()
 	}
 
 	// Handle signals by forwarding them to the root container process
@@ -1189,29 +1736,56 @@ func (l *Loader) run() error {
 			panic("Signal-induced panic")
 		}
 
+		if l.root.conf.DumpGoroutinesSignal > 0 && sig == linux.Signal(l.root.conf.DumpGoroutinesSignal) {
+			log.TracebackAll("Received non-fatal dump signal %s (%d)", unix.Signal(sig), sig)
+			return
+		}
+
+		// No root container to forward to: SIGTERM and SIGINT stop the
+		// sandbox, the rest are dropped.
+		if l.noRootContainer.enabled {
+			switch sig {
+			case linux.SIGTERM, linux.SIGINT:
+				log.Infof("Received external signal %d, stopping sandbox", sig)
+				l.noRootContainer.stop()
+			default:
+				log.Infof("Received external signal %d, ignoring: sandbox has no root container", sig)
+			}
+			return
+		}
+
 		// Otherwise forward to root container.
-		deliveryMode := DeliverToProcess
+		deliveryMode := sentryapi.DeliverToProcess
 		if l.root.spec.Process.Terminal {
 			// Since we are running with a console, we should forward the signal to
 			// the foreground process group so that job control signals like ^C can
 			// be handled properly.
-			deliveryMode = DeliverToForegroundProcessGroup
+			deliveryMode = sentryapi.DeliverToForegroundProcessGroup
 		}
 		log.Infof("Received external signal %d, mode: %s", sig, deliveryMode)
 		if err := l.signal(l.sandboxID, 0, int32(sig), deliveryMode); err != nil {
 			log.Warningf("error sending signal %d to container %q: %s", sig, l.sandboxID, err)
 		}
 	})
+	l.startupTimer.Reached("signal forwarding started")
 
 	log.Infof("Process should have started...")
 	l.watchdog.Start()
 	if err := l.k.Start(); err != nil {
 		return err
 	}
+	// LINT.IfChange
+	l.startupTimer.Reached("kernel started")
+	// LINT.ThenChange(../container/boot_bench_test.go)
+	l.root.procArgs.StartupTimeline.End()
+	l.root.procArgs.StartupTimeline = nil
 	switch l.state {
 	case created:
 		l.state = started
+		l.releaseStartupHeapWhenIdle()
 	case restoringUnstarted:
+		// A restored sandbox releases its startup heap once the restore is
+		// complete, in containerManager.onRestoreDone.
 		l.state = restoringStarted
 	default:
 		panic(fmt.Sprintf("state=%s in Loader.run() should be impossible", l.state))
@@ -1220,6 +1794,8 @@ func (l *Loader) run() error {
 }
 
 // createSubcontainer creates a new container inside the sandbox.
+//
+// +checklocksexclude:l.mu
 func (l *Loader) createSubcontainer(cid string, tty *fd.FD) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -1235,6 +1811,8 @@ func (l *Loader) createSubcontainer(cid string, tty *fd.FD) error {
 // startSubcontainer starts a child container. It returns the thread group ID of
 // the newly created process. Used FDs are either closed or released. It's safe
 // for the caller to close any remaining files upon return.
+//
+// +checklocksexclude:l.mu
 func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid string, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, goferMountConfs []specutils.GoferMountConf, rootfsUpperTarFD *fd.FD) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -1249,6 +1827,10 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 		return fmt.Errorf("trying to start a deleted container %q", cid)
 	}
 
+	if err := l.checkSubcontainerHostFSAccess(conf, spec, goferMountConfs, devGoferFD != nil, cid); err != nil {
+		return err
+	}
+
 	// Create credentials. We reuse the root user namespace because the
 	// sentry currently supports only 1 mount namespace, which is tied to a
 	// single user namespace. Thus we must run in the same user namespace
@@ -1260,10 +1842,22 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 	var pidns *kernel.PIDNamespace
 	if ns, ok := specutils.GetNS(specs.PIDNamespace, spec); ok {
 		if ns.Path != "" {
-			for _, p := range l.processes {
-				if ns.Path == p.pidnsPath {
+			for eid, p := range l.processes {
+				if ns.Path != p.pidnsPath {
+					continue
+				}
+				if p.tg != nil {
 					log.Debugf("Joining PID namespace named %q", ns.Path)
-					pidns = p.tg.PIDNamespace()
+					pidns = p.pidns
+					pidns.IncRef()
+					break
+				}
+				// The sandbox's entry has no thread group; its PID namespace
+				// is the root one.
+				if l.noRootContainer.enabled && eid.cid == l.sandboxID {
+					log.Debugf("Joining sandbox PID namespace named %q", ns.Path)
+					pidns = l.k.RootPIDNamespace()
+					pidns.IncRef()
 					break
 				}
 			}
@@ -1272,7 +1866,10 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 			log.Warningf("PID namespace %q not found, running in new PID namespace", ns.Path)
 			pidns = l.k.RootPIDNamespace().NewChild(l.k.SupervisorContext(), l.k, l.k.RootUserNamespace())
 		}
+		// Publish the namespace, not just the path, so that containers joining it
+		// do not depend on this container ever starting.
 		ep.pidnsPath = ns.Path
+		ep.pidns = pidns
 	} else {
 		pidns = l.k.RootPIDNamespace()
 	}
@@ -1360,8 +1957,9 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 	if err != nil {
 		return nil, nil, fmt.Errorf("importing fds: %w", err)
 	}
-	// CreateProcess takes a reference on fdTable if successful. We won't need
-	// ours either way.
+	// CreateProcess takes its own reference if it succeeds.
+	defer fdTable.DecRef(ctx)
+	info.procArgs.StartupTimeline.Reached("FD table created")
 	info.procArgs.FDTable = fdTable
 
 	if ttyFile != nil {
@@ -1394,12 +1992,30 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 	}
 	l.startGoferMonitor(info)
 
-	if l.root.cid == l.sandboxID && !l.root.conf.MountCgroupV2 {
-		// Mounts cgroups for all the controllers.
-		if err := l.mountCgroupMounts(info.conf, info.procArgs.Credentials); err != nil {
-			return nil, nil, err
+	if l.root.cid == l.sandboxID {
+		if l.root.conf.InSandboxCgroup == config.InSandboxCgroupV2 {
+			if err := l.setupCgroup2(); err != nil {
+				return nil, nil, err
+			}
+		} else {
+			// Mounts cgroups for all the controllers.
+			if err := l.mountCgroupMounts(info.conf, info.procArgs.Credentials); err != nil {
+				return nil, nil, err
+			}
 		}
 	}
+	if l.root.conf.InSandboxCgroup == config.InSandboxCgroupV2 {
+		// Create the container's cgroup and resolve its cgroup namespace
+		// before the container's mounts are set up, so that its
+		// /sys/fs/cgroup mount is rooted per the namespace.
+		cgCleanup, err := l.setupContainerCgroup2(info)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer cgCleanup()
+	}
+	info.procArgs.StartupTimeline.Reached("cgroups mounted")
+
 	// We can share l.sharedMounts with containerMounter since l.mu is locked.
 	// Hence, mntr must only be used within this function (while l.mu is locked).
 	mntr := l.newContainerMounter(info)
@@ -1418,26 +2034,34 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 	if err != nil {
 		return nil, nil, err
 	}
+	info.procArgs.StartupTimeline.Reached("exec user home resolved")
+
+	if ttyFile != nil {
+		if exposed, err := fdimport.ExposeConsole(ctx, info.procArgs.MountNamespace, info.procArgs.FDTable, ttyFile); err != nil {
+			log.Warningf("Console is not exposed in devpts: %v", err)
+		} else {
+			ttyFile = exposed
+		}
+	}
 
 	// Create and start the new process.
 	tg, _, err := l.k.CreateProcess(info.procArgs)
 	if err != nil {
 		return nil, nil, fmt.Errorf("creating process: %w", err)
 	}
-	// CreateProcess takes a reference on FDTable if successful.
-	info.procArgs.FDTable.DecRef(ctx)
 
 	// Install seccomp filters with the new task if there are any.
-	program, err := buildOCISeccompProgram(info.conf, info.spec)
+	filter, err := buildOCISeccompFilter(info.conf, info.spec)
 	if err != nil {
 		return nil, nil, err
 	}
-	if program != nil {
+	if filter != nil {
 		task := tg.Leader()
 		// NOTE: It seems Flags are ignored by runc so we ignore them too.
-		if err := task.AppendSyscallFilter(*program, true); err != nil {
+		if err := task.AppendSyscallFilter(*filter, true); err != nil {
 			return nil, nil, fmt.Errorf("appending seccomp filters: %w", err)
 		}
+		info.procArgs.StartupTimeline.Reached("OCI seccomp filters applied")
 	}
 
 	return tg, ttyFile, nil
@@ -1463,39 +2087,49 @@ func (l *Loader) startGoferMonitor(info *containerInfo) {
 		log.Warningf("could not find a suitable gofer FD to monitor")
 		return
 	}
-	go func() {
-		log.Debugf("Monitoring gofer health for container %q", info.cid)
-		events := []unix.PollFd{
-			{
-				Fd:     int32(goferFD),
-				Events: unix.POLLHUP | unix.POLLRDHUP,
-			},
-		}
-		_, _, err := specutils.RetryEintr(func() (uintptr, uintptr, error) {
-			// Use ppoll instead of poll because it's already allowed in seccomp.
-			n, err := unix.Ppoll(events, nil, nil)
-			return uintptr(n), 0, err
-		})
-		if err != nil {
-			panic(fmt.Sprintf("Error monitoring gofer FDs: %s", err))
-		}
+	go l.monitorGofer(info.cid, goferFD)
+}
 
-		l.mu.Lock()
-		defer l.mu.Unlock()
+// monitorGofer waits for goferFD to disconnect and kills cid's processes if
+// any task in cid has not yet begun exiting. It returns true if SIGKILL was
+// sent (for testing).
+func (l *Loader) monitorGofer(cid string, goferFD int) bool {
+	log.Debugf("Monitoring gofer health for container %q", cid)
+	events := []unix.PollFd{
+		{
+			Fd:     int32(goferFD),
+			Events: unix.POLLHUP | unix.POLLRDHUP,
+		},
+	}
+	_, _, err := specutils.RetryEintr(func() (uintptr, uintptr, error) {
+		// Use ppoll instead of poll because it's already allowed in seccomp.
+		n, err := unix.Ppoll(events, nil, nil)
+		return uintptr(n), 0, err
+	})
+	if err != nil {
+		panic(fmt.Sprintf("Error monitoring gofer FDs: %s", err))
+	}
 
-		// The gofer could have been stopped due to a normal container shutdown.
-		// Check if the container has not stopped yet.
-		if tg, _ := l.tryThreadGroupFromIDLocked(execID{cid: info.cid}); tg != nil {
-			log.Infof("Gofer socket disconnected, killing container %q", info.cid)
-			if err := l.signalAllProcesses(info.cid, int32(linux.SIGKILL)); err != nil {
-				log.Warningf("Error killing container %q after gofer stopped: %s", info.cid, err)
-			}
-		}
-	}()
+	tg, err := l.threadGroupFromID(execID{cid: cid})
+	if tg == nil {
+		log.Debugf("Gofer socket disconnected for container %q, no running thread group (%v); skipping SIGKILL", cid, err)
+		return false
+	}
+	if !l.k.HasNonExitingContainerTasks(cid) {
+		log.Debugf("Gofer socket disconnected for container %q, but all tasks are exiting; skipping SIGKILL", cid)
+		return false
+	}
+	log.Infof("Gofer socket disconnected, killing container %q", cid)
+	if err := l.signalAllProcesses(cid, int32(linux.SIGKILL)); err != nil {
+		log.Warningf("Error killing container %q after gofer stopped: %s", cid, err)
+	}
+	return true
 }
 
 // destroySubcontainer stops a container if it is still running and cleans up
 // its filesystem.
+//
+// +checklocksexclude:l.mu
 func (l *Loader) destroySubcontainer(cid string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -1523,18 +2157,25 @@ func (l *Loader) destroySubcontainer(cid string) error {
 	// No more failure from this point on.
 
 	// Remove all container thread groups from the map.
-	for key := range l.processes {
+	for key, ep := range l.processes {
 		if key.cid == cid {
+			ep.releasePIDNamespace(l.k.SupervisorContext())
 			delete(l.processes, key)
 		}
 	}
 	// Cleanup the device gofer.
 	l.k.RemoveDevGofer(l.k.ContainerName(cid))
+	l.unregisterContainerLocked(cid)
+
+	if l.root.conf.InSandboxCgroup == config.InSandboxCgroupV2 {
+		l.removeContainerCgroup2(cid)
+	}
 
 	log.Debugf("Container destroyed, cid: %s", cid)
 	return nil
 }
 
+// +checklocksexclude:l.mu
 func (l *Loader) executeAsync(args *control.ExecArgs) (kernel.ThreadID, error) {
 	// Hold the lock for the entire operation to ensure that exec'd process is
 	// added to 'processes' in case it races with destroyContainer().
@@ -1574,20 +2215,33 @@ func (l *Loader) executeAsync(args *control.ExecArgs) (kernel.ThreadID, error) {
 	}
 	args.PIDNamespace = tg.PIDNamespace()
 
-	args.Limits, err = createLimitSet(l.root.spec, specutils.TPUProxyEnabled(l.root.spec, l.root.conf))
-	if err != nil {
-		return 0, fmt.Errorf("creating limits: %w", err)
+	if l.root.conf.InSandboxCgroup == config.InSandboxCgroupV2 {
+		// Join the container's cgroup and cgroup namespace, like Linux's
+		// runc exec does.
+		leader := tg.Leader()
+		args.InitialCgroupV2 = leader.Cgroup2()
+		if cgroupns := leader.GetCgroupNamespace(); cgroupns != nil {
+			args.CgroupNamespace = cgroupns
+			defer cgroupns.DecRef(sctx)
+		}
 	}
 
 	containerName := l.k.ContainerName(args.ContainerID)
 	spec := l.containerSpecs[containerName]
-	if spec != nil {
-		seccompProgram, err := buildOCISeccompProgram(l.root.conf, spec)
-		if err != nil {
-			return 0, err
-		}
-		args.SeccompProgram = seccompProgram
+	if spec == nil {
+		return 0, fmt.Errorf("container %q spec not found", args.ContainerID)
 	}
+
+	args.Limits, err = createLimitSet(spec, specutils.TPUProxyEnabled(spec, l.root.conf))
+	if err != nil {
+		return 0, fmt.Errorf("creating limits: %w", err)
+	}
+
+	seccompFilter, err := buildOCISeccompFilter(l.root.conf, spec)
+	if err != nil {
+		return 0, err
+	}
+	args.SeccompFilter = seccompFilter
 
 	// Start the process.
 	proc := control.Proc{Kernel: l.k}
@@ -1607,6 +2261,8 @@ func (l *Loader) executeAsync(args *control.ExecArgs) (kernel.ThreadID, error) {
 }
 
 // waitContainer waits for the init process of a container to exit.
+//
+// +checklocksexclude:l.mu
 func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
 	l.mu.Lock()
 	state := l.state
@@ -1616,6 +2272,21 @@ func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
 		l.mu.Unlock()
 		log.Infof("Restore is completed, trying to wait for container %q again.", cid)
 		return l.waitContainer(cid, waitStatus)
+	}
+	if l.noRootContainer.enabled && cid == l.sandboxID {
+		l.mu.Unlock()
+		// Status 1 if restore failed, else 0 once the sandbox stops.
+		if state != restoreFailed {
+			l.noRootContainer.waitExit()
+			l.mu.Lock()
+			state = l.state
+			l.mu.Unlock()
+		}
+		*waitStatus = 0
+		if state == restoreFailed {
+			*waitStatus = 1
+		}
+		return nil
 	}
 	tg, err := l.tryThreadGroupFromIDLocked(execID{cid: cid})
 	l.mu.Unlock()
@@ -1661,6 +2332,7 @@ func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
 	return nil
 }
 
+// +checklocksexclude:l.mu
 func (l *Loader) waitRestore() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -1675,6 +2347,7 @@ func (l *Loader) waitRestore() error {
 	return l.restoreErr
 }
 
+// +checklocksexclude:l.mu
 func (l *Loader) waitPID(tgid kernel.ThreadID, cid string, waitStatus *uint32) error {
 	if tgid <= 0 {
 		return fmt.Errorf("PID (%d) must be positive", tgid)
@@ -1752,8 +2425,20 @@ func (l *Loader) RegisterExitMetrics() {
 	})
 }
 
-// WaitExit waits for the root container to exit, and returns its exit status.
+// WaitExit waits for the sandbox to finish and returns the root container's
+// exit status, or zero if there is no root container.
 func (l *Loader) WaitExit() linux.WaitStatus {
+	if l.noRootContainer.enabled {
+		// Not k.WaitExited(): it returns as soon as nothing is running and
+		// blocks new tasks, so the sandbox could never take another container.
+		l.noRootContainer.waitExit()
+		// Kill whatever is left and wait for it: Destroy releases the kernel
+		// next.
+		l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+		l.k.WaitExited()
+		return 0
+	}
+
 	// Wait for container.
 	l.k.WaitExited()
 
@@ -1773,16 +2458,17 @@ func newRootNetworkNamespace(conf *config.Config, clock tcpip.Clock, userns *aut
 		if conf.EnableRaw && !specutils.HasCapabilities(capability.CAP_NET_RAW) {
 			return nil, fmt.Errorf("configuring network=host with raw sockets requires CAP_NET_RAW capability")
 		}
-		// No network namespacing support for hostinet yet, hence creator is nil.
-		return inet.NewRootNamespace(hostinet.NewStack(), nil, userns), nil
+		// The root namespace is backed by the host network stack. A child
+		// network namespace (unshare(CLONE_NEWNET)) cannot share it, and with a
+		// nil creator it gets no stack at all: no loopback device and
+		// EAFNOSUPPORT from socket(AF_INET). Give children the same
+		// loopback-only netstack that network=none uses instead: a working
+		// 127.0.0.1, and no device that reaches the host network.
+		creator := newSandboxNetstackCreator(conf, clock, uid)
+		return inet.NewRootNamespace(hostinet.NewStack(), creator, userns), nil
 
 	case config.NetworkNone, config.NetworkSandbox:
-		creator := &sandboxNetstackCreator{
-			clock:                    clock,
-			allowPacketEndpointWrite: conf.AllowPacketEndpointWrite,
-			allowLiveTCPMigration:    conf.AllowLiveTCPMigration,
-			uid:                      uid,
-		}
+		creator := newSandboxNetstackCreator(conf, clock, uid)
 		s, err := creator.newEmptySandboxNetworkStack()
 		if err != nil {
 			return nil, err
@@ -1850,21 +2536,76 @@ func (c *sandboxNetstackCreator) newEmptySandboxNetworkStack() (*netstack.Stack,
 		}
 	}
 
+	if err := setTCPDelayedACK(s.Stack, c.tcpDelayedACK); err != nil {
+		return nil, err
+	}
+
 	return s, nil
 }
 
-// sandboxNetstackCreator implements kernel.NetworkStackCreator.
+// setTCPDelayedACK sets tcpip.TCPDelayedACKEnabled on s.
+func setTCPDelayedACK(s *stack.Stack, mode config.TCPDelayedACK) error {
+	opt := tcpip.TCPDelayedACKEnabled(mode == config.TCPDelayedACKEnabled)
+	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+		return fmt.Errorf("SetTransportProtocolOption(%d, &%T(%t)): %s", tcp.ProtocolNumber, opt, opt, err)
+	}
+	return nil
+}
+
+// sandboxNetstackCreator implements inet.NetworkStackCreator and
+// inet.RestoreNetworkStackCreator.
 //
 // +stateify savable
 type sandboxNetstackCreator struct {
 	clock                    tcpip.Clock
 	allowPacketEndpointWrite bool
 	allowLiveTCPMigration    bool
+	tcpDelayedACK            config.TCPDelayedACK
 	uid                      uniqueid.Provider
 }
 
-// CreateStack implements kernel.NetworkStackCreator.CreateStack.
+var _ inet.RestoreNetworkStackCreator = (*sandboxNetstackCreator)(nil)
+
+func newSandboxNetstackCreator(conf *config.Config, clock tcpip.Clock, uid uniqueid.Provider) *sandboxNetstackCreator {
+	return &sandboxNetstackCreator{
+		clock:                    clock,
+		allowPacketEndpointWrite: conf.AllowPacketEndpointWrite,
+		allowLiveTCPMigration:    conf.AllowLiveTCPMigration,
+		tcpDelayedACK:            conf.TCPDelayedACK,
+		uid:                      uid,
+	}
+}
+
+// CreateStack implements inet.NetworkStackCreator.CreateStack.
+//
+// Like Linux, it creates the loopback interface administratively DOWN and with
+// no addresses. The application brings it up with RTM_NEWLINK (IFF_UP), at
+// which point netstack assigns the default loopback addresses, just as the
+// Linux kernel does. The initial network namespace is configured separately in
+// Network.CreateLinksAndRoutes and keeps its addresses and UP state.
+//
+// Without SIOCSIFFLAGS support, applications such as nsjail fail to bring
+// the loopback interface up with ioctl(2). See
+// https://github.com/google/gvisor/pull/15559.
 func (c *sandboxNetstackCreator) CreateStack() (inet.Stack, error) {
+	return c.createStack(false /* loopbackUp */)
+}
+
+// CreateStackForRestore implements
+// inet.RestoreNetworkStackCreator.CreateStackForRestore.
+//
+// TODO(gvisor.dev/issue/4595): Restore non-root network namespaces from their
+// saved state. Until then, the loopback interface of a restored namespace is
+// UP and has the default loopback addresses, which is the state that
+// applications usually leave it in.
+func (c *sandboxNetstackCreator) CreateStackForRestore() (inet.Stack, error) {
+	return c.createStack(true /* loopbackUp */)
+}
+
+// createStack creates a network stack with a loopback interface. If loopbackUp
+// is true, the loopback interface is UP and has the default loopback
+// addresses. Otherwise, it is DOWN and has no addresses.
+func (c *sandboxNetstackCreator) createStack(loopbackUp bool) (inet.Stack, error) {
 	s, err := c.newEmptySandboxNetworkStack()
 	if err != nil {
 		return nil, err
@@ -1876,14 +2617,19 @@ func (c *sandboxNetstackCreator) CreateStack() (inet.Stack, error) {
 	if nicID != linux.LOOPBACK_IFINDEX {
 		return nil, fmt.Errorf("loopback device should always have index %d, got %d", linux.LOOPBACK_IFINDEX, nicID)
 	}
-	link := DefaultLoopbackLink
-	linkEP := ethernet.New(loopback.New())
+	link := sentryapi.DefaultLoopbackLink
+	linkEP := ethernet.NewWithNetworkMTU(loopback.New())
 	opts := stack.NICOptions{
 		Name:               link.Name,
 		DeliverLinkPackets: true,
+		Disabled:           !loopbackUp,
+	}
+	var addrs []sentryapi.IPWithPrefix
+	if loopbackUp {
+		addrs = link.Addresses
 	}
 
-	if err := n.createNICWithAddrs(nicID, linkEP, opts, link.Addresses); err != nil {
+	if err := n.createNICWithAddrs(nicID, linkEP, opts, addrs); err != nil {
 		return nil, err
 	}
 
@@ -1895,25 +2641,27 @@ func (c *sandboxNetstackCreator) CreateStack() (inet.Stack, error) {
 // option, the signal may be sent directly to the indicated process, to all
 // processes in the container, or to the foreground process group. pid is
 // relative to the root PID namespace, not the container's.
-func (l *Loader) signal(cid string, pid, signo int32, mode SignalDeliveryMode) error {
+//
+// +checklocksexclude:l.mu
+func (l *Loader) signal(cid string, pid, signo int32, mode sentryapi.SignalDeliveryMode) error {
 	if pid < 0 {
 		return fmt.Errorf("PID (%d) must be positive", pid)
 	}
 
 	switch mode {
-	case DeliverToProcess:
+	case sentryapi.DeliverToProcess:
 		if err := l.signalProcess(cid, kernel.ThreadID(pid), signo); err != nil {
 			return fmt.Errorf("signaling process in container %q PID %d: %w", cid, pid, err)
 		}
 		return nil
 
-	case DeliverToForegroundProcessGroup:
+	case sentryapi.DeliverToForegroundProcessGroup:
 		if err := l.signalForegrondProcessGroup(cid, kernel.ThreadID(pid), signo); err != nil {
 			return fmt.Errorf("signaling foreground process group in container %q PID %d: %w", cid, pid, err)
 		}
 		return nil
 
-	case DeliverToAllProcesses:
+	case sentryapi.DeliverToAllProcesses:
 		if pid != 0 {
 			return fmt.Errorf("PID (%d) cannot be set when signaling all processes", pid)
 		}
@@ -1926,7 +2674,7 @@ func (l *Loader) signal(cid string, pid, signo int32, mode SignalDeliveryMode) e
 		}
 		return nil
 
-	case DeliverToProcessGroup:
+	case sentryapi.DeliverToProcessGroup:
 		if pid == 0 {
 			return fmt.Errorf("PGID must be set when signaling a process group")
 		}
@@ -1942,6 +2690,8 @@ func (l *Loader) signal(cid string, pid, signo int32, mode SignalDeliveryMode) e
 
 // signalProcess sends signal to process in the given container. tgid is
 // relative to the root PID namespace, not the container's.
+//
+// +checklocksexclude:l.mu
 func (l *Loader) signalProcess(cid string, tgid kernel.ThreadID, signo int32) error {
 	execTG, err := l.threadGroupFromID(execID{cid: cid, pid: tgid})
 	if err == nil {
@@ -1964,6 +2714,8 @@ func (l *Loader) signalProcess(cid string, tgid kernel.ThreadID, signo int32) er
 
 // signalForegrondProcessGroup looks up foreground process group from the TTY
 // for the given "tgid" inside container "cid", and send the signal to it.
+//
+// +checklocksexclude:l.mu
 func (l *Loader) signalForegrondProcessGroup(cid string, tgid kernel.ThreadID, signo int32) error {
 	l.mu.Lock()
 	tg, err := l.tryThreadGroupFromIDLocked(execID{cid: cid, pid: tgid})
@@ -2009,6 +2761,10 @@ func (l *Loader) signalAllProcesses(cid string, signo int32) error {
 	// Pause the kernel to prevent new processes from being created while
 	// the signal is delivered. This prevents process leaks when SIGKILL is
 	// sent to the entire container.
+	//
+	// TODO(gvisor.dev/issue/18121): Prevent racing forks without a sandbox-wide
+	// Kernel.Pause(), which can wedge if an exiting task is blocked in an
+	// uninterruptible FUSE flush against an in-sandbox FUSE server.
 	l.k.Pause()
 	defer l.k.Unpause()
 	return l.k.SendContainerSignal(cid, &linux.SignalInfo{Signo: signo})
@@ -2039,6 +2795,8 @@ func (l *Loader) signalProcessGroup(cid string, pgid kernel.ProcessGroupID, sign
 // threadGroupFromID is similar to tryThreadGroupFromIDLocked except that it
 // acquires mutex before calling it and fails in case container hasn't started
 // yet.
+//
+// +checklocksexclude:l.mu
 func (l *Loader) threadGroupFromID(key execID) (*kernel.ThreadGroup, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -2118,7 +2876,9 @@ func createFDTable(ctx context.Context, console bool, stdioFDs []*fd.FD, passFDs
 // represent a two connections each copying to each other (read ends to write ends) in goroutines.
 // The proxies are stored and can be cleaned up, or clean up after themselves if the connection
 // is broken.
-func (l *Loader) portForward(opts *PortForwardOpts) error {
+//
+// +checklocksexclude:l.mu
+func (l *Loader) portForward(opts *sentryapi.PortForwardOpts) error {
 	// Validate that we have a stream FD to write to. If this happens then
 	// it means there is a misbehaved urpc client or a bug has occurred.
 	if len(opts.Files) != 1 {
@@ -2211,6 +2971,7 @@ func (l *Loader) importFD(ctx context.Context, f *os.File) (*vfs.FileDescription
 	return fd, nil
 }
 
+// +checklocksexclude:l.mu
 func (l *Loader) containerCount() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -2226,26 +2987,27 @@ func (l *Loader) containerCount() int {
 	return containers
 }
 
+// +checklocksexclude:l.mu
 func (l *Loader) pidsCount(cid string) (int, error) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if _, err := l.tryThreadGroupFromIDLocked(execID{cid: cid}); err != nil {
+	_, err := l.tryThreadGroupFromIDLocked(execID{cid: cid})
+	l.mu.Unlock()
+	if err != nil {
 		// Container doesn't exist.
 		return 0, err
 	}
 	return l.k.TaskSet().Root.NumTasksPerContainer(cid), nil
 }
 
-func (l *Loader) networkStats() ([]*NetworkInterface, error) {
-	var stats []*NetworkInterface
+func (l *Loader) networkStats() ([]*sentryapi.NetworkInterface, error) {
+	var stats []*sentryapi.NetworkInterface
 	stack := l.k.RootNetworkNamespace().Stack()
 	for _, i := range stack.Interfaces() {
 		var stat inet.StatDev
 		if err := stack.Statistics(&stat, i.Name); err != nil {
 			return nil, err
 		}
-		stats = append(stats, &NetworkInterface{
+		stats = append(stats, &sentryapi.NetworkInterface{
 			Name:      i.Name,
 			RxBytes:   stat[0],
 			RxPackets: stat[1],
@@ -2269,6 +3031,7 @@ func (l *Loader) findProcessLocked(key execID) (*execProcess, error) {
 	return ep, nil
 }
 
+// +checklocksexclude:l.mu
 func (l *Loader) registerContainer(spec *specs.Spec, cid string) string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -2276,67 +3039,100 @@ func (l *Loader) registerContainer(spec *specs.Spec, cid string) string {
 	return l.registerContainerLocked(spec, cid)
 }
 
+// unnamedContainerPrefix starts the names given to containers that have none.
+// Such containers must be restored in the order they were created.
+const unnamedContainerPrefix = "__no_name_"
+
 // +checklocks:l.mu
 func (l *Loader) registerContainerLocked(spec *specs.Spec, cid string) string {
 	containerName := specutils.ContainerName(spec)
 	if len(containerName) == 0 {
-		// If no name was provided, require containers to be restored in the same order
-		// they were created.
-		containerName = "__no_name_" + strconv.Itoa(len(l.containerIDs))
+		containerName = unnamedContainerPrefix + strconv.Itoa(l.nextUnnamed)
 	}
-
-	l.containerIDs[containerName] = cid
-	l.containerSpecs[containerName] = spec
+	l.registerContainerNameLocked(spec, cid, containerName)
 	return containerName
 }
 
-func (l *Loader) getContainerSpec(containerName string) *specs.Spec {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.containerSpecs[containerName]
-}
-
-// SpecEnviron returns the environment variables for the given container from
-// the container spec it was created with.
-func (l *Loader) SpecEnviron(containerName string) []string {
-	spec := l.getContainerSpec(containerName)
-	if spec == nil {
-		log.Warningf("Container spec not found for container %q", containerName)
-		return nil
+// registerContainerNameLocked registers container cid under containerName.
+//
+// +checklocks:l.mu
+func (l *Loader) registerContainerNameLocked(spec *specs.Spec, cid, containerName string) {
+	if n, ok := unnamedContainerNumber(containerName); ok && n >= l.nextUnnamed {
+		l.nextUnnamed = n + 1
 	}
-	return spec.Process.Env
+	l.containerIDs[containerName] = cid
+	l.containerSpecs[containerName] = spec
 }
 
-func (l *Loader) containerRuntimeState(cid string) ContainerRuntimeState {
+// unregisterContainerLocked forgets container cid, unless its name already
+// belongs to another container.
+//
+// +checklocks:l.mu
+func (l *Loader) unregisterContainerLocked(cid string) {
+	containerName := l.k.ContainerName(cid)
+	if l.containerIDs[containerName] == cid {
+		delete(l.containerIDs, containerName)
+		delete(l.containerSpecs, containerName)
+	}
+}
+
+// unnamedContainerNumber returns the number in a name given to a container
+// that has none.
+func unnamedContainerNumber(containerName string) (int, bool) {
+	s, ok := strings.CutPrefix(containerName, unnamedContainerPrefix)
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.Atoi(s)
+	return n, err == nil
+}
+
+// +checklocksexclude:l.mu
+func (l *Loader) containerRuntimeState(cid string) sentryapi.ContainerRuntimeState {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	exec, ok := l.processes[execID{cid: cid}]
 	if !ok {
 		// Can't distinguish between invalid CID and stopped container, assume that
 		// CID is valid.
-		return RuntimeStateStopped
+		return sentryapi.RuntimeStateStopped
 	}
 	if exec.tg == nil {
 		if l.state == restoreFailed {
-			return RuntimeStateStopped
+			return sentryapi.RuntimeStateStopped
 		}
 		if _, ok := l.failedToStart[cid]; ok {
-			return RuntimeStateStopped
+			return sentryapi.RuntimeStateStopped
 		}
 		// Container has no thread group assigned, so it has not started yet.
-		return RuntimeStateCreating
+		return sentryapi.RuntimeStateCreating
 	}
-	if exec.tg.Leader().ExitState() == kernel.TaskExitNone {
-		// Init process is still running.
-		return RuntimeStateRunning
+	if exec.tg.HasNonExitingTasks() {
+		// Init process thread group is still running.
+		return sentryapi.RuntimeStateRunning
 	}
 	// Init process has stopped, but no one has called wait on it yet.
-	return RuntimeStateStopped
+	return sentryapi.RuntimeStateStopped
 }
 
-// GetContainerSpecs returns the container specs map.
+// GetContainerSpecs returns a copy of the container specs map.
+//
+// +checklocksexclude:l.mu
 func (l *Loader) GetContainerSpecs() map[string]*specs.Spec {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.containerSpecs
+	return maps.Clone(l.containerSpecs)
+}
+
+// signalUnkillablePolicy maps the runsc config signal-unkillable policy
+// to the corresponding kernel policy.
+func signalUnkillablePolicy(p config.SignalUnkillablePolicy) kernel.SignalUnkillablePolicy {
+	switch p {
+	case config.SignalUnkillableLinux:
+		return kernel.SignalUnkillableLinux
+	case config.SignalUnkillableNone:
+		return kernel.SignalUnkillableNone
+	default:
+		return kernel.SignalUnkillableNone
+	}
 }

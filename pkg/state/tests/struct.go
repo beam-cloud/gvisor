@@ -16,7 +16,40 @@ package tests
 
 import (
 	"context"
+	"net/netip"
+	"time"
 )
+
+// +stateify savable
+type netipContainer struct {
+	address         netip.Addr
+	prefix          netip.Prefix
+	addressPort     netip.AddrPort
+	addressPointer  *netip.Addr
+	prefixPointer   *netip.Prefix
+	addrPortPointer *netip.AddrPort
+	addresses       []netip.Addr
+	prefixes        []netip.Prefix
+	addressPorts    []netip.AddrPort
+	byAddress       map[netip.Addr]int
+	byPrefix        map[netip.Prefix]int
+	byAddressPort   map[netip.AddrPort]int
+	values          []any
+}
+
+// +stateify savable
+type timeContainer struct {
+	timestamp time.Time
+	pointer   *time.Time
+}
+
+// valueLoadStruct saves an int as an int64-based type. The import alias
+// used by the conversion tag is declared with the hooks in load.go.
+//
+// +stateify savable
+type valueLoadStruct struct {
+	v int `state:".(clock.Duration)"`
+}
 
 type unregisteredEmptyStruct struct{}
 
@@ -108,4 +141,28 @@ type multiName struct {
 	_, b, c string
 	x, y    int64
 	z       int32
+}
+
+// +stateify savable
+type zeroSizedOther struct{}
+
+// +stateify savable
+type zeroSizedNestedLeaf struct{}
+
+// +stateify savable
+type zeroSizedNested struct {
+	child zeroSizedNestedLeaf
+}
+
+// +stateify savable
+type zeroSizedArrayElement struct{}
+
+// +stateify savable
+type zeroSizedFields struct {
+	leading   savableEmptyStruct
+	duplicate savableEmptyStruct
+	other     zeroSizedOther
+	nested    zeroSizedNested
+	array     [2]zeroSizedArrayElement
+	value     int64
 }

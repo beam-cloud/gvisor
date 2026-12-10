@@ -18,10 +18,13 @@ package seccomp
 
 import (
 	"fmt"
+	"math"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/abi/sentry"
 	"gvisor.dev/gvisor/pkg/bpf"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/seccomp"
@@ -30,29 +33,86 @@ import (
 )
 
 var (
-	killThreadAction = seccomp.KillThread
-	trapAction       = seccomp.Trap
-	// runc always returns EPERM as the errorcode for SECCOMP_RET_ERRNO
+	killThreadAction  = seccomp.KillThread
+	killProcessAction = seccomp.KillProcess
+	trapAction        = seccomp.Trap
+	// errnoAction is the default errno returned for SCMP_ACT_ERRNO when the
+	// rule (or the profile's defaultErrnoRet) does not request a specific one,
+	// matching runc's default.
 	errnoAction = seccomp.ReturnError.Code(uint16(unix.EPERM))
-	// runc always returns EPERM as the errorcode for SECCOMP_RET_TRACE
+	// traceAction is the default code returned for SCMP_ACT_TRACE when the
+	// rule (or the profile's defaultErrnoRet) does not request a specific one,
+	// matching runc's default.
 	traceAction = seccomp.Trace.Code(uint16(unix.EPERM))
 	allowAction = seccomp.Allow
+	logAction   = seccomp.Log
 )
 
-// BuildProgram generates a bpf program based on the given OCI seccomp
+// BuildFilter generates a seccomp filter based on the given OCI seccomp
 // config.
-func BuildProgram(s *specs.LinuxSeccomp) (bpf.Program, error) {
-	defaultAction, err := convertAction(s.DefaultAction)
+func BuildFilter(s *specs.LinuxSeccomp) (kernel.SyscallFilter, error) {
+	defaultAction, err := convertAction(s.DefaultAction, s.DefaultErrnoRet)
 	if err != nil {
-		return bpf.Program{}, fmt.Errorf("secomp default action: %w", err)
+		return kernel.SyscallFilter{}, fmt.Errorf("seccomp default action: %w", err)
 	}
-	ruleset, err := convertRules(s)
+	rules, err := convertRules(s)
 	if err != nil {
-		return bpf.Program{}, fmt.Errorf("invalid seccomp rules: %w", err)
+		return kernel.SyscallFilter{}, fmt.Errorf("invalid seccomp rules: %w", err)
+	}
+	return buildFilter(rules, defaultAction)
+}
+
+// buildFilter generates a seccomp filter from the rules.
+func buildFilter(rules []ociRule, defaultAction seccomp.Action) (kernel.SyscallFilter, error) {
+	defaultBPFAction := defaultAction.BPF(linux.SECCOMP_RET_KILL_PROCESS)
+	actions := syscallActions(rules, defaultBPFAction)
+	// fixedAction returns the action that the filter holds for a syscall
+	// number, if there is one.
+	fixedAction := func(sysno uintptr) (linux.BPFAction, bool) {
+		if sysno > sentry.MaxSyscallNum {
+			return 0, false
+		}
+		sa, ok := actions[sysno]
+		if !ok {
+			return defaultBPFAction, true
+		}
+		return sa.action, sa.fixed
+	}
+	// The program only has the syscalls for which the filter evaluates it.
+	program, err := buildProgram(rules, defaultAction, func(sysno uintptr) bool {
+		_, fixed := fixedAction(sysno)
+		return !fixed
+	})
+	if err != nil {
+		return kernel.SyscallFilter{}, err
+	}
+	return kernel.NewSyscallFilterWithFixedActions(nativeArchAuditNo, program, func(sysno int32) (linux.BPFAction, bool) {
+		return fixedAction(uintptr(sysno))
+	}), nil
+}
+
+// buildProgram generates a BPF program from the rules for the syscall numbers
+// that `include` selects.
+func buildProgram(rules []ociRule, defaultAction seccomp.Action, include func(sysno uintptr) bool) (bpf.Program, error) {
+	ruleSets := make([]seccomp.RuleSet, 0, len(rules))
+	for _, r := range rules {
+		sysRules := seccomp.NewSyscallRules()
+		for _, sysno := range r.sysnos {
+			if include(sysno) {
+				sysRules.Add(sysno, r.rule)
+			}
+		}
+		if sysRules.Size() == 0 {
+			continue
+		}
+		ruleSets = append(ruleSets, seccomp.RuleSet{
+			Rules:  sysRules,
+			Action: r.action,
+		})
 	}
 
 	prog := &seccomp.Program{
-		RuleSets: ruleset,
+		RuleSets: ruleSets,
 		Options: seccomp.ProgramOptions{
 			DefaultAction: defaultAction,
 			BadArchAction: killThreadAction,
@@ -71,6 +131,55 @@ func BuildProgram(s *specs.LinuxSeccomp) (bpf.Program, error) {
 	return program, nil
 }
 
+// syscallAction is the action of the rules for one syscall number.
+type syscallAction struct {
+	// action is the action of the first rule for the syscall.
+	action linux.BPFAction
+
+	// fixed is true if the result of the filter is independent of
+	// syscall arguments.
+	fixed bool
+
+	// final is true if a rule matches all arguments. The rules after it
+	// never match.
+	final bool
+}
+
+// syscallActions returns the action of each syscall number in `rules`.
+// The first matching rule gives the action of a syscall. `defaultAction`
+// applies when no rule matches. `seccomp.Program` applies its `RuleSets` in
+// the same way.
+func syscallActions(rules []ociRule, defaultAction linux.BPFAction) map[uintptr]syscallAction {
+	numSysnos := 0
+	for _, r := range rules {
+		numSysnos += len(r.sysnos)
+	}
+	actions := make(map[uintptr]syscallAction, numSysnos)
+	for _, r := range rules {
+		action := r.action.BPF(defaultAction)
+		for _, sysno := range r.sysnos {
+			sa, ok := actions[sysno]
+			switch {
+			case !ok:
+				sa = syscallAction{action: action, fixed: true}
+			case sa.final:
+				continue
+			case sa.action != action:
+				sa.fixed = false
+			}
+			_, sa.final = r.rule.(seccomp.MatchAll)
+			actions[sysno] = sa
+		}
+	}
+	for sysno, sa := range actions {
+		if !sa.final && sa.action != defaultAction {
+			sa.fixed = false
+			actions[sysno] = sa
+		}
+	}
+	return actions
+}
+
 // lookupSyscallNo gets the syscall number for the syscall with the given name
 // for the given architecture.
 func lookupSyscallNo(arch uint32, name string) (uint32, error) {
@@ -82,7 +191,7 @@ func lookupSyscallNo(arch uint32, name string) (uint32, error) {
 	case linux.AUDIT_ARCH_AARCH64:
 		table = slinux.ARM64
 	}
-	// LINT.ThenChange(:KnownArchs)
+	// LINT.ThenChange(../seccomp.go:knownSeccompArchs)
 	if table == nil {
 		return 0, fmt.Errorf("unsupported architecture: %d", arch)
 	}
@@ -93,50 +202,88 @@ func lookupSyscallNo(arch uint32, name string) (uint32, error) {
 	return uint32(n), nil
 }
 
-// convertAction converts a LinuxSeccompAction to BPFAction
-func convertAction(act specs.LinuxSeccompAction) (seccomp.Action, error) {
-	// TODO(gvisor.dev/issue/3124): Update specs package to include ActLog and ActKillProcess.
+// convertAction converts a LinuxSeccompAction to BPFAction. errnoRet is the
+// errnoRet (or defaultErrnoRet) requested by the OCI profile for this action,
+// or nil if it requested none. It is only meaningful for ActErrno and
+// ActTrace and, as in runc, is silently ignored for every other action.
+func convertAction(act specs.LinuxSeccompAction, errnoRet *uint) (seccomp.Action, error) {
 	// LINT.IfChange
 	switch act {
-	case specs.ActKill:
+	case specs.ActKill, specs.ActKillThread:
 		return killThreadAction, nil
+	case specs.ActKillProcess:
+		return killProcessAction, nil
 	case specs.ActTrap:
 		return trapAction, nil
 	case specs.ActErrno:
-		return errnoAction, nil
+		return withErrnoRet(errnoAction, errnoRet)
 	case specs.ActTrace:
-		return traceAction, nil
+		return withErrnoRet(traceAction, errnoRet)
+	case specs.ActLog:
+		return logAction, nil
 	case specs.ActAllow:
 		return allowAction, nil
 	default:
 		return seccomp.Default, fmt.Errorf("invalid action: %v", act)
 	}
-	// LINT.ThenChange(:KnownActions)
+	// LINT.ThenChange(../seccomp.go:knownSeccompActions)
 }
 
-// convertRules converts OCI linux seccomp rules into RuleSets that can be used by
-// the seccomp package to build a seccomp program.
-func convertRules(s *specs.LinuxSeccomp) ([]seccomp.RuleSet, error) {
+// withErrnoRet overrides the return code of act with errnoRet, if set. act
+// must be errnoAction or traceAction; callers must not use it for other
+// actions, as they carry no return code.
+//
+// errnoRet is only meaningful for SCMP_ACT_ERRNO and SCMP_ACT_TRACE. OCI
+// profiles may nonetheless set it on other actions; runc silently accepts
+// that, so runsc must too, and convertAction therefore never calls this for
+// those actions.
+func withErrnoRet(act seccomp.Action, errnoRet *uint) (seccomp.Action, error) {
+	if errnoRet == nil {
+		return act, nil
+	}
+	if *errnoRet > math.MaxUint16 {
+		return seccomp.Default, fmt.Errorf("errnoRet %d does not fit in 16 bits", *errnoRet)
+	}
+	return act.Code(uint16(*errnoRet)), nil
+}
+
+// ociRule is one entry of `specs.LinuxSeccomp.Syscalls`.
+type ociRule struct {
+	// sysnos are the syscall numbers that the rule applies to.
+	sysnos []uintptr
+
+	// rule matches the syscall arguments.
+	// It is `seccomp.MatchAll` if the entry has no argument conditions.
+	rule seccomp.SyscallRule
+
+	// action applies when `rule` matches.
+	action seccomp.Action
+}
+
+// convertRules converts the OCI seccomp rules of `s` to `ociRule`s. It keeps
+// the order of the rules.
+func convertRules(s *specs.LinuxSeccomp) ([]ociRule, error) {
 	// NOTE: Architectures are only really relevant when calling 32bit syscalls
 	// on a 64bit system. Since we don't support that in gVisor anyway, we
 	// ignore Architectures and only test against the native architecture.
 
-	var rulesets []seccomp.RuleSet
+	rules := make([]ociRule, 0, len(s.Syscalls))
 
 	for _, syscall := range s.Syscalls {
-		sysRules := seccomp.NewSyscallRules()
-
-		action, err := convertAction(syscall.Action)
+		action, err := convertAction(syscall.Action, syscall.ErrnoRet)
 		if err != nil {
 			return nil, err
 		}
 
 		// Args
-		rule, err := convertArgs(syscall.Args)
-		if err != nil {
-			return nil, err
+		var rule seccomp.SyscallRule = seccomp.MatchAll{}
+		if len(syscall.Args) > 0 {
+			if rule, err = convertArgs(syscall.Args); err != nil {
+				return nil, err
+			}
 		}
 
+		sysnos := make([]uintptr, 0, len(syscall.Names))
 		for _, name := range syscall.Names {
 			syscallNo, err := lookupSyscallNo(nativeArchAuditNo, name)
 			if err != nil {
@@ -147,24 +294,25 @@ func convertRules(s *specs.LinuxSeccomp) ([]seccomp.RuleSet, error) {
 				continue
 			}
 
-			sysRules.Add(uintptr(syscallNo), rule)
+			sysnos = append(sysnos, uintptr(syscallNo))
 		}
 
-		rulesets = append(rulesets, seccomp.RuleSet{
-			Rules:  sysRules,
-			Action: action,
+		rules = append(rules, ociRule{
+			sysnos: sysnos,
+			rule:   rule,
+			action: action,
 		})
 	}
 
-	return rulesets, nil
+	return rules, nil
 }
 
 // convertArgs converts an OCI seccomp argument rule to a list of seccomp.Rule.
 func convertArgs(args []specs.LinuxSeccompArg) (seccomp.SyscallRule, error) {
-	argCounts := make([]uint, 6)
+	var argCounts [seccomp.RuleIP]uint
 
 	for _, arg := range args {
-		if arg.Index > 6 {
+		if arg.Index >= uint(len(argCounts)) {
 			return nil, fmt.Errorf("invalid index: %d", arg.Index)
 		}
 
@@ -235,68 +383,6 @@ func convertRule(arg specs.LinuxSeccompArg, perArg *seccomp.PerArg) error {
 	default:
 		return fmt.Errorf("unsupported operand: %q", arg.Op)
 	}
-	// LINT.ThenChange(:KnownOperators)
+	// LINT.ThenChange(../seccomp.go:knownSeccompOperators)
 	return nil
-}
-
-// KnownActions returns a list of all supported seccomp actions.
-// Used by `runsc features`.
-func KnownActions() []string {
-	// LINT.IfChange
-	return []string{
-		string(specs.ActKill),
-		string(specs.ActTrap),
-		string(specs.ActErrno),
-		string(specs.ActTrace),
-		string(specs.ActAllow),
-	}
-	// LINT.ThenChange(:convertAction)
-}
-
-// KnownOperators returns a list of all supported seccomp operators.
-// Used by `runsc features`.
-func KnownOperators() []string {
-	// LINT.IfChange
-	return []string{
-		string(specs.OpEqualTo),
-		string(specs.OpNotEqual),
-		string(specs.OpGreaterThan),
-		string(specs.OpGreaterEqual),
-		string(specs.OpLessThan),
-		string(specs.OpLessEqual),
-		string(specs.OpMaskedEqual),
-	}
-	// LINT.ThenChange(:convertRule)
-}
-
-// KnownArchs returns a list of all supported seccomp architectures.
-// Used by `runsc features`.
-func KnownArchs() []string {
-	// LINT.IfChange
-	return []string{
-		string(specs.ArchX86_64),
-		string(specs.ArchAARCH64),
-	}
-	// LINT.ThenChange(:lookupSyscallNo)
-}
-
-// KnownFlags returns a list of all supported seccomp flags.
-// Used by `runsc features`.
-func KnownFlags() []string {
-	// LINT.IfChange
-	return []string{
-		"SECCOMP_FILTER_FLAG_TSYNC",
-	}
-	// LINT.ThenChange(../../../test/syscalls/linux/seccomp.cc)
-}
-
-// SupportedFlags returns a list of all supported seccomp flags.
-// This list may be a subset of one returned by KnownFlags.
-// Used by `runsc features`.
-func SupportedFlags() []string {
-	// LINT.IfChange
-	return []string{
-		"SECCOMP_FILTER_FLAG_TSYNC",
-	}
-	// LINT.ThenChange(../../../test/syscalls/linux/seccomp.cc)
 }

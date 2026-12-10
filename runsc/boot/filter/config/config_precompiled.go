@@ -22,10 +22,8 @@ import (
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
+	_ "gvisor.dev/gvisor/pkg/sentry/platform/platforms" // Register platforms to precompile filters for.
 	"gvisor.dev/gvisor/pkg/sync"
-
-	// Import platforms that we need to precompile filters for.
-	_ "gvisor.dev/gvisor/pkg/sentry/platform/platforms"
 )
 
 // Variable names used in precompiled filters.
@@ -36,6 +34,10 @@ const (
 
 	// selfPIDVarName is the variable name for the current process ID.
 	selfPIDVarName = "self_pid"
+
+	// procSelfFDVarName is the variable name for `Options.ProcSelfFD` used in
+	// the precompiled seccomp filters.
+	procSelfFDVarName = "proc_self_fd"
 )
 
 // allPrecompiledPlatforms returns a list of `platform.SeccompInfo` instances
@@ -73,16 +75,40 @@ func optionsToPrecompile() ([]Options, error) {
 			return newOpts, nil
 		},
 
-		// Only precompile options with host networking disabled.
+		// Precompile various networking options.
 		func(opt Options) ([]Options, error) {
-			opt.HostNetwork = false
-			return []Options{opt}, nil
+			netstack := opt
+			netstack.HostNetwork = false
+			netstack.HostNetworkRawSockets = false
+			hostNet := opt
+			hostNet.HostNetwork = true
+			hostNet.HostNetworkRawSockets = false
+			hostNetRaw := opt
+			hostNetRaw.HostNetwork = true
+			hostNetRaw.HostNetworkRawSockets = true
+			return []Options{netstack, hostNet, hostNetRaw}, nil
 		},
 
-		// Only precompile options with DirectFS enabled.
+		// Precompile options for each level of host filesystem access.
 		func(opt Options) ([]Options, error) {
-			opt.HostFilesystem = true
-			return []Options{opt}, nil
+			readWrite := opt
+			readWrite.HostFS = HostFSReadWrite
+			readWriteExistingFiles := opt
+			readWriteExistingFiles.HostFS = HostFSReadWriteExistingFiles
+			readOnly := opt
+			readOnly.HostFS = HostFSReadOnly
+			none := opt
+			none.HostFS = HostFSNone
+			return []Options{readWrite, readWriteExistingFiles, readOnly, none}, nil
+		},
+
+		// Expand checkpoints with direct I/O vs not.
+		func(opt Options) ([]Options, error) {
+			directIOYes := opt
+			directIOYes.CheckpointDirectIO = true
+			directIONo := opt
+			directIONo.CheckpointDirectIO = false
+			return []Options{directIOYes, directIONo}, nil
 		},
 
 		// Expand NVProxy and its possible configurations.
@@ -111,6 +137,37 @@ func optionsToPrecompile() ([]Options, error) {
 			tpuProxyNo.TPUProxy = false
 			return []Options{tpuProxyYes, tpuProxyNo}, nil
 		},
+
+		// Expand RDMAProxy vs not.
+		func(opt Options) ([]Options, error) {
+			rdmaProxyYes := opt
+			rdmaProxyYes.RDMAProxy = true
+			rdmaProxyNo := opt
+			rdmaProxyNo.RDMAProxy = false
+			return []Options{rdmaProxyYes, rdmaProxyNo}, nil
+		},
+
+		// Expand the sets of vendor syscalls that may be available.
+		func(opt Options) ([]Options, error) {
+			noVendorSyscalls := opt
+			noVendorSyscalls.VendorSyscalls = nil
+			opts := []Options{noVendorSyscalls}
+			for _, names := range vendorSyscallSetsToPrecompile {
+				optCopy := opt
+				optCopy.VendorSyscalls = precompiledseccomp.PrecompileSyscallNumbers(names...)
+				opts = append(opts, optCopy)
+			}
+			return opts, nil
+		},
+
+		// A device proxy opens host device files for writing on a directory
+		// FD. Of the directfs levels, only HostFSReadWrite allows that.
+		func(opt Options) ([]Options, error) {
+			if opt.HostFS != HostFSNone && opt.HostFS != HostFSReadWrite && (opt.NVProxy || opt.TPUProxy || opt.RDMAProxy) {
+				return nil, nil
+			}
+			return []Options{opt}, nil
+		},
 	} {
 		var newOpts []Options
 		for _, opt := range opts {
@@ -127,6 +184,10 @@ func optionsToPrecompile() ([]Options, error) {
 
 // PrecompiledPrograms returns the set of seccomp programs to precompile.
 func PrecompiledPrograms() ([]precompiledseccomp.Program, error) {
+	return precompiledPrograms(precompiledseccomp.Parallelism())
+}
+
+func precompiledPrograms(parallelism int) ([]precompiledseccomp.Program, error) {
 	opts, err := optionsToPrecompile()
 	if err != nil {
 		return nil, err
@@ -134,6 +195,7 @@ func PrecompiledPrograms() ([]precompiledseccomp.Program, error) {
 	programs := make([]precompiledseccomp.Program, len(opts))
 	var programsMu sync.Mutex
 	var errGroup errgroup.Group
+	errGroup.SetLimit(parallelism)
 	for i, opt := range opts {
 		i, opt := i, opt
 		errGroup.Go(func() error {

@@ -19,10 +19,12 @@ package context
 import (
 	"bytes"
 	"context"
+	"net/netip"
 	"testing"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checker"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
@@ -54,40 +56,34 @@ const (
 
 var (
 	// StackAddr is the IPv4 address assigned to the stack.
-	StackAddr = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x01"))
+	StackAddr = netip.AddrFrom4([4]byte{10, 0, 0, 1})
 
 	// TestAddr is the source address for packets sent to the stack via the
 	// link layer endpoint.
-	TestAddr = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x02"))
+	TestAddr = netip.AddrFrom4([4]byte{10, 0, 0, 2})
 
 	// StackV6Addr is the IPv6 address assigned to the stack.
-	StackV6Addr = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"))
+	StackV6Addr = netip.MustParseAddr("a00::1")
 
 	// TestV6Addr is the source address for packets sent to the stack via
 	// the link layer endpoint.
-	TestV6Addr = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02"))
+	TestV6Addr = netip.MustParseAddr("a00::2")
 
 	// StackV4MappedAddr is StackAddr as a mapped v6 address.
-	StackV4MappedAddr = tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff" + string(StackAddr.AsSlice())))
+	StackV4MappedAddr = netip.AddrFrom16(StackAddr.As16())
 
 	// TestV4MappedAddr is TestAddr as a mapped v6 address.
-	TestV4MappedAddr = tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff" + string(TestAddr.AsSlice())))
+	TestV4MappedAddr = netip.AddrFrom16(TestAddr.As16())
 
 	// V4MappedWildcardAddr is the mapped v6 representation of 0.0.0.0.
-	V4MappedWildcardAddr = tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\x00\x00\x00\x00"))
+	V4MappedWildcardAddr = netip.MustParseAddr("::ffff:0.0.0.0")
 )
 
 // StackAddrWithPrefix is StackAddr with its associated prefix length.
-var StackAddrWithPrefix = tcpip.AddressWithPrefix{
-	Address:   StackAddr,
-	PrefixLen: 24,
-}
+var StackAddrWithPrefix = netip.PrefixFrom(StackAddr, 24)
 
 // StackV6AddrWithPrefix is StackV6Addr with its associated prefix length.
-var StackV6AddrWithPrefix = tcpip.AddressWithPrefix{
-	Address:   StackV6Addr,
-	PrefixLen: header.IIDOffsetInIPv6Address * 8,
-}
+var StackV6AddrWithPrefix = netip.PrefixFrom(StackV6Addr, header.IIDOffsetInIPv6Address*8)
 
 // Headers is used to represent the TCP header fields when building a
 // new packet.
@@ -127,6 +123,15 @@ type Options struct {
 	// MTU indicates the maximum transmission unit on the link layer.
 	MTU uint32
 
+	// RXChecksumOffload indicates that the link layer validates inbound
+	// checksums.
+	RXChecksumOffload bool
+
+	// LinkWriteError, if not nil, is called with each batch of outbound
+	// packets. If it returns an error, the batch is dropped and the error is
+	// returned to the stack.
+	LinkWriteError func(stack.PacketBufferList) tcpip.Error
+
 	// Clock that is used by Stack.
 	Clock tcpip.Clock
 
@@ -136,6 +141,20 @@ type Options struct {
 	// EnableExperimentIPOption indicates whether the NIC is responsible for
 	// passing the experiment IP option.
 	EnableExperimentIPOption bool
+}
+
+// writeErrorEndpoint is a link endpoint that may fail writes.
+type writeErrorEndpoint struct {
+	stack.LinkEndpoint
+	writeError func(stack.PacketBufferList) tcpip.Error
+}
+
+// WritePackets implements stack.LinkEndpoint.WritePackets.
+func (e *writeErrorEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	if err := e.writeError(pkts); err != nil {
+		return 0, err
+	}
+	return e.LinkEndpoint.WritePackets(pkts)
 }
 
 // Context provides an initialized Network stack and a link layer endpoint
@@ -247,9 +266,15 @@ func NewWithOpts(t *testing.T, opts Options) *Context {
 	// Some of the congestion control tests send up to 640 packets, we so
 	// set the channel size to 1000.
 	ep := channel.New(1000, opts.MTU, "")
+	if opts.RXChecksumOffload {
+		ep.LinkEPCapabilities |= stack.CapabilityRXChecksumOffload
+	}
 	wep := stack.LinkEndpoint(ep)
 	if testing.Verbose() {
 		wep = sniffer.New(ep)
+	}
+	if opts.LinkWriteError != nil {
+		wep = &writeErrorEndpoint{wep, opts.LinkWriteError}
 	}
 	nicOpts := stack.NICOptions{Name: "nic1", EnableExperimentIPOption: opts.EnableExperimentIPOption}
 	if err := s.CreateNICWithOptions(1, wep, nicOpts); err != nil {
@@ -335,6 +360,7 @@ func (c *Context) CheckNoPacketTimeout(errMsg string, wait time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
 	if pkt := c.linkEP.ReadContext(ctx); pkt != nil {
+		pkt.DecRef()
 		c.t.Fatal(errMsg)
 	}
 }
@@ -359,26 +385,7 @@ func (c *Context) GetPacketWithTimeout(timeout time.Duration) *buffer.View {
 	}
 	defer pkt.DecRef()
 
-	if got, want := pkt.NetworkProtocolNumber, ipv4.ProtocolNumber; got != want {
-		c.t.Fatalf("got pkt.NetworkProtocolNumber = %d, want = %d", got, want)
-	}
-
-	// Just check that the stack set the transport protocol number for outbound
-	// TCP messages.
-	// TODO(gvisor.dev/issues/3810): Remove when protocol numbers are part
-	// of the headerinfo.
-	if got, want := pkt.TransportProtocolNumber, tcp.ProtocolNumber; got != want {
-		c.t.Fatalf("got pkt.TransportProtocolNumber = %d, want = %d", got, want)
-	}
-
-	view := pkt.ToView()
-
-	if pkt.GSOOptions.Type != stack.GSONone && pkt.GSOOptions.L3HdrLen != header.IPv4MinimumSize {
-		c.t.Errorf("got L3HdrLen = %d, want = %d", pkt.GSOOptions.L3HdrLen, header.IPv4MinimumSize)
-	}
-
-	checker.IPv4(c.t, view, checker.SrcAddr(StackAddr), checker.DstAddr(TestAddr))
-	return view
+	return c.packetView(pkt)
 }
 
 // GetPacket reads a packet from the link layer endpoint and verifies
@@ -409,6 +416,14 @@ func (c *Context) GetPacketNonBlocking() *buffer.View {
 	}
 	defer pkt.DecRef()
 
+	return c.packetView(pkt)
+}
+
+// packetView validates an outgoing IPv4 packet and completes any checksum
+// offload on its returned copy. It does not segment the aggregate GSO packet.
+func (c *Context) packetView(pkt *stack.PacketBuffer) *buffer.View {
+	c.t.Helper()
+
 	if got, want := pkt.NetworkProtocolNumber, ipv4.ProtocolNumber; got != want {
 		c.t.Fatalf("got pkt.NetworkProtocolNumber = %d, want = %d", got, want)
 	}
@@ -422,8 +437,39 @@ func (c *Context) GetPacketNonBlocking() *buffer.View {
 	}
 
 	view := pkt.ToView()
+	cu := cleanup.Make(view.Release)
+	defer cu.Clean()
+
+	if pkt.GSOOptions.Type != stack.GSONone && pkt.GSOOptions.L3HdrLen != header.IPv4MinimumSize {
+		c.t.Errorf("got L3HdrLen = %d, want = %d", pkt.GSOOptions.L3HdrLen, header.IPv4MinimumSize)
+	}
 
 	checker.IPv4(c.t, view, checker.SrcAddr(StackAddr), checker.DstAddr(TestAddr))
+	if gso := pkt.GSOOptions; gso.NeedsCsum {
+		if got, want := gso.Type, stack.GSOTCPv4; got != want {
+			c.t.Fatalf("GSO type = %v, want %v", got, want)
+		}
+		ip := header.IPv4(view.AsSlice())
+		if got, want := gso.L3HdrLen, uint16(ip.HeaderLength()); got != want {
+			c.t.Fatalf("GSO L3 header length = %d, want %d", got, want)
+		}
+		if got, want := gso.CsumOffset, uint16(header.TCPChecksumOffset); got != want {
+			c.t.Fatalf("GSO checksum offset = %d, want %d", got, want)
+		}
+		tcp := header.TCP(ip.Payload())
+		want := header.PseudoHeaderChecksum(header.TCPProtocolNumber, ip.SourceAddress(), ip.DestinationAddress(), uint16(len(tcp)))
+		if got := tcp.Checksum(); got != want {
+			c.t.Fatalf("partial TCP checksum = %d, want %d", got, want)
+		}
+	}
+	if pkt.GSOOptions.NeedsCsum {
+		// The channel has no host to complete CHECKSUM_PARTIAL. Finish the
+		// verified pseudo-header seed on the copy so ordinary TCP checkers
+		// can inspect the aggregate GSO packet without mutating the packet.
+		tcp := header.TCP(header.IPv4(view.AsSlice()).Payload())
+		tcp.SetChecksum(^checksum.Checksum(tcp, 0))
+	}
+	cu.Release()
 	return view
 }
 
@@ -470,7 +516,7 @@ func (c *Context) BuildSegment(payload []byte, h *Headers) buffer.Buffer {
 
 // BuildSegmentWithAddrs builds a TCP segment based on the given Headers,
 // payload and source and destination IPv4 addresses.
-func (c *Context) BuildSegmentWithAddrs(payload []byte, h *Headers, src, dst tcpip.Address) buffer.Buffer {
+func (c *Context) BuildSegmentWithAddrs(payload []byte, h *Headers, src, dst netip.Addr) buffer.Buffer {
 	// Allocate a buffer for data and headers.
 	buf := make([]byte, header.TCPMinimumSize+header.IPv4MinimumSize+len(h.TCPOpts)+len(payload))
 	copy(buf[len(buf)-len(payload):], payload)
@@ -520,6 +566,11 @@ func (c *Context) SendSegment(s buffer.Buffer) {
 	c.linkEP.InjectInbound(ipv4.ProtocolNumber, pkt)
 }
 
+// InjectInbound injects an inbound packet into the link layer endpoint.
+func (c *Context) InjectInbound(protocol tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) {
+	c.linkEP.InjectInbound(protocol, pkt)
+}
+
 // SendPacket builds and sends a TCP segment(with the provided payload & TCP
 // headers) in an IPv4 packet via the link layer endpoint.
 func (c *Context) SendPacket(payload []byte, h *Headers) {
@@ -533,7 +584,7 @@ func (c *Context) SendPacket(payload []byte, h *Headers) {
 // SendPacketWithAddrs builds and sends a TCP segment(with the provided payload
 // & TCPheaders) in an IPv4 packet via the link layer endpoint using the
 // provided source and destination IPv4 addresses.
-func (c *Context) SendPacketWithAddrs(payload []byte, h *Headers, src, dst tcpip.Address) {
+func (c *Context) SendPacketWithAddrs(payload []byte, h *Headers, src, dst netip.Addr) {
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		Payload: c.BuildSegmentWithAddrs(payload, h, src, dst),
 	})
@@ -661,8 +712,11 @@ func (c *Context) GetV6Packet() *buffer.View {
 		c.t.Fatalf("got pkt.NetworkProtocolNumber = %d, want = %d", got, want)
 	}
 	v := pkt.ToView()
+	cu := cleanup.Make(v.Release)
+	defer cu.Clean()
 
 	checker.IPv6(c.t, v, checker.SrcAddr(StackV6Addr), checker.DstAddr(TestV6Addr))
+	cu.Release()
 	return v
 }
 
@@ -675,7 +729,7 @@ func (c *Context) SendV6Packet(payload []byte, h *Headers) {
 // SendV6PacketWithAddrs builds and sends an IPv6 Packet via the link layer
 // endpoint of the context using the provided source and destination IPv6
 // addresses.
-func (c *Context) SendV6PacketWithAddrs(payload []byte, h *Headers, src, dst tcpip.Address) {
+func (c *Context) SendV6PacketWithAddrs(payload []byte, h *Headers, src, dst netip.Addr) {
 	// Allocate a buffer for data and headers.
 	buf := make([]byte, header.TCPMinimumSize+header.IPv6MinimumSize+len(payload)+len(h.TCPOpts))
 	copy(buf[len(buf)-len(payload):], payload)
@@ -1228,7 +1282,7 @@ func (c *Context) PassiveConnectWithOptions(maxPayload, wndScale int, synOptions
 		checker.DstPort(TestPort),
 		checker.TCPFlags(header.TCPFlagAck | header.TCPFlagSyn),
 		checker.TCPAckNum(uint32(iss) + 1),
-		checker.TCPSynOptions(header.TCPSynOptions{MSS: synOptions.MSS, WS: wndScale, SACKPermitted: synOptions.SACKPermitted && c.SACKEnabled()}),
+		checker.TCPSynOptions(header.TCPSynOptions{MSS: synOptions.MSS, WS: wndScale}),
 	}
 
 	// If TS option was enabled in the original SYN then add a checker to
@@ -1284,7 +1338,7 @@ func (c *Context) PassiveConnectWithOptions(maxPayload, wndScale int, synOptions
 		NextSeqNum:    iss + 1,
 		AckNum:        c.IRS + 1,
 		WndSize:       rcvWnd,
-		SACKPermitted: synOptions.SACKPermitted && c.SACKEnabled(),
+		SACKPermitted: rcvdSynOptions.SACKPermitted,
 		RecentTS:      parsedOpts.TSVal,
 		TSVal:         synOptions.TSVal + 1,
 	}

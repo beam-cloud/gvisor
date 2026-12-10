@@ -93,6 +93,11 @@ func (k *Key) matches(k2 *Key) bool {
 }
 
 // Target abstracts memory accesses and keys.
+//
+// LoadUint32, SwapUint32, and CompareAndSwapUint32 may run synchronously with
+// bucket mutexes held. They must not reenter operations acquiring those mutexes.
+// checklocks cannot express the selected bucket owners through Target.
+// GetSharedKey is called before acquiring bucket mutexes.
 type Target interface {
 	context.Context
 
@@ -130,11 +135,12 @@ func check(t Target, addr hostarch.Addr, val uint32) error {
 func atomicOp(t Target, addr hostarch.Addr, opIn uint32) (bool, error) {
 	opType := (opIn >> 28) & 0xf
 	cmp := (opIn >> 24) & 0xf
-	opArg := (opIn >> 12) & 0xfff
-	cmpArg := opIn & 0xfff
+	// Like Linux, sign-extend the 12-bit arguments.
+	opArg := uint32(int32(opIn<<8) >> 20)
+	cmpArg := int32(opIn<<20) >> 20
 
 	if opType&linux.FUTEX_OP_OPARG_SHIFT != 0 {
-		opArg = 1 << opArg
+		opArg = 1 << (opArg & 31)
 		opType &^= linux.FUTEX_OP_OPARG_SHIFT // Clear flag.
 	}
 
@@ -178,17 +184,17 @@ func atomicOp(t Target, addr hostarch.Addr, opIn uint32) (bool, error) {
 
 	switch cmp {
 	case linux.FUTEX_OP_CMP_EQ:
-		return oldVal == cmpArg, nil
+		return int32(oldVal) == cmpArg, nil
 	case linux.FUTEX_OP_CMP_NE:
-		return oldVal != cmpArg, nil
+		return int32(oldVal) != cmpArg, nil
 	case linux.FUTEX_OP_CMP_LT:
-		return oldVal < cmpArg, nil
+		return int32(oldVal) < cmpArg, nil
 	case linux.FUTEX_OP_CMP_LE:
-		return oldVal <= cmpArg, nil
+		return int32(oldVal) <= cmpArg, nil
 	case linux.FUTEX_OP_CMP_GT:
-		return oldVal > cmpArg, nil
+		return int32(oldVal) > cmpArg, nil
 	case linux.FUTEX_OP_CMP_GE:
-		return oldVal >= cmpArg, nil
+		return int32(oldVal) >= cmpArg, nil
 	default:
 		return false, linuxerr.ENOSYS
 	}
@@ -196,22 +202,25 @@ func atomicOp(t Target, addr hostarch.Addr, opIn uint32) (bool, error) {
 
 // Waiter is the struct which gets enqueued into buckets for wake up routines
 // and requeue routines to scan and notify. Once a Waiter has been enqueued by
-// WaitPrepare(), callers may listen on C for wake up events.
+// WaitPrepare() or LockPI(), callers may listen on C for wake up events.
 type Waiter struct {
 	// Synchronization:
 	//
-	//	- A Waiter that is not enqueued in a bucket is exclusively owned (no
-	//		synchronization applies).
+	//	- A newly created Waiter, or one for which WaitComplete has returned,
+	//		is exclusively owned by its caller.
 	//
-	//	- A Waiter is enqueued in a bucket by calling WaitPrepare(). After this,
+	//	- A Waiter can be enqueued by calling WaitPrepare() or LockPI(). Then
 	//		waiterEntry, bucket, and key are protected by the bucket.mu ("bucket
-	//		lock") of the containing bucket, and bitmask is immutable. Note that
-	//		since bucket is mutated using atomic memory operations, bucket.Load()
+	//		lock") of the containing bucket. bitmask and tid are immutable.
+	//		Since bucket is mutated using atomic memory operations, bucket.Load()
 	//		may be called without holding the bucket lock, although it may change
 	//		racily. See WaitComplete().
 	//
-	//	- A Waiter is only guaranteed to be no longer queued after calling
-	//		WaitComplete().
+	//	- Once enqueued, a Waiter may not be reused until WaitComplete returns.
+	//
+	// Requeue changes which bucket mutex protects waiterEntry and key.
+	// checklocks cannot express a guard obtained from an atomic pointer that
+	// may change; WaitComplete locks and revalidates that pointer explicitly.
 
 	// waiterEntry links Waiter into bucket.waiters.
 	waiterEntry
@@ -230,7 +239,7 @@ type Waiter struct {
 	// This is used the case of a FUTEX_WAKE_BITSET.
 	bitmask uint32
 
-	// tid is the thread ID for the waiter in case this is a PI mutex.
+	// tid is the thread ID of a PI waiter, or zero for an ordinary waiter.
 	tid uint32
 }
 
@@ -241,9 +250,14 @@ func NewWaiter() *Waiter {
 	}
 }
 
-// woken returns true if w has been woken since the last call to WaitPrepare.
+// woken returns true if w has been woken since the last WaitPrepare or LockPI
+// call.
 func (w *Waiter) woken() bool {
 	return len(w.C) != 0
+}
+
+func (w *Waiter) isPI() bool {
+	return w.tid != 0
 }
 
 // bucket holds a list of waiters for a given address hash.
@@ -253,58 +267,79 @@ type bucket struct {
 	// mu protects waiters and contained Waiter state. See comment in Waiter.
 	mu futexBucketMutex `state:"nosave"`
 
+	// +checklocks:mu
 	waiters waiterList `state:"zerovalue"`
+}
+
+// firstMatchingLocked returns the first waiter for key at or after w.
+//
+// +checklocks:b.mu
+func (b *bucket) firstMatchingLocked(w *Waiter, key *Key) *Waiter {
+	for ; w != nil; w = w.Next() {
+		if w.key.matches(key) {
+			return w
+		}
+	}
+	return nil
 }
 
 // wakeLocked wakes up to n waiters matching the bitmask at the addr for this
 // bucket and returns the number of waiters woken.
 //
-// Preconditions: b.mu must be locked.
-func (b *bucket) wakeLocked(key *Key, bitmask uint32, n int) int {
+// +checklocks:b.mu
+func (b *bucket) wakeLocked(key *Key, bitmask uint32, n int) (int, error) {
 	done := 0
-	for w := b.waiters.Front(); done < n && w != nil; {
-		if !w.key.matches(key) || w.bitmask&bitmask == 0 {
-			// Not matching.
-			w = w.Next()
+	var next *Waiter
+	for w := b.waiters.Front(); done < n && w != nil; w = next {
+		next = w.Next()
+		if !w.key.matches(key) {
 			continue
 		}
-
-		// Remove from the bucket and wake the waiter.
-		woke := w
-		w = w.Next() // Next iteration.
-		b.wakeWaiterLocked(woke)
-		done++
+		// A PI waiter can only be woken after transferring ownership.
+		// Its bitmask has no meaning, including for FUTEX_WAKE_BITSET.
+		if w.isPI() {
+			return 0, linuxerr.EINVAL
+		}
+		if w.bitmask&bitmask != 0 {
+			b.wakeWaiterLocked(w)
+			done++
+		}
 	}
-	return done
+	return done, nil
 }
 
+// wakeWaiterLocked removes w from b and wakes it.
+//
+// Preconditions: w must be queued in b.
+//
+// +checklocks:b.mu
 func (b *bucket) wakeWaiterLocked(w *Waiter) {
-	// Remove from the bucket and wake the waiter.
 	b.waiters.Remove(w)
 	w.C <- struct{}{}
 
-	// NOTE: The above channel write establishes a write barrier according
-	// to the memory model, so nothing may be ordered around it. Since
-	// we've dequeued w and will never touch it again, we can safely
-	// store nil to w.bucket here and allow the WaitComplete() to
-	// short-circuit grabbing the bucket lock. If they somehow miss the
-	// store, we are still holding the lock, so we can know that they won't
-	// dequeue w, assume it's free and have the below operation
-	// afterwards.
+	// After notification, bucket is the only part of w this path still
+	// accesses. The atomic nil store lets WaitComplete skip the bucket lock.
+	// If WaitComplete sees the old bucket, it must acquire b.mu and recheck,
+	// so it cannot finish and allow w to be reused before this store.
 	w.bucket.Store(nil)
 }
 
-// requeueLocked takes n waiters from the bucket and moves them to naddr on the
-// bucket "to".
+// requeueLocked requeues up to n waiters matching key from b to to using nkey.
 //
-// Preconditions: b and to must be locked.
-func (b *bucket) requeueLocked(t Target, to *bucket, key, nkey *Key, n int) int {
+// b and to may be the same bucket, in which case its mutex is held only once.
+//
+// +checklocks:b.mu
+// +checklocks:to.mu
+func (b *bucket) requeueLocked(t Target, to *bucket, key, nkey *Key, n int) error {
 	done := 0
 	for w := b.waiters.Front(); done < n && w != nil; {
 		if !w.key.matches(key) {
 			// Not matching.
 			w = w.Next()
 			continue
+		}
+		if w.isPI() {
+			return linuxerr.EINVAL
 		}
 
 		requeued := w
@@ -316,7 +351,7 @@ func (b *bucket) requeueLocked(t Target, to *bucket, key, nkey *Key, n int) int 
 		requeued.bucket.Store(to)
 		done++
 	}
-	return done
+	return nil
 }
 
 const (
@@ -369,6 +404,10 @@ func bucketIndexForAddr(addr hostarch.Addr) uintptr {
 
 // Manager holds futex state for a single virtual address space.
 //
+// Callers of operations that acquire bucket locks must not already hold any
+// potentially acquired bucket's mutex. checklocks can name sharedBucket.mu,
+// but cannot express guards indexed by runtime-selected private bucket IDs.
+//
 // +stateify savable
 type Manager struct {
 	// privateBuckets holds buckets for KindPrivate and KindSharedPrivate
@@ -397,7 +436,9 @@ func (m *Manager) Fork() *Manager {
 }
 
 // lockBucket returns a locked bucket for the given key.
+//
 // +checklocksacquire:b.mu
+// +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) lockBucket(k *Key) (b *bucket) {
 	if k.Kind == KindSharedMappable {
 		b = m.sharedBucket
@@ -408,12 +449,19 @@ func (m *Manager) lockBucket(k *Key) (b *bucket) {
 	return b
 }
 
-// lockBuckets returns locked buckets for the given keys.
-// It returns which bucket was locked first and second. They may be nil in case the buckets are
-// identical or they did not need locking.
+// lockBuckets returns the buckets for k1 and k2 with their mutexes held.
+// If both keys map to the same bucket, its mutex is locked only once.
+//
+// lockedFirst and lockedSecond identify the buckets in lock order.
+// lockedFirst is always non-nil. lockedSecond is nil if and only if b1 == b2.
+// Pass these ordered values to unlockBuckets to release the locks.
+//
+// checklocks cannot express the aliases between b1/b2 and the ordered return
+// values.
 //
 // +checklocksacquire:lockedFirst.mu
 // +checklocksacquire:lockedSecond.mu
+// +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) lockBuckets(k1, k2 *Key) (b1, b2, lockedFirst, lockedSecond *bucket) {
 	// Buckets must be consistently ordered to avoid circular lock
 	// dependencies. We order buckets in m.privateBuckets by index (lowest
@@ -458,7 +506,12 @@ func (m *Manager) lockBuckets(k1, k2 *Key) (b1, b2, lockedFirst, lockedSecond *b
 	return b1, b2, b1, nil // +checklocksforce
 }
 
-// unlockBuckets unlocks two buckets.
+// unlockBuckets releases the locks acquired by lockBuckets in reverse order.
+//
+// Preconditions: lockedFirst and lockedSecond must be the ordered return
+// values from the same call to lockBuckets, and the caller must still hold
+// those locks.
+//
 // +checklocksrelease:lockedFirst.mu
 // +checklocksrelease:lockedSecond.mu
 func (m *Manager) unlockBuckets(lockedFirst, lockedSecond *bucket) {
@@ -470,6 +523,8 @@ func (m *Manager) unlockBuckets(lockedFirst, lockedSecond *bucket) {
 
 // Wake wakes up to n waiters matching the bitmask on the given addr.
 // The number of waiters woken is returned.
+//
+// +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) Wake(t Target, addr hostarch.Addr, private bool, bitmask uint32, n int) (int, error) {
 	// This function is very hot; avoid defer.
 	k, err := getKey(t, addr, private)
@@ -478,13 +533,14 @@ func (m *Manager) Wake(t Target, addr hostarch.Addr, private bool, bitmask uint3
 	}
 
 	b := m.lockBucket(&k)
-	r := b.wakeLocked(&k, bitmask, n)
+	r, err := b.wakeLocked(&k, bitmask, n)
 
 	b.mu.Unlock()
 	k.release(t)
-	return r, nil
+	return r, err
 }
 
+// +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) doRequeue(t Target, addr, naddr hostarch.Addr, private bool, checkval bool, val uint32, nwake int, nreq int) (int, error) {
 	k1, err := getKey(t, addr, private)
 	if err != nil {
@@ -506,17 +562,23 @@ func (m *Manager) doRequeue(t Target, addr, naddr hostarch.Addr, private bool, c
 		}
 	}
 
-	// Wake the number required.
-	done := b1.wakeLocked(&k1, ^uint32(0), nwake)
+	// Wake the number required. lockBuckets holds b1.mu and b2.mu through
+	// the ordered handles until unlockBuckets; checklocks cannot relate
+	// those handles to the logical buckets.
+	done, err := b1.wakeLocked(&k1, ^uint32(0), nwake) // +checklocksignore
+	if err != nil {
+		return 0, err
+	}
 
 	// Requeue the number required.
-	b1.requeueLocked(t, b2, &k1, &k2, nreq)
-
-	return done, nil
+	err = b1.requeueLocked(t, b2, &k1, &k2, nreq) // +checklocksignore
+	return done, err
 }
 
 // Requeue wakes up to nwake waiters on the given addr, and unconditionally
 // requeues up to nreq waiters on naddr.
+//
+// +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) Requeue(t Target, addr, naddr hostarch.Addr, private bool, nwake int, nreq int) (int, error) {
 	return m.doRequeue(t, addr, naddr, private, false, 0, nwake, nreq)
 }
@@ -524,6 +586,8 @@ func (m *Manager) Requeue(t Target, addr, naddr hostarch.Addr, private bool, nwa
 // RequeueCmp atomically checks that the addr contains val (via the Target),
 // wakes up to nwake waiters on addr and then unconditionally requeues nreq
 // waiters on naddr.
+//
+// +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) RequeueCmp(t Target, addr, naddr hostarch.Addr, private bool, val uint32, nwake int, nreq int) (int, error) {
 	return m.doRequeue(t, addr, naddr, private, true, val, nwake, nreq)
 }
@@ -532,6 +596,8 @@ func (m *Manager) RequeueCmp(t Target, addr, naddr hostarch.Addr, private bool, 
 // waiters unconditionally from addr1, and, based on the original value at addr2
 // and a comparison encoded in op, wakes up to nwake2 waiters from addr2.
 // It returns the total number of waiters woken.
+//
+// +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) WakeOp(t Target, addr1, addr2 hostarch.Addr, private bool, nwake1 int, nwake2 int, op uint32) (int, error) {
 	k1, err := getKey(t, addr1, private)
 	if err != nil {
@@ -547,19 +613,27 @@ func (m *Manager) WakeOp(t Target, addr1, addr2 hostarch.Addr, private bool, nwa
 	b1, b2, lockedFirst, lockedSecond := m.lockBuckets(&k1, &k2)
 	defer m.unlockBuckets(lockedFirst, lockedSecond)
 
-	done := 0
 	cond, err := atomicOp(t, addr2, op)
 	if err != nil {
 		return 0, err
 	}
 
-	// Wake up up to nwake1 entries from the first bucket.
-	done = b1.wakeLocked(&k1, ^uint32(0), nwake1)
+	// Wake up to nwake1 entries from the first bucket. lockBuckets holds
+	// both logical buckets through the ordered handles until unlockBuckets;
+	// checklocks cannot relate those handles to b1 and b2.
+	done, err := b1.wakeLocked(&k1, ^uint32(0), nwake1) // +checklocksignore
+	if err != nil {
+		return 0, err
+	}
 
 	// Wake up up to nwake2 entries from the second bucket if the
 	// operation yielded true.
 	if cond {
-		done += b2.wakeLocked(&k2, ^uint32(0), nwake2)
+		n, err := b2.wakeLocked(&k2, ^uint32(0), nwake2) // +checklocksignore
+		if err != nil {
+			return 0, err
+		}
+		done += n
 	}
 
 	return done, nil
@@ -569,6 +643,8 @@ func (m *Manager) WakeOp(t Target, addr1, addr2 hostarch.Addr, private bool, nwa
 // enqueues w to be woken by a send to w.C. If WaitPrepare returns nil, the
 // Waiter must be subsequently removed by calling WaitComplete, whether or not
 // a wakeup is received on w.C.
+//
+// +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) WaitPrepare(w *Waiter, t Target, addr hostarch.Addr, private bool, val uint32, bitmask uint32) error {
 	k, err := getKey(t, addr, private)
 	if err != nil {
@@ -583,6 +659,7 @@ func (m *Manager) WaitPrepare(w *Waiter, t Target, addr hostarch.Addr, private b
 	}
 	w.key = k
 	w.bitmask = bitmask
+	w.tid = 0
 
 	b := m.lockBucket(&k)
 	// This function is very hot; avoid defer.
@@ -602,8 +679,11 @@ func (m *Manager) WaitPrepare(w *Waiter, t Target, addr hostarch.Addr, private b
 	return nil
 }
 
-// WaitComplete must be called when a Waiter previously added by WaitPrepare is
-// no longer eligible to be woken.
+// WaitComplete must be called when a Waiter previously added by WaitPrepare or
+// LockPI is no longer eligible to be woken.
+//
+// The caller must not hold the waiter's current bucket mutex. Requeue can
+// change that bucket, so checklocks cannot express this dynamic exclusion.
 func (m *Manager) WaitComplete(w *Waiter, t Target) {
 	// Remove w from the bucket it's in.
 	for {
@@ -647,6 +727,8 @@ func (m *Manager) WaitComplete(w *Waiter, t Target) {
 // FUTEX_OWNER_DIED is only set by the Linux when robust lists are in use (see
 // exit_robust_list()). Given we don't support robust lists, although handled
 // below, it's never set.
+//
+// +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) LockPI(w *Waiter, t Target, addr hostarch.Addr, tid uint32, private, try bool) (bool, error) {
 	k, err := getKey(t, addr, private)
 	if err != nil {
@@ -679,6 +761,7 @@ func (m *Manager) LockPI(w *Waiter, t Target, addr hostarch.Addr, tid uint32, pr
 	return success, nil
 }
 
+// +checklocks:b.mu
 func (m *Manager) lockPILocked(w *Waiter, t Target, addr hostarch.Addr, tid uint32, b *bucket, try bool) (bool, error) {
 	for {
 		cur, err := t.LoadUint32(addr)
@@ -687,6 +770,9 @@ func (m *Manager) lockPILocked(w *Waiter, t Target, addr hostarch.Addr, tid uint
 		}
 		if (cur & linux.FUTEX_TID_MASK) == tid {
 			return false, linuxerr.EDEADLK
+		}
+		if top := b.firstMatchingLocked(b.waiters.Front(), &w.key); top != nil && !top.isPI() {
+			return false, linuxerr.EINVAL
 		}
 
 		if (cur & linux.FUTEX_TID_MASK) == 0 {
@@ -740,6 +826,8 @@ func (m *Manager) lockPILocked(w *Waiter, t Target, addr hostarch.Addr, tid uint
 // The address provided must contain the caller's TID. If there are waiters,
 // TID of the next waiter (FIFO) is set to the given address, and the waiter
 // woken up. If there are no waiters, 0 is set to the address.
+//
+// +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) UnlockPI(t Target, addr hostarch.Addr, tid uint32, private bool) error {
 	k, err := getKey(t, addr, private)
 	if err != nil {
@@ -754,6 +842,7 @@ func (m *Manager) UnlockPI(t Target, addr hostarch.Addr, tid uint32, private boo
 	return err
 }
 
+// +checklocks:b.mu
 func (m *Manager) unlockPILocked(t Target, addr hostarch.Addr, tid uint32, b *bucket, key *Key) error {
 	cur, err := t.LoadUint32(addr)
 	if err != nil {
@@ -764,21 +853,7 @@ func (m *Manager) unlockPILocked(t Target, addr hostarch.Addr, tid uint32, b *bu
 		return linuxerr.EPERM
 	}
 
-	var next *Waiter  // Who's the next owner?
-	var next2 *Waiter // Who's the one after that?
-	for w := b.waiters.Front(); w != nil; w = w.Next() {
-		if !w.key.matches(key) {
-			continue
-		}
-
-		if next == nil {
-			next = w
-		} else {
-			next2 = w
-			break
-		}
-	}
-
+	next := b.firstMatchingLocked(b.waiters.Front(), key)
 	if next == nil {
 		// It's safe to set 0 because there are no waiters, no new owner, and the
 		// executing task is the current owner (no owner died bit).
@@ -793,11 +868,15 @@ func (m *Manager) unlockPILocked(t Target, addr hostarch.Addr, tid uint32, b *bu
 		}
 		return nil
 	}
+	if !next.isPI() {
+		// Only a waiter blocked in LockPI can become the new owner.
+		return linuxerr.EINVAL
+	}
 
 	// Set next owner's TID, waiters if there are any. Resets owner died bit, if
 	// set, because the executing task takes over as the owner.
 	val := next.tid
-	if next2 != nil {
+	if b.firstMatchingLocked(next.Next(), key) != nil {
 		val |= linux.FUTEX_WAITERS
 	}
 

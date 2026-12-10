@@ -12,27 +12,52 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <asm-generic/errno-base.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/capability.h>
+#include <linux/fuse.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <ostream>
+#include <string>
+#include <utility>
 
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/str_format.h"
+#include "absl/strings/string_view.h"
+#include "test/util/cleanup.h"
+#include "test/util/eventfd_util.h"
+#include "test/util/file_descriptor.h"
+#include "test/util/fs_util.h"
+#include "test/util/fuse_util.h"
 #include "test/util/io_uring_util.h"
+#include "test/util/linux_capability_util.h"
+#include "test/util/logging.h"
 #include "test/util/memory_util.h"
+#include "test/util/mount_util.h"
 #include "test/util/multiprocess_util.h"
+#include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -50,7 +75,7 @@ bool IOUringAvailable() {
   // io_uring is relatively new and may not be available on all kernels. Probe
   // using an intentionally invalid call to io_uring_enter.
   errno = 0;
-  int rc = syscall(__NR_io_uring_enter, -1, 1, 1, 0, nullptr);
+  int rc = syscall(kIOUringEnterSyscall, -1, 1, 1, 0, nullptr);
   if (rc != -1) {
     // How did this succeed?
     std::cerr << "Probe io_uring_enter(2) with invalid FD somehow succeeded..."
@@ -64,7 +89,7 @@ bool IOUringAvailable() {
 // corresponding to an iovec array and its length, contains data that matches
 // the string length strlen and the string value str.
 MATCHER_P(IOVecContainsString, str, "") {
-  struct iovec *iovs = arg.first;
+  struct iovec* iovs = arg.first;
   int len = strlen(str);
   int niov = arg.second;
   int offset = 0;
@@ -75,8 +100,8 @@ MATCHER_P(IOVecContainsString, str, "") {
       *result_listener << "strlen " << len << " < offset " << offset;
       return false;
     }
-    if (strncmp(static_cast<char *>(iov.iov_base), &str[offset], iov.iov_len)) {
-      absl::string_view iovec_string(static_cast<char *>(iov.iov_base),
+    if (strncmp(static_cast<char*>(iov.iov_base), &str[offset], iov.iov_len)) {
+      absl::string_view iovec_string(static_cast<char*>(iov.iov_base),
                                      iov.iov_len);
       *result_listener << iovec_string << " @offset " << offset;
       return false;
@@ -146,7 +171,7 @@ TEST(IOUringTest, MMapMUnMapWork) {
   IOUringParams params = {};
   FileDescriptor iouringfd = ASSERT_NO_ERRNO_AND_VALUE(NewIOUringFD(1, params));
 
-  void *ptr = nullptr;
+  void* ptr = nullptr;
   int sring_sz = params.sq_off.array + params.sq_entries * sizeof(unsigned);
 
   ptr = mmap(0, sring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
@@ -159,7 +184,7 @@ TEST(IOUringTest, MMapMUnMapWork) {
     // thread doesn't racily remap at ptr.
     TEST_PCHECK_MSG(MunmapSafe(ptr, sring_sz) == 0, "munmap failed");
     // This should SIGSEGV.
-    *reinterpret_cast<volatile int *>(ptr) = 42;
+    *reinterpret_cast<volatile int*>(ptr) = 42;
   };
 
   int child_exit_status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess(rest));
@@ -191,9 +216,9 @@ TEST(IOUringTest, MMapOffsets) {
   IOUringParams params = {};
   FileDescriptor iouringfd = ASSERT_NO_ERRNO_AND_VALUE(NewIOUringFD(1, params));
 
-  void *sq_ptr = nullptr;
-  void *cq_ptr = nullptr;
-  void *sqe_ptr = nullptr;
+  void* sq_ptr = nullptr;
+  void* cq_ptr = nullptr;
+  void* sqe_ptr = nullptr;
 
   int sring_sz = params.sq_off.array + params.sq_entries * sizeof(unsigned);
   int cring_sz = params.cq_off.cqes + params.cq_entries * sizeof(IOUringCqe);
@@ -276,7 +301,7 @@ TEST(IOUringTest, SingleNOPTest) {
   uint32_t sq_head = io_uring->load_sq_head();
   ASSERT_EQ(sq_head, 0);
 
-  IOUringSqe *sqe = io_uring->get_sqes();
+  IOUringSqe* sqe = io_uring->get_sqes();
   sqe->opcode = IORING_OP_NOP;
   sqe->user_data = 42;
 
@@ -286,7 +311,7 @@ TEST(IOUringTest, SingleNOPTest) {
   int ret = io_uring->Enter(1, 1, IORING_ENTER_GETEVENTS, nullptr);
   ASSERT_EQ(ret, 1);
 
-  IOUringCqe *cqe = io_uring->get_cqes();
+  IOUringCqe* cqe = io_uring->get_cqes();
 
   sq_head = io_uring->load_sq_head();
   ASSERT_EQ(sq_head, 1);
@@ -312,9 +337,9 @@ TEST(IOUringTest, QueueingNOPTest) {
   uint32_t sq_head = io_uring->load_sq_head();
   ASSERT_EQ(sq_head, 0);
 
-  unsigned *sq_array = io_uring->get_sq_array();
+  unsigned* sq_array = io_uring->get_sq_array();
   unsigned index = 0;
-  IOUringSqe *sqe = io_uring->get_sqes();
+  IOUringSqe* sqe = io_uring->get_sqes();
   for (size_t i = 0; i < 4; ++i) {
     sqe[i].opcode = IORING_OP_NOP;
     sqe[i].user_data = 42 + i;
@@ -329,7 +354,7 @@ TEST(IOUringTest, QueueingNOPTest) {
   int ret = io_uring->Enter(2, 2, IORING_ENTER_GETEVENTS, nullptr);
   ASSERT_EQ(ret, 2);
 
-  IOUringCqe *cqe = io_uring->get_cqes();
+  IOUringCqe* cqe = io_uring->get_cqes();
 
   sq_head = io_uring->load_sq_head();
   ASSERT_EQ(sq_head, 2);
@@ -374,9 +399,9 @@ TEST(IOUringTest, MultipleNOPTest) {
   uint32_t sq_head = io_uring->load_sq_head();
   ASSERT_EQ(sq_head, 0);
 
-  unsigned *sq_array = io_uring->get_sq_array();
+  unsigned* sq_array = io_uring->get_sq_array();
   unsigned index = 0;
-  IOUringSqe *sqe = io_uring->get_sqes();
+  IOUringSqe* sqe = io_uring->get_sqes();
   for (size_t i = 0; i < 3; ++i) {
     sqe[i].opcode = IORING_OP_NOP;
     sqe[i].user_data = 42 + i;
@@ -391,7 +416,7 @@ TEST(IOUringTest, MultipleNOPTest) {
   int ret = io_uring->Enter(3, 3, IORING_ENTER_GETEVENTS, nullptr);
   ASSERT_EQ(ret, 3);
 
-  IOUringCqe *cqe = io_uring->get_cqes();
+  IOUringCqe* cqe = io_uring->get_cqes();
 
   sq_head = io_uring->load_sq_head();
   ASSERT_EQ(sq_head, 3);
@@ -420,9 +445,9 @@ TEST(IOUringTest, MultiThreadedNOPTest) {
   uint32_t sq_head = io_uring->load_sq_head();
   ASSERT_EQ(sq_head, 0);
 
-  unsigned *sq_array = io_uring->get_sq_array();
+  unsigned* sq_array = io_uring->get_sq_array();
   unsigned index = 0;
-  IOUringSqe *sqe = io_uring->get_sqes();
+  IOUringSqe* sqe = io_uring->get_sqes();
   for (size_t i = 0; i < 4; ++i) {
     sqe[i].opcode = IORING_OP_NOP;
     sqe[i].user_data = 42 + i;
@@ -435,13 +460,13 @@ TEST(IOUringTest, MultiThreadedNOPTest) {
 
   for (int i = 0; i < 4; i++) {
     ScopedThread t([&] {
-      IOUring *io_uring_ptr = io_uring.get();
+      IOUring* io_uring_ptr = io_uring.get();
       int ret = io_uring_ptr->Enter(1, 1, IORING_ENTER_GETEVENTS, nullptr);
       ASSERT_EQ(ret, 1);
     });
   }
 
-  IOUringCqe *cqe = io_uring->get_cqes();
+  IOUringCqe* cqe = io_uring->get_cqes();
 
   sq_head = io_uring->load_sq_head();
   ASSERT_EQ(sq_head, 4);
@@ -470,7 +495,7 @@ TEST(IOUringTest, InvalidOpCodeTest) {
   uint32_t sq_head = io_uring->load_sq_head();
   ASSERT_EQ(sq_head, 0);
 
-  IOUringSqe *sqe = io_uring->get_sqes();
+  IOUringSqe* sqe = io_uring->get_sqes();
   sqe->opcode = 255;  // maximum value for one-byte unsigned integer
   sqe->user_data = 42;
 
@@ -480,7 +505,7 @@ TEST(IOUringTest, InvalidOpCodeTest) {
   int ret = io_uring->Enter(1, 1, IORING_ENTER_GETEVENTS, nullptr);
   ASSERT_EQ(ret, 1);
 
-  IOUringCqe *cqe = io_uring->get_cqes();
+  IOUringCqe* cqe = io_uring->get_cqes();
 
   sq_head = io_uring->load_sq_head();
   ASSERT_EQ(sq_head, 1);
@@ -510,15 +535,15 @@ TEST(IOUringTest, CorruptRingHeader) {
   int cring_sz = params.cq_off.cqes + params.cq_entries * sizeof(IOUringCqe);
   int sqes_sz = params.sq_entries * sizeof(IOUringSqe);
 
-  void *sq_ptr =
+  void* sq_ptr =
       mmap(0, sring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
            iouringfd.get(), IORING_OFF_SQ_RING);
 
-  void *cq_ptr =
+  void* cq_ptr =
       mmap(0, cring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
            iouringfd.get(), IORING_OFF_CQ_RING);
 
-  void *sqe_ptr =
+  void* sqe_ptr =
       mmap(0, sqes_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
            iouringfd.get(), IORING_OFF_SQES);
 
@@ -552,9 +577,9 @@ TEST(IOUringTest, SQERingBuffersWrapAroundTest) {
   uint32_t sq_head = io_uring->load_sq_head();
   ASSERT_EQ(sq_head, 0);
 
-  unsigned *sq_array = io_uring->get_sq_array();
+  unsigned* sq_array = io_uring->get_sq_array();
   unsigned index = 0;
-  IOUringSqe *sqe = io_uring->get_sqes();
+  IOUringSqe* sqe = io_uring->get_sqes();
   for (size_t i = 0; i < 4; ++i) {
     sqe[i].opcode = IORING_OP_NOP;
     sqe[i].user_data = 42 + i;
@@ -568,7 +593,7 @@ TEST(IOUringTest, SQERingBuffersWrapAroundTest) {
   int ret = io_uring->Enter(4, 4, IORING_ENTER_GETEVENTS, nullptr);
   ASSERT_EQ(ret, 4);
 
-  IOUringCqe *cqe = io_uring->get_cqes();
+  IOUringCqe* cqe = io_uring->get_cqes();
 
   sq_head = io_uring->load_sq_head();
   ASSERT_EQ(sq_head, 4);
@@ -621,7 +646,7 @@ TEST(IOUringTest, NonNullSigsetTest) {
   uint32_t sq_head = io_uring->load_sq_head();
   ASSERT_EQ(sq_head, 0);
 
-  IOUringSqe *sqe = io_uring->get_sqes();
+  IOUringSqe* sqe = io_uring->get_sqes();
   sqe->opcode = IORING_OP_NOP;
   sqe->user_data = 42;
 
@@ -647,10 +672,10 @@ TEST(IOUringTest, OverflowCQTest) {
   uint32_t sq_head = io_uring->load_sq_head();
   ASSERT_EQ(sq_head, 0);
 
-  unsigned *sq_array = io_uring->get_sq_array();
+  unsigned* sq_array = io_uring->get_sq_array();
   unsigned index = 0;
-  IOUringSqe *sqe = io_uring->get_sqes();
-  IOUringCqe *cqe = io_uring->get_cqes();
+  IOUringSqe* sqe = io_uring->get_sqes();
+  IOUringCqe* cqe = io_uring->get_cqes();
 
   for (size_t submission_round = 0; submission_round < 2; ++submission_round) {
     for (size_t i = 0; i < 4; ++i) {
@@ -746,12 +771,12 @@ TEST(IOUringTest, SingleREADVTest) {
   int num_blocks = (file_sz + BLOCK_SZ - 1) / BLOCK_SZ;
   ASSERT_EQ(num_blocks, 1);
 
-  unsigned *sq_array = io_uring->get_sq_array();
-  struct io_uring_sqe *sqe = io_uring->get_sqes();
+  unsigned* sq_array = io_uring->get_sq_array();
+  struct io_uring_sqe* sqe = io_uring->get_sqes();
 
   struct iovec iov;
   iov.iov_len = file_sz;
-  void *buf;
+  void* buf;
   ASSERT_THAT(posix_memalign(&buf, BLOCK_SZ, BLOCK_SZ), SyscallSucceeds());
   iov.iov_base = buf;
 
@@ -770,7 +795,7 @@ TEST(IOUringTest, SingleREADVTest) {
   int ret = io_uring->Enter(1, 1, IORING_ENTER_GETEVENTS, nullptr);
   ASSERT_EQ(ret, 1);
 
-  struct io_uring_cqe *cqe = io_uring->get_cqes();
+  struct io_uring_cqe* cqe = io_uring->get_cqes();
 
   sq_head = io_uring->load_sq_head();
   ASSERT_EQ(sq_head, 1);
@@ -780,9 +805,9 @@ TEST(IOUringTest, SingleREADVTest) {
 
   ASSERT_EQ(cqe->res, file_sz);
 
-  struct iovec *fi = reinterpret_cast<struct iovec *>(cqe->user_data);
+  struct iovec* fi = reinterpret_cast<struct iovec*>(cqe->user_data);
 
-  std::pair<struct iovec *, int> iovec_desc(fi, num_blocks);
+  std::pair<struct iovec*, int> iovec_desc(fi, num_blocks);
   EXPECT_THAT(iovec_desc, IOVecContainsString(contents.c_str()));
 
   uint32_t cq_head = io_uring->load_cq_head();
@@ -805,12 +830,12 @@ TEST(IOUringTest, ReadvEmptyFile) {
   FileDescriptor filefd = ASSERT_NO_ERRNO_AND_VALUE(Open(file_name, O_RDONLY));
   ASSERT_GE(filefd.get(), 0);
 
-  unsigned *sq_array = io_uring->get_sq_array();
-  struct io_uring_sqe *sqe = io_uring->get_sqes();
+  unsigned* sq_array = io_uring->get_sq_array();
+  struct io_uring_sqe* sqe = io_uring->get_sqes();
 
   struct iovec iov;
   iov.iov_len = 0;
-  void *buf;
+  void* buf;
   ASSERT_THAT(posix_memalign(&buf, BLOCK_SZ, BLOCK_SZ), SyscallSucceeds());
   iov.iov_base = buf;
 
@@ -829,7 +854,7 @@ TEST(IOUringTest, ReadvEmptyFile) {
   int ret = io_uring->Enter(1, 1, IORING_ENTER_GETEVENTS, nullptr);
   ASSERT_EQ(ret, 1);
 
-  struct io_uring_cqe *cqe = io_uring->get_cqes();
+  struct io_uring_cqe* cqe = io_uring->get_cqes();
 
   sq_head = io_uring->load_sq_head();
   ASSERT_EQ(sq_head, 1);
@@ -859,8 +884,8 @@ TEST(IOUringTest, ThreeREADVSingleEnterTest) {
   ASSERT_EQ(sq_head, 0);
 
   FileDescriptor filefd[3];
-  unsigned *sq_array = io_uring->get_sq_array();
-  struct io_uring_sqe *sqe = io_uring->get_sqes();
+  unsigned* sq_array = io_uring->get_sq_array();
+  struct io_uring_sqe* sqe = io_uring->get_sqes();
   off_t file_sz[3];
   int num_blocks[3];
   struct iovec iov[3];
@@ -884,7 +909,7 @@ TEST(IOUringTest, ThreeREADVSingleEnterTest) {
     ASSERT_EQ(num_blocks[i], 1);
 
     iov[i].iov_len = file_sz[i];
-    void *buf;
+    void* buf;
     ASSERT_THAT(posix_memalign(&buf, BLOCK_SZ, BLOCK_SZ), SyscallSucceeds());
     iov[i].iov_base = buf;
 
@@ -908,7 +933,7 @@ TEST(IOUringTest, ThreeREADVSingleEnterTest) {
   int ret = io_uring->Enter(3, 3, IORING_ENTER_GETEVENTS, nullptr);
   ASSERT_EQ(ret, 3);
 
-  struct io_uring_cqe *cqe = io_uring->get_cqes();
+  struct io_uring_cqe* cqe = io_uring->get_cqes();
 
   sq_head = io_uring->load_sq_head();
   ASSERT_EQ(sq_head, 3);
@@ -921,14 +946,14 @@ TEST(IOUringTest, ThreeREADVSingleEnterTest) {
   ASSERT_EQ(cqe[2].res, file_sz[2]);
 
   for (size_t i = 0; i < 3; i++) {
-    struct iovec *fi = reinterpret_cast<struct iovec *>(cqe->user_data);
+    struct iovec* fi = reinterpret_cast<struct iovec*>(cqe->user_data);
 
     std::string contents("DEADBEEF");
     for (size_t j = 0; j < i; ++j) {
       contents.append(" DEADBEEF");
     }
 
-    std::pair<struct iovec *, int> iovec_desc(&fi[i], num_blocks[i]);
+    std::pair<struct iovec*, int> iovec_desc(&fi[i], num_blocks[i]);
     EXPECT_THAT(iovec_desc, IOVecContainsString(contents.c_str()));
 
     uint32_t cq_head = io_uring->load_cq_head();
@@ -954,12 +979,12 @@ TEST(IOUringTest, ReadClosedFD) {
   std::string contents("DEADBEEF");
   ASSERT_NO_ERRNO(CreateWithContents(file_name, contents, 0666));
   auto filefd = ASSERT_NO_ERRNO_AND_VALUE(Open(file_name, O_RDONLY));
-  unsigned *sq_array = io_uring->get_sq_array();
-  struct io_uring_sqe *sqe = io_uring->get_sqes();
+  unsigned* sq_array = io_uring->get_sq_array();
+  struct io_uring_sqe* sqe = io_uring->get_sqes();
 
   struct iovec iov;
   iov.iov_len = contents.size();
-  void *buf;
+  void* buf;
   ASSERT_THAT(posix_memalign(&buf, BLOCK_SZ, BLOCK_SZ), SyscallSucceeds());
   iov.iov_base = buf;
 
@@ -977,11 +1002,11 @@ TEST(IOUringTest, ReadClosedFD) {
 
   filefd.reset();
 
-  IOUring *io_uring_ptr = io_uring.get();
+  IOUring* io_uring_ptr = io_uring.get();
   int ret = io_uring_ptr->Enter(1, 1, IORING_ENTER_GETEVENTS, nullptr);
   ASSERT_EQ(ret, 1);
 
-  struct io_uring_cqe *cqe = io_uring->get_cqes();
+  struct io_uring_cqe* cqe = io_uring->get_cqes();
 
   sq_head = io_uring->load_sq_head();
   ASSERT_EQ(sq_head, 1);
@@ -1024,12 +1049,12 @@ TEST(IOUringTest, ShortReadREADVTest) {
   int num_blocks = (file_sz + BLOCK_SZ - 1) / BLOCK_SZ;
   ASSERT_EQ(num_blocks, 1);
 
-  unsigned *sq_array = io_uring->get_sq_array();
-  struct io_uring_sqe *sqe = io_uring->get_sqes();
+  unsigned* sq_array = io_uring->get_sq_array();
+  struct io_uring_sqe* sqe = io_uring->get_sqes();
 
   struct iovec iov;
   iov.iov_len = file_sz;
-  void *buf;
+  void* buf;
   ASSERT_THAT(posix_memalign(&buf, BLOCK_SZ, BLOCK_SZ), SyscallSucceeds());
   iov.iov_base = buf;
 
@@ -1048,7 +1073,7 @@ TEST(IOUringTest, ShortReadREADVTest) {
   int ret = io_uring->Enter(1, 1, IORING_ENTER_GETEVENTS, nullptr);
   ASSERT_EQ(ret, 1);
 
-  struct io_uring_cqe *cqe = io_uring->get_cqes();
+  struct io_uring_cqe* cqe = io_uring->get_cqes();
 
   sq_head = io_uring->load_sq_head();
   ASSERT_EQ(sq_head, 1);
@@ -1058,10 +1083,10 @@ TEST(IOUringTest, ShortReadREADVTest) {
 
   ASSERT_EQ(cqe->res, file_sz / 2);
 
-  struct iovec *fi = reinterpret_cast<struct iovec *>(cqe->user_data);
+  struct iovec* fi = reinterpret_cast<struct iovec*>(cqe->user_data);
   fi->iov_len = file_sz / 2;
 
-  std::pair<struct iovec *, int> iovec_desc(fi, num_blocks);
+  std::pair<struct iovec*, int> iovec_desc(fi, num_blocks);
   EXPECT_THAT(iovec_desc, IOVecContainsString(contents.c_str()));
 
   uint32_t cq_head = io_uring->load_cq_head();
@@ -1097,12 +1122,12 @@ TEST(IOUringTest, NoReadPermissionsREADVTest) {
   int num_blocks = (file_sz + BLOCK_SZ - 1) / BLOCK_SZ;
   ASSERT_EQ(num_blocks, 1);
 
-  unsigned *sq_array = io_uring->get_sq_array();
-  struct io_uring_sqe *sqe = io_uring->get_sqes();
+  unsigned* sq_array = io_uring->get_sq_array();
+  struct io_uring_sqe* sqe = io_uring->get_sqes();
 
   struct iovec iov;
   iov.iov_len = file_sz;
-  void *buf;
+  void* buf;
   ASSERT_THAT(posix_memalign(&buf, BLOCK_SZ, BLOCK_SZ), SyscallSucceeds());
   iov.iov_base = buf;
 
@@ -1121,7 +1146,7 @@ TEST(IOUringTest, NoReadPermissionsREADVTest) {
   int ret = io_uring->Enter(1, 1, IORING_ENTER_GETEVENTS, nullptr);
   ASSERT_EQ(ret, 1);
 
-  struct io_uring_cqe *cqe = io_uring->get_cqes();
+  struct io_uring_cqe* cqe = io_uring->get_cqes();
 
   sq_head = io_uring->load_sq_head();
   ASSERT_EQ(sq_head, 1);
@@ -1173,12 +1198,12 @@ TEST(IOUringTest, READVWithInvalidSqeFieldValue) {
   int num_blocks = (file_sz + BLOCK_SZ - 1) / BLOCK_SZ;
   ASSERT_EQ(num_blocks, 1);
 
-  unsigned *sq_array = io_uring->get_sq_array();
-  struct io_uring_sqe *sqe = io_uring->get_sqes();
+  unsigned* sq_array = io_uring->get_sq_array();
+  struct io_uring_sqe* sqe = io_uring->get_sqes();
 
   struct iovec iov;
   iov.iov_len = file_sz;
-  void *buf;
+  void* buf;
   ASSERT_THAT(posix_memalign(&buf, BLOCK_SZ, BLOCK_SZ), SyscallSucceeds());
   iov.iov_base = buf;
 
@@ -1199,7 +1224,7 @@ TEST(IOUringTest, READVWithInvalidSqeFieldValue) {
   int ret = io_uring->Enter(1, 1, IORING_ENTER_GETEVENTS, nullptr);
   ASSERT_EQ(ret, 1);
 
-  struct io_uring_cqe *cqe = io_uring->get_cqes();
+  struct io_uring_cqe* cqe = io_uring->get_cqes();
 
   sq_head = io_uring->load_sq_head();
   ASSERT_EQ(sq_head, 1);
@@ -1211,6 +1236,200 @@ TEST(IOUringTest, READVWithInvalidSqeFieldValue) {
 
   uint32_t cq_head = io_uring->load_cq_head();
   io_uring->store_cq_head(cq_head + 1);
+}
+
+// Submits a single IORING_OP_READV of iovcnt iovecs from fd, waits for it to
+// complete, and stores the CQE result in res.
+void SubmitREADV(int fd, const struct iovec* iov, int iovcnt, int64_t offset,
+                 int32_t* res) {
+  IOUringParams params = {};
+  std::unique_ptr<IOUring> io_uring =
+      ASSERT_NO_ERRNO_AND_VALUE(IOUring::InitIOUring(1, params));
+  IOUringSqe* sqe = io_uring->get_sqes();
+  memset(sqe, 0, sizeof(*sqe));
+  sqe->opcode = IORING_OP_READV;
+  sqe->fd = fd;
+  sqe->off = offset;
+  sqe->addr = reinterpret_cast<uint64_t>(iov);
+  sqe->len = iovcnt;
+  sqe->user_data = 1;
+  io_uring->get_sq_array()[0] = 0;
+  io_uring->store_sq_tail(io_uring->load_sq_tail() + 1);
+
+  ASSERT_EQ(io_uring->Enter(1, 1, IORING_ENTER_GETEVENTS, nullptr), 1)
+      << "errno=" << errno;
+  ASSERT_EQ(io_uring->load_cq_tail(), 1);
+  const IOUringCqe* cqe = io_uring->get_cqes();
+  EXPECT_EQ(cqe->user_data, 1);
+  *res = cqe->res;
+  io_uring->store_cq_head(io_uring->load_cq_head() + 1);
+}
+
+TEST(IOUringTest, READVFileOffset) {
+  SKIP_IF(!IOUringAvailable());
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileWith(GetAbsoluteTestTmpdir(), "0123456789", 0644));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDONLY));
+  ASSERT_THAT(lseek(fd.get(), 7, SEEK_SET), SyscallSucceedsWithValue(7));
+
+  char buf[5] = {};
+  struct iovec iov[] = {{buf, 2}, {buf + 2, 3}};
+  int32_t res;
+  ASSERT_NO_FATAL_FAILURE(SubmitREADV(fd.get(), iov, 2, 3, &res));
+  ASSERT_EQ(res, 5);
+  EXPECT_EQ(absl::string_view(buf, res), "34567");
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(7));
+
+  ASSERT_NO_FATAL_FAILURE(SubmitREADV(fd.get(), iov, 2, -1, &res));
+  ASSERT_EQ(res, 3);
+  EXPECT_EQ(absl::string_view(buf, res), "789");
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(10));
+
+  ASSERT_NO_FATAL_FAILURE(SubmitREADV(fd.get(), iov, 2, -2, &res));
+  EXPECT_EQ(res, -EINVAL);
+  ASSERT_NO_FATAL_FAILURE(SubmitREADV(fd.get(), iov, 2, INT64_MAX, &res));
+  EXPECT_EQ(res, -EINVAL);
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(10));
+}
+
+// A READV that faults after copying some bytes completes with the number of
+// bytes copied, as readv(2) returns.
+TEST(IOUringTest, READVPartialReadThenFault) {
+  SKIP_IF(!IOUringAvailable());
+
+  const std::string contents(64, 'a');
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileWith(GetAbsoluteTestTmpdir(), contents, 0644));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDONLY));
+
+  constexpr size_t kCopied = 6;
+  char buf[kCopied] = {};
+  const Mapping inaccessible =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));
+  struct iovec iov[] = {
+      {.iov_base = buf, .iov_len = sizeof(buf)},
+      {.iov_base = inaccessible.ptr(), .iov_len = contents.size() - kCopied},
+  };
+  int32_t res;
+  ASSERT_NO_FATAL_FAILURE(SubmitREADV(fd.get(), iov, 2, 0, &res));
+  ASSERT_EQ(res, kCopied);
+  EXPECT_EQ(absl::string_view(buf, res), contents.substr(0, kCopied));
+}
+
+// A READV request interrupted while it waits for a FUSE server completes with
+// EINTR, never with a syscall restart errno: a submitted request can't be
+// restarted like a syscall. In gVisor, checkpointing the sandbox interrupts
+// such waits. Checkpoints only occur in save variants; otherwise (including on
+// Linux), the read completes normally.
+TEST(IOUringTest, READVInterruptedFUSERead) {
+  SKIP_IF(!IOUringAvailable());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  // Save only at the explicit checkpoint below, while the read is waiting.
+  std::optional<DisableSave> ds(std::in_place);
+
+  FileDescriptor dev = ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/fuse", O_RDWR));
+  const TempPath mount_point = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string mount_opts =
+      absl::StrFormat("fd=%d,user_id=0,group_id=0,rootmode=40000", dev.get());
+  const Cleanup mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("fuse", mount_point.path(), "fuse", 0 /* mountflags */, mount_opts,
+            0 /* umountflags */));
+  ASSERT_NO_FATAL_FAILURE(FuseInit(dev.get()));
+  const FileDescriptor stop_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NewEventFD(0, EFD_CLOEXEC));
+
+  constexpr absl::string_view kData = "io_uring FUSE read";
+  // The result of the server's reply to the first FUSE_READ request.
+  std::optional<PosixError> read_reply;
+  ScopedThread server([&, server_fd = dev.release()] {
+    RunFuseServer(
+        server_fd, stop_fd.get(), [&](int fd, const fuse_in_header& in) {
+          switch (in.opcode) {
+            case FUSE_LOOKUP: {
+              fuse_entry_out out = {.nodeid = 2, .generation = 1};
+              out.attr = {.ino = 2,
+                          .size = kData.size(),
+                          .mode = S_IFREG | 0644,
+                          .nlink = 1};
+              FuseRespond(fd, in.unique, &out, sizeof(out));
+              break;
+            }
+            case FUSE_GETATTR: {
+              fuse_attr_out out = {};
+              out.attr = {
+                  .ino = in.nodeid,
+                  .size = in.nodeid == 1 ? 0 : kData.size(),
+                  .mode = in.nodeid == 1 ? S_IFDIR | 0755U : S_IFREG | 0644U,
+                  .nlink = 1};
+              FuseRespond(fd, in.unique, &out, sizeof(out));
+              break;
+            }
+            case FUSE_OPEN: {
+              fuse_open_out out = {.fh = 1};
+              FuseRespond(fd, in.unique, &out, sizeof(out));
+              break;
+            }
+            case FUSE_READ: {
+              const auto& read_in =
+                  *reinterpret_cast<const fuse_read_in*>(&in + 1);
+              const size_t n =
+                  read_in.offset == 0
+                      ? std::min<size_t>(read_in.size, kData.size())
+                      : 0;
+              if (read_reply.has_value()) {
+                FuseRespond(fd, in.unique, kData.data(), n);
+                break;
+              }
+              // Checkpoint while the READV waits for this reply.
+              ds.reset();
+              MaybeSave();
+              ds.emplace();
+              read_reply = FuseWriteReply(fd, in.unique, kData.data(), n);
+              break;
+            }
+            case FUSE_INTERRUPT:
+              // Interrupt requests need no reply.
+              break;
+            case FUSE_FLUSH:
+            case FUSE_RELEASE:
+              FuseRespond(fd, in.unique);
+              break;
+            default:
+              FuseRespond(fd, in.unique, nullptr, 0, -ENOSYS);
+              break;
+          }
+          return in.opcode != FUSE_RELEASE;
+        });
+  });
+  // An assertion before the file is opened cannot rely on a RELEASE request to
+  // stop the server. Wake its poll before ScopedThread's destructor joins it.
+  const Cleanup stop_server([&] {
+    const uint64_t stop = 1;
+    EXPECT_THAT(RetryEINTR(write)(stop_fd.get(), &stop, sizeof(stop)),
+                SyscallSucceedsWithValue(sizeof(stop)));
+  });
+
+  FileDescriptor file = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(JoinPath(mount_point.path(), "file"), O_RDONLY));
+  char buf[64] = {};
+  struct iovec iov = {.iov_base = buf, .iov_len = sizeof(buf)};
+  int32_t res;
+  ASSERT_NO_FATAL_FAILURE(SubmitREADV(file.get(), &iov, 1, 0, &res));
+  file.reset();
+  server.Join();
+
+  ASSERT_TRUE(read_reply.has_value()) << "res=" << res;
+  if (read_reply->errno_value() == ENOENT) {
+    // The checkpoint abandoned the FUSE request before the server replied.
+    EXPECT_EQ(res, -EINTR);
+  } else {
+    EXPECT_NO_ERRNO(*read_reply);
+    ASSERT_EQ(res, kData.size());
+    EXPECT_EQ(absl::string_view(buf, res), kData);
+  }
 }
 
 }  // namespace

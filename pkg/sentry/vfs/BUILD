@@ -121,6 +121,18 @@ go_template_instance(
     },
 )
 
+go_template_instance(
+    name = "landlock_key_atomicptrmap",
+    out = "landlock_key_atomicptrmap_unsafe.go",
+    package = "vfs",
+    prefix = "landlockKey",
+    template = "//pkg/sync/atomicptrmap:generic_atomicptrmap",
+    types = {
+        "Key": "any",
+        "Value": "LandlockObject",
+    },
+)
+
 proto_library(
     name = "events",
     srcs = ["events.proto"],
@@ -151,6 +163,12 @@ go_library(
         "inotify.go",
         "inotify_event_mutex.go",
         "inotify_mutex.go",
+        "landlock_domain.go",
+        "landlock_gate.go",
+        "landlock_key_atomicptrmap_unsafe.go",
+        "landlock_object.go",
+        "landlock_open.go",
+        "landlock_ruleset.go",
         "lock.go",
         "mount.go",
         "mount_list.go",
@@ -163,11 +181,13 @@ go_library(
         "options.go",
         "pathname.go",
         "permissions.go",
+        "posix_acl.go",
         "propagation.go",
         "resolving_path.go",
         "save_restore.go",
         "vfs.go",
         "virtual_filesystem_mutex.go",
+        "write_count.go",
     ],
     visibility = ["//pkg/sentry:internal"],
     deps = [
@@ -210,18 +230,26 @@ go_test(
     name = "vfs_test",
     size = "small",
     srcs = [
+        "dentry_test.go",
+        "device_test.go",
+        "epoll_test.go",
         "file_description_impl_util_test.go",
         "mount_test.go",
+        "posix_acl_test.go",
+        "save_restore_test.go",
     ],
-    library = ":vfs",
+    embed = [":vfs"],
     deps = [
         "//pkg/abi/linux",
         "//pkg/atomicbitops",
         "//pkg/context",
+        "//pkg/errors",
         "//pkg/errors/linuxerr",
+        "//pkg/fspath",
         "//pkg/sentry/contexttest",
         "//pkg/sentry/kernel/auth",
         "//pkg/sync",
         "//pkg/usermem",
+        "//pkg/waiter",
     ],
 )

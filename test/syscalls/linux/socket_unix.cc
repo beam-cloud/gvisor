@@ -15,17 +15,25 @@
 #include "test/syscalls/linux/socket_unix.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <linux/sockios.h>
 #include <net/if.h>
 #include <stdio.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <unistd.h>
 
+#include <cstring>
+#include <ctime>
 #include <vector>
 
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "test/syscalls/linux/unix_domain_socket_test_util.h"
 #include "test/util/epoll_util.h"
@@ -200,6 +208,24 @@ TEST_P(UnixSocketPairTest, TIOCOUTQSucceeds) {
       SyscallSucceeds());
   EXPECT_THAT(ioctl(sockets->second_fd(), TIOCOUTQ, &size), SyscallSucceeds());
   EXPECT_EQ(size, sizeof(some_data) * 2);
+}
+
+TEST_P(UnixSocketPairTest, TIOCOUTQAfterPeerClose) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  int size = -1;
+  int ret = ioctl(sockets->second_fd(), TIOCOUTQ, &size);
+  SKIP_IF(IsRunningOnGvisor() && ret == -1 && errno == ENOTTY);
+  ASSERT_THAT(ret, SyscallSucceeds());
+
+  constexpr char kData[] = "queued data";
+  ASSERT_THAT(RetryEINTR(send)(sockets->second_fd(), kData, sizeof(kData), 0),
+              SyscallSucceedsWithValue(sizeof(kData)));
+  ASSERT_THAT(ioctl(sockets->second_fd(), TIOCOUTQ, &size), SyscallSucceeds());
+  ASSERT_GT(size, 0);
+
+  ASSERT_THAT(close(sockets->release_first_fd()), SyscallSucceeds());
+  ASSERT_THAT(ioctl(sockets->second_fd(), TIOCOUTQ, &size), SyscallSucceeds());
+  EXPECT_EQ(size, 0);
 }
 
 TEST_P(UnixSocketPairTest, NetdeviceIoctlsSucceed) {

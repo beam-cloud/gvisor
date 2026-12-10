@@ -115,6 +115,29 @@ func bluepillStopGuest(c *vCPU) {
 //
 //go:nosplit
 func bluepillSigBus(c *vCPU) {
+	// If the faulting instruction follows MOV SS or POP SS, the vCPU is in
+	// an interrupt shadow that blocks NMI delivery until that instruction
+	// completes. The instruction faults again on every retry, so clear the
+	// shadow to deliver the NMI at the faulting instruction.
+	var events kvmVcpuEvents
+	if errno := hostsyscall.RawSyscallErrno( // escapes: no.
+		unix.SYS_IOCTL,
+		uintptr(c.fd),
+		KVM_GET_VCPU_EVENTS,
+		uintptr(unsafe.Pointer(&events))); errno != 0 {
+		throw("getting vCPU events failed")
+	}
+	if events.interrupt.shadow != 0 {
+		events.interrupt.shadow = 0
+		events.flags |= _KVM_VCPUEVENT_VALID_SHADOW
+		if errno := hostsyscall.RawSyscallErrno( // escapes: no.
+			unix.SYS_IOCTL,
+			uintptr(c.fd),
+			KVM_SET_VCPU_EVENTS,
+			uintptr(unsafe.Pointer(&events))); errno != 0 {
+			throw("setting vCPU events failed")
+		}
+	}
 	if errno := hostsyscall.RawSyscallErrno(
 		unix.SYS_IOCTL,
 		uintptr(c.fd),
@@ -167,10 +190,12 @@ func bluepillReadyStopGuest(c *vCPU) bool {
 }
 
 // bluepillArchHandleExit checks architecture specific exitcode.
+// It returns true if the exit was handled and the vCPU should be rerun.
 //
 //go:nosplit
-func bluepillArchHandleExit(c *vCPU, context unsafe.Pointer) {
+func bluepillArchHandleExit(c *vCPU, context unsafe.Pointer) bool {
 	c.dieAndDumpExitReason(bluepillArchContext(context))
+	return false
 }
 
 func addrOfBluepillUserHandler() uintptr
@@ -195,9 +220,9 @@ func bluepill(c *vCPU) {
 
 	// Block all signals.
 	sigmask := linux.SignalSet(^uint64(0))
-	if err := sigframe.CallWithSignalFrame(
+	if errno := sigframe.CallWithSignalFrame(
 		&c.signalStack, addrOfBluepillUserHandler(),
-		&sigmask, uint64(uintptr(unsafe.Pointer(c)))); err != nil {
+		&sigmask, uint64(uintptr(unsafe.Pointer(c)))); errno != 0 {
 		throw("failed to swallow the bluepill")
 	}
 }

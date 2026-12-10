@@ -25,7 +25,7 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/log"
-	"gvisor.dev/gvisor/pkg/sentry/control"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/donation"
 	"gvisor.dev/gvisor/runsc/flag"
@@ -166,7 +166,7 @@ func Start(opts Opts) func() {
 		log.Infof("Block profiling enabled")
 		file := os.NewFile(fd, "profile-block")
 
-		runtime.SetBlockProfileRate(control.DefaultBlockProfileRate)
+		runtime.SetBlockProfileRate(controlapi.DefaultBlockProfileRate)
 		maybeEnablePeriodicGC()
 		onStopProfiling = append(onStopProfiling, func() {
 			if err := pprof.Lookup("block").WriteTo(file, 0); err != nil {
@@ -196,6 +196,7 @@ func Start(opts Opts) func() {
 		file := os.NewFile(fd, "profile-heap")
 
 		onStopProfiling = append(onStopProfiling, func() {
+			runtime.GC()
 			if err := pprof.Lookup("heap").WriteTo(file, 0); err != nil {
 				log.Warningf("Error writing heap profile: %v", err)
 			}
@@ -208,7 +209,7 @@ func Start(opts Opts) func() {
 		log.Infof("Mutex profiling enabled")
 		file := os.NewFile(fd, "profile-mutex")
 
-		prev := runtime.SetMutexProfileFraction(control.DefaultMutexProfileRate)
+		prev := runtime.SetMutexProfileFraction(controlapi.DefaultMutexProfileRate)
 		maybeEnablePeriodicGC()
 		onStopProfiling = append(onStopProfiling, func() {
 			if err := pprof.Lookup("mutex").WriteTo(file, 0); err != nil {

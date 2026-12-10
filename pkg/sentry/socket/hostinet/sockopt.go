@@ -175,6 +175,14 @@ func (s *Socket) GetSockOpt(t *kernel.Task, level, name int, optValAddr hostarch
 	if !sockOpt.AllowGet {
 		return nil, syserr.ErrInvalidArgument
 	}
+	if s.fd < 0 {
+		// Reading SO_ERROR after EPOLLERR must still succeed.
+		if level == linux.SOL_SOCKET && name == linux.SO_ERROR {
+			v := primitive.Int32(int32(unix.ECONNRESET))
+			return &v, nil
+		}
+		return nil, syserr.ErrConnectionAborted
+	}
 	var opt []byte
 	if sockOpt.Size > 0 {
 		// Validate size of input buffer.
@@ -206,6 +214,9 @@ func (s *Socket) GetSockOpt(t *kernel.Task, level, name int, optValAddr hostarch
 
 // SetSockOpt implements socket.Socket.SetSockOpt.
 func (s *Socket) SetSockOpt(t *kernel.Task, level, name int, opt []byte) *syserr.Error {
+	if level == linux.SOL_TLS || (level == linux.SOL_TCP && name == linux.TCP_ULP) {
+		return syserr.ErrProtocolNotAvailable
+	}
 	sockOptMapOnce.Do(func() { initSockOptMap(t) })
 
 	// Special case send/recv timeouts since those are handled internally.
@@ -240,11 +251,20 @@ func (s *Socket) SetSockOpt(t *kernel.Task, level, name int, opt []byte) *syserr
 	if !sockOpt.AllowSet {
 		return syserr.ErrInvalidArgument
 	}
+	if s.fd < 0 {
+		return syserr.ErrConnectionAborted
+	}
 	if sockOpt.Size > 0 {
 		if uint64(len(opt)) < sockOpt.Size {
 			return syserr.ErrInvalidArgument
 		}
 		opt = opt[:sockOpt.Size]
+	}
+	// Linux's net/core/sock.c:sk_setsockopt() requires CAP_NET_ADMIN in the
+	// initial user namespace. The host checks the sandbox's capabilities, not
+	// the caller's.
+	if level == linux.SOL_SOCKET && name == linux.SO_RCVBUFFORCE && !t.HasRootCapability(linux.CAP_NET_ADMIN) {
+		return syserr.ErrNotPermitted
 	}
 	if _, _, errno := unix.Syscall6(unix.SYS_SETSOCKOPT, uintptr(s.fd), uintptr(level), uintptr(name), uintptr(firstBytePtr(opt)), uintptr(len(opt)), 0); errno != 0 {
 		return syserr.FromError(errno)

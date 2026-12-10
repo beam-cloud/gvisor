@@ -17,18 +17,29 @@ package root
 import (
 	"bufio"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/link"
 	"github.com/docker/docker/api/types/container"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/test/dockerutil"
+	"gvisor.dev/gvisor/pkg/test/sandboxposture"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/cgroup"
+	"gvisor.dev/gvisor/runsc/sandbox"
 )
 
 // procPath returns a path in procfs. This is usually just `/proc + path components`, but may be
@@ -96,6 +107,13 @@ func TestMemCgroup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("docker run failed: %v", err)
 	}
+	parent := "system.slice"
+	if cgroup.IsOnlyV2() && !useSystemd {
+		parent, err = dockerutil.CgroupfsParent()
+		if err != nil {
+			t.Fatalf("Docker cgroup parent: %v", err)
+		}
+	}
 	// Wait when the container will allocate memory.
 	memUsage := 0
 	start := time.Now()
@@ -108,7 +126,7 @@ func TestMemCgroup(t *testing.T) {
 		// Read the cgroup memory limit.
 		path := cgroupPath("memory/docker", gid, "memory.limit_in_bytes")
 		if cgroup.IsOnlyV2() {
-			path = cgroupPath("docker", gid, "memory.max")
+			path = cgroupPath(parent, gid, "memory.max")
 			if useSystemd {
 				path = cgroupPath("system.slice/docker-"+gid+".scope", "memory.max")
 			}
@@ -133,7 +151,7 @@ func TestMemCgroup(t *testing.T) {
 		if cgroup.IsOnlyV2() {
 			// v2 does not have max_usage_in_bytes equivalent, so memory.current is the
 			// next best thing that we can use
-			path = cgroupPath("docker", gid, "memory.current")
+			path = cgroupPath(parent, gid, "memory.current")
 			if useSystemd {
 				path = cgroupPath("system.slice/docker-"+gid+".scope", "memory.current")
 			}
@@ -317,7 +335,7 @@ func TestCgroupV1(t *testing.T) {
 
 	checkAttrs()
 
-	// Update memory.
+	// Lower the limit while keeping it above the 500 MiB reservation.
 	updatedMemory := struct {
 		field          string
 		value          int64
@@ -327,10 +345,10 @@ func TestCgroupV1(t *testing.T) {
 		skipIfNotFound bool
 	}{
 		field: "memory",
-		value: 1 << 20,
+		value: 512 << 20,
 		ctrl:  "memory",
 		file:  "memory.limit_in_bytes",
-		want:  "1048576",
+		want:  "536870912",
 	}
 	attrs[3] = updatedMemory
 	if err := d.Update(ctx, container.UpdateConfig{
@@ -444,10 +462,14 @@ func TestCgroupV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("docker run failed: %v", err)
 	}
-	baseCgroupPath := cgroupPath("docker")
-	if useSystemd {
-		baseCgroupPath = cgroupPath("system.slice")
+	parent := "system.slice"
+	if !useSystemd {
+		parent, err = dockerutil.CgroupfsParent()
+		if err != nil {
+			t.Fatalf("Docker cgroup parent: %v", err)
+		}
 	}
+	baseCgroupPath := cgroupPath(parent)
 	// Make configs.
 	conf, hostconf, _, err := d.ConfigsFrom(ctx, dockerutil.RunOpts{
 		Image: "basic/alpine",
@@ -505,7 +527,7 @@ func TestCgroupV2(t *testing.T) {
 	checkAttrs := func() {
 		// Check list of attributes defined above.
 		for _, attr := range attrs {
-			path := cgroupPath("docker", gid, attr.file)
+			path := filepath.Join(baseCgroupPath, gid, attr.file)
 			if useSystemd {
 				path = filepath.Join(baseCgroupPath, "docker-"+gid+".scope", attr.file)
 			}
@@ -554,13 +576,170 @@ func TestCgroupV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SandboxPid: %v", err)
 	}
-	path := cgroupPath("docker", gid, "cgroup.procs")
+	path := filepath.Join(baseCgroupPath, gid, "cgroup.procs")
 	if useSystemd {
 		path = filepath.Join(baseCgroupPath, "docker-"+gid+".scope", "cgroup.procs")
 	}
 	if err := verifyPid(pid, path); err != nil {
 		t.Errorf("cgroup control processes (%s): %v", path, err)
 	}
+}
+
+// TestCgroupDevicesShared checks that rules allowed on a cgroup extend the
+// rules allowed before, as when several sandboxes share a cgroup, and leave
+// the filters that others attached to it in place.
+func TestCgroupDevicesShared(t *testing.T) {
+	cg, err := cgroup.NewFromPath("/"+testutil.RandomID("devices"), false /* useSystemd */)
+	if err != nil {
+		t.Fatalf("cgroup.NewFromPath: %v", err)
+	}
+	if err := cg.Install(&specs.LinuxResources{}); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	defer cg.Uninstall()
+
+	var dir *os.File
+	var foreign ebpf.ProgramID
+	if cgroup.IsOnlyV2() {
+		dir, err = os.Open(cg.MakePath(""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dir.Close()
+		prog, err := ebpf.NewProgram(&ebpf.ProgramSpec{
+			Type:         ebpf.CGroupDevice,
+			Instructions: asm.Instructions{asm.Mov.Imm(asm.R0, 1), asm.Return()},
+			License:      "Apache",
+		})
+		if err != nil {
+			t.Fatalf("ebpf.NewProgram: %v", err)
+		}
+		defer prog.Close()
+		info, err := prog.Info()
+		if err != nil {
+			t.Fatalf("Program.Info: %v", err)
+		}
+		foreign, _ = info.ID()
+		if err := link.RawAttachProgram(link.RawAttachProgramOptions{Target: int(dir.Fd()), Program: prog, Attach: ebpf.AttachCGroupDevice, Flags: unix.BPF_F_ALLOW_MULTI}); err != nil {
+			t.Fatalf("attaching a device filter: %v", err)
+		}
+	}
+
+	for _, rules := range [][]cgroup.DeviceRule{
+		{{Type: "c", Major: 1, Minor: 3, Access: "rw"}, {Type: "c", Major: 195, Minor: cgroup.DeviceAny, Access: "rwm"}},
+		{{Type: "c", Major: 1, Minor: 3, Access: "rw"}, {Type: "c", Major: 10, Minor: 232, Access: "rwm"}},
+	} {
+		if err := cg.AllowDevices(rules); err != nil {
+			t.Fatalf("AllowDevices(%v): %v", rules, err)
+		}
+	}
+
+	restore, err := cg.Join()
+	if err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	defer restore()
+	for _, tc := range []struct {
+		major, minor uint32
+		want         error
+	}{
+		{195, 255, nil},
+		{10, 232, nil},
+		{199, 0, unix.EPERM},
+	} {
+		path := filepath.Join(t.TempDir(), "dev")
+		if err := unix.Mknod(path, unix.S_IFCHR|0600, int(unix.Mkdev(tc.major, tc.minor))); !errors.Is(err, tc.want) {
+			t.Errorf("mknod c %d:%d: got %v, want %v", tc.major, tc.minor, err, tc.want)
+		}
+	}
+
+	if !cgroup.IsOnlyV2() {
+		return
+	}
+	res, err := link.QueryPrograms(link.QueryOptions{Target: int(dir.Fd()), Attach: ebpf.AttachCGroupDevice})
+	if err != nil {
+		t.Fatalf("querying device filters: %v", err)
+	}
+	var ids []ebpf.ProgramID
+	for _, p := range res.Programs {
+		ids = append(ids, p.ID)
+	}
+	if len(ids) != 2 || !slices.Contains(ids, foreign) {
+		t.Errorf("got device filters %v attached, want %d and one for the rules", ids, foreign)
+	}
+}
+
+// TestCgroupDevicesAtCreate checks that the sandbox is confined once
+// `runsc create` returns, before the container can be started.
+func TestCgroupDevicesAtCreate(t *testing.T) {
+	conf := postureConfig(t)
+	runsc, err := dockerutil.RuntimePath()
+	if err != nil {
+		t.Fatalf("Cannot find the runsc binary: %v", err)
+	}
+	rootDir, cleanupRoot, err := testutil.SetupRootDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupRoot()
+	bundleDir, cleanupBundle, err := testutil.SetupBundleDir(testutil.NewSpecWithArgs("sleep", "1000"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupBundle()
+	id := testutil.RandomContainerID()
+	run := func(args ...string) ([]byte, error) {
+		args = append([]string{"--root", rootDir, "--network=none", "--platform=" + conf.Platform}, args...)
+		return exec.Command(runsc, args...).CombinedOutput()
+	}
+	// The sandbox inherits the stdio of `runsc create`, which must outlive it.
+	stdio, err := os.Create(filepath.Join(rootDir, "stdio"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdio.Close()
+	create := exec.Command(runsc, "--root", rootDir, "--network=none", "--platform="+conf.Platform, "create", "--bundle", bundleDir, id)
+	create.Stdin, create.Stdout, create.Stderr = stdio, stdio, stdio
+	if err := create.Run(); err != nil {
+		out, _ := os.ReadFile(stdio.Name())
+		t.Fatalf("runsc create: %v: %s", err, out)
+	}
+	defer run("delete", "--force", id)
+	out, err := run("state", id)
+	if err != nil {
+		t.Fatalf("runsc state: %v: %s", err, out)
+	}
+	var state struct {
+		Pid int `json:"pid"`
+	}
+	if err := json.Unmarshal(out, &state); err != nil {
+		t.Fatalf("parsing %q: %v", out, err)
+	}
+	got, err := sandboxposture.DeviceCgroupOf(state.Pid, procPath())
+	if err != nil {
+		t.Fatalf("Sandbox after create, state %s: %v", out, err)
+	}
+	if got != sandboxposture.DeviceCgroupConfined {
+		t.Errorf("Sandbox %d after create: device cgroup is %s, want %s", state.Pid, got, sandboxposture.DeviceCgroupConfined)
+	}
+	checkCgroupNamespaceRoot(t, "Sandbox", state.Pid)
+}
+
+// pidCgroupPath returns the path of pid's cgroup in the given controller's
+// hierarchy, or in the unified hierarchy if controller is empty.
+func pidCgroupPath(pid int, controller string) (string, error) {
+	data, err := os.ReadFile(procPath(strconv.Itoa(pid), "cgroup"))
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		// Format: hierarchy-ID:controller-list:cgroup-path
+		fields := strings.SplitN(line, ":", 3)
+		if len(fields) == 3 && slices.Contains(strings.Split(fields[1], ","), controller) {
+			return cgroupPath(controller, fields[2]), nil
+		}
+	}
+	return "", fmt.Errorf("no %q cgroup for pid %d", controller, pid)
 }
 
 // TestCgroupParent sets the "CgroupParent" option and checks that the child and
@@ -665,5 +844,92 @@ func TestSystemdCgroupJoinTwice(t *testing.T) {
 	// Joining a cgroup twice should not produce an error.
 	if _, err := cgroups.Join(); err != nil {
 		t.Fatalf("Join(): got error rejoining cgroup: %v", err)
+	}
+}
+
+func TestGoferGOMAXPROCS(t *testing.T) {
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name      string
+		cpuQuota  int64
+		cpuPeriod int64
+		wantCap   int
+	}{
+		{
+			name:    "unlimited",
+			wantCap: 8,
+		},
+		{
+			name:      "cpu_quota",
+			cpuQuota:  25000,
+			cpuPeriod: 100000,
+			wantCap:   2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := dockerutil.MakeContainer(ctx, t)
+			defer d.CleanUp(ctx)
+
+			conf, hostconf, _, err := d.ConfigsFrom(ctx, dockerutil.RunOpts{
+				Image: "basic/alpine",
+			}, "sleep", "10000")
+			if err != nil {
+				t.Fatalf("Cannot get container config: %v", err)
+			}
+			hostconf.Resources.CPUQuota = tc.cpuQuota
+			hostconf.Resources.CPUPeriod = tc.cpuPeriod
+
+			if err := d.CreateFrom(ctx, "basic/alpine", conf, hostconf, nil); err != nil {
+				t.Fatalf("create failed with: %v", err)
+			}
+			if err := d.Start(ctx); err != nil {
+				t.Fatalf("start failed with: %v", err)
+			}
+
+			// The gofer runs under Docker's cgroup hierarchy, not the test's.
+			sandPID, err := d.SandboxPid(ctx)
+			if err != nil {
+				t.Fatalf("SandboxPid: %v", err)
+			}
+			parentCgPID := sandPID
+			if !cgroup.IsOnlyV2() {
+				parentCgPID, err = getParentPID(sandPID)
+				if err != nil {
+					t.Fatalf("cannot get parent of %d: %v", sandPID, err)
+				}
+			}
+			parentCg, _ := cgroup.NewFromPid(parentCgPID, false /* useSystemd */)
+			baseCPUs, _ := sandbox.CalculateCPUNum(parentCg, nil, true /* cpuNumFromQuota */)
+			wantProcsStr := strconv.Itoa(max(1, min(baseCPUs, tc.wantCap)))
+			for _, goferPID := range findGoferPIDs(ctx, t, d) {
+				checkGoferMaxProcsEnv(t, goferPID, wantProcsStr)
+			}
+		})
+	}
+}
+
+// checkGoferMaxProcsEnv checks the GOMAXPROCS and GODEBUG set in the
+// environment of gofer process pid.
+func checkGoferMaxProcsEnv(t *testing.T, pid int, wantProcs string) {
+	t.Helper()
+	rawEnv, err := os.ReadFile(procPath(strconv.Itoa(pid), "environ"))
+	if err != nil {
+		t.Fatalf("reading environ of gofer %d: %v", pid, err)
+	}
+	var gomaxprocsVals, godebugVals []string
+	for _, entry := range strings.Split(strings.TrimSuffix(string(rawEnv), "\x00"), "\x00") {
+		if v, ok := strings.CutPrefix(entry, "GOMAXPROCS="); ok {
+			gomaxprocsVals = append(gomaxprocsVals, v)
+		}
+		if v, ok := strings.CutPrefix(entry, "GODEBUG="); ok {
+			godebugVals = append(godebugVals, v)
+		}
+	}
+	if len(gomaxprocsVals) != 1 || gomaxprocsVals[0] != wantProcs {
+		t.Errorf("gofer %d GOMAXPROCS = %v, want [%s]", pid, gomaxprocsVals, wantProcs)
+	}
+	if len(godebugVals) != 1 || !strings.HasSuffix(godebugVals[0], "containermaxprocs=0,updatemaxprocs=0") {
+		t.Errorf("gofer %d GODEBUG = %v, want single entry ending with containermaxprocs=0,updatemaxprocs=0", pid, godebugVals)
 	}
 }

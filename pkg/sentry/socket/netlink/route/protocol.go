@@ -27,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/syserr"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
 // commandKind describes the operational class of a message type.
@@ -246,6 +247,14 @@ func writeLinkInfo(m *nlmsg.Message, idx int32, i inet.Interface) {
 	m.PutAttrString(linux.IFLA_IFNAME, i.Name)
 	m.PutAttr(linux.IFLA_MTU, primitive.AllocateUint32(i.MTU))
 
+	// IFLA_OPERSTATE is RFC 2863. Report IF_OPER_UP when IFF_RUNNING is set,
+	// otherwise IF_OPER_DOWN.
+	operState := uint8(linux.IF_OPER_DOWN)
+	if i.Flags&linux.IFF_RUNNING != 0 {
+		operState = linux.IF_OPER_UP
+	}
+	m.PutAttr(linux.IFLA_OPERSTATE, primitive.AllocateUint8(operState))
+
 	mac := make([]byte, 6)
 	brd := mac
 	if len(i.Addr) > 0 {
@@ -256,6 +265,12 @@ func writeLinkInfo(m *nlmsg.Message, idx int32, i inet.Interface) {
 	m.PutAttr(linux.IFLA_BROADCAST, primitive.AsByteSlice(brd))
 	if i.Master != 0 {
 		m.PutAttr(linux.IFLA_MASTER, primitive.AllocateUint32(i.Master))
+	}
+
+	if i.Kind != "" {
+		var nestedAttrs nlmsg.NestedAttr
+		nestedAttrs.PutAttrString(linux.IFLA_INFO_KIND, i.Kind)
+		m.PutNestedAttr(linux.IFLA_LINKINFO, nestedAttrs)
 	}
 
 	// TODO(gvisor.dev/issue/578): There are many more attributes.
@@ -286,8 +301,7 @@ func (p *Protocol) dumpAddrs(ctx context.Context, s *netlink.Socket, msg *nlmsg.
 	// RTM_GETADDR dump requests need not contain anything more than the
 	// netlink header and 1 byte protocol family common to all
 	// NETLINK_ROUTE requests.
-	//
-	// TODO(b/68878065): Filter output by passed protocol family.
+	family := dumpFamily(msg)
 
 	// The RTM_GETADDR dump response is a set of RTM_NEWADDR messages each
 	// containing an InterfaceAddrMessage followed by a set of netlink
@@ -303,32 +317,57 @@ func (p *Protocol) dumpAddrs(ctx context.Context, s *netlink.Socket, msg *nlmsg.
 	}
 
 	ifAddrs := stack.InterfaceAddrs()
+	interfaces := stack.Interfaces()
 	for _, id := range stack.InterfaceIDs() {
+		iface := interfaces[id]
 		for _, a := range ifAddrs[id] {
-			m := ms.AddMessage(linux.NetlinkMessageHeader{
-				Type: linux.RTM_NEWADDR,
-			})
-
-			m.Put(&linux.InterfaceAddrMessage{
-				Family:    a.Family,
-				PrefixLen: a.PrefixLen,
-				Index:     uint32(id),
-			})
-
-			addr := primitive.ByteSlice([]byte(a.Addr))
-			m.PutAttr(linux.IFA_LOCAL, &addr)
-			m.PutAttr(linux.IFA_ADDRESS, &addr)
-
-			// TODO(gvisor.dev/issue/578): There are many more attributes.
+			if family != linux.AF_UNSPEC && a.Family != family {
+				continue
+			}
+			p.AddAddrMessage(ms, linux.RTM_NEWADDR, id, iface, a)
 		}
 	}
 
 	return nil
 }
 
+// AddAddrMessage appends an RTM_NEWADDR or RTM_DELADDR (typ) message for the
+// address a of interface i into the message set. It produces the same layout
+// as the RTM_GETADDR dump.
+// AddAddrMessage implements netlink.RouteProtocol.AddAddrMessage.
+func (p *Protocol) AddAddrMessage(ms *nlmsg.MessageSet, typ uint16, idx int32, i inet.Interface, a inet.InterfaceAddr) {
+	scope := linux.RT_SCOPE_UNIVERSE
+	if (i.Flags & linux.IFF_LOOPBACK) != 0 {
+		scope = linux.RT_SCOPE_HOST
+	}
+	m := ms.AddMessage(linux.NetlinkMessageHeader{
+		Type: typ,
+	})
+
+	m.Put(&linux.InterfaceAddrMessage{
+		Family:    a.Family,
+		PrefixLen: a.PrefixLen,
+		Scope:     uint8(scope),
+		Index:     uint32(idx),
+	})
+
+	addr := primitive.ByteSlice([]byte(a.Addr))
+	m.PutAttr(linux.IFA_LOCAL, &addr)
+	m.PutAttr(linux.IFA_ADDRESS, &addr)
+	if i.Name != "" {
+		m.PutAttrString(linux.IFA_LABEL, i.Name)
+	}
+
+	// TODO(gvisor.dev/issue/578): There are many more attributes.
+}
+
 // commonPrefixLen reports the length of the longest IP address prefix.
 // This is a simplified version from Golang's src/net/addrselect.go.
 func commonPrefixLen(a, b []byte) (cpl int) {
+	if len(a) != len(b) {
+		return 0
+	}
+
 	for len(a) > 0 {
 		if a[0] == b[0] {
 			cpl += 8
@@ -353,12 +392,7 @@ func commonPrefixLen(a, b []byte) (cpl int) {
 
 // fillRoute returns the Route using LPM algorithm. Refer to Linux's
 // net/ipv4/route.c:rt_fill_info().
-func fillRoute(routes []inet.Route, addr []byte) (inet.Route, *syserr.Error) {
-	family := uint8(linux.AF_INET)
-	if len(addr) != 4 {
-		family = linux.AF_INET6
-	}
-
+func fillRoute(routes []inet.Route, family uint8, addr []byte) (inet.Route, *syserr.Error) {
 	idx := -1    // Index of the Route rule to be returned.
 	idxDef := -1 // Index of the default route rule.
 	prefix := 0  // Current longest prefix.
@@ -386,7 +420,7 @@ func fillRoute(routes []inet.Route, addr []byte) (inet.Route, *syserr.Error) {
 		idx = idxDef
 	}
 	if idx == -1 {
-		return inet.Route{}, syserr.ErrHostUnreachable
+		return inet.Route{}, syserr.ErrNetworkUnreachable
 	}
 
 	route := routes[idx]
@@ -401,24 +435,37 @@ func fillRoute(routes []inet.Route, addr []byte) (inet.Route, *syserr.Error) {
 }
 
 // parseForDestination parses a message as format of RouteMessage-RtAttr-dst.
-func parseForDestination(msg *nlmsg.Message) ([]byte, *syserr.Error) {
+func parseForDestination(msg *nlmsg.Message) (uint8, []byte, *syserr.Error) {
 	var rtMsg linux.RouteMessage
 	attrs, ok := msg.GetData(&rtMsg)
 	if !ok {
-		return nil, syserr.ErrInvalidArgument
-	}
-	// iproute2 added the RTM_F_LOOKUP_TABLE flag in version v4.4.0. See
-	// commit bc234301af12. Note we don't check this flag for backward
-	// compatibility.
-	if rtMsg.Flags != 0 && rtMsg.Flags != linux.RTM_F_LOOKUP_TABLE {
-		return nil, syserr.ErrNotSupported
+		return 0, nil, syserr.ErrInvalidArgument
 	}
 
-	// Expect first attribute is RTA_DST.
-	if hdr, value, _, ok := attrs.ParseFirst(); ok && hdr.Type == linux.RTA_DST {
-		return value, nil
+	var addrSize int
+	switch rtMsg.Family {
+	case linux.AF_INET:
+		addrSize = header.IPv4AddressSize
+	case linux.AF_INET6:
+		addrSize = header.IPv6AddressSize
+	default:
+		return 0, nil, syserr.ErrNotSupported
 	}
-	return nil, syserr.ErrInvalidArgument
+
+	for !attrs.Empty() {
+		hdr, value, rest, ok := attrs.ParseFirst()
+		if !ok {
+			break
+		}
+		attrs = rest
+		if hdr.Type == linux.RTA_DST {
+			if len(value) < addrSize {
+				return 0, nil, syserr.ErrInvalidArgument
+			}
+			return rtMsg.Family, value[:addrSize], nil
+		}
+	}
+	return 0, nil, syserr.ErrInvalidArgument
 }
 
 // newRoute handles RTM_NEWROUTE requests.
@@ -432,7 +479,7 @@ func (p *Protocol) newRoute(ctx context.Context, s *netlink.Socket, msg *nlmsg.M
 	if msg.Header().Flags&linux.NLM_F_REQUEST != linux.NLM_F_REQUEST {
 		return syserr.ErrProtocolNotSupported
 	}
-	return stack.NewRoute(ctx, msg)
+	return stack.NewRoute(withOrigin(ctx, s, msg), msg)
 }
 
 // deleteRoute handles RTM_DELROUTE requests.
@@ -444,7 +491,7 @@ func (p *Protocol) deleteRoute(ctx context.Context, s *netlink.Socket, msg *nlms
 	if msg.Header().Flags&linux.NLM_F_REQUEST != linux.NLM_F_REQUEST {
 		return syserr.ErrProtocolNotSupported
 	}
-	return stack.RemoveRoute(ctx, msg)
+	return stack.RemoveRoute(withOrigin(ctx, s, msg), msg)
 }
 
 // dumpRoutes handles RTM_GETROUTE requests.
@@ -462,64 +509,99 @@ func (p *Protocol) dumpRoutes(ctx context.Context, s *netlink.Socket, msg *nlmsg
 	hdr := msg.Header()
 	routeTables := stack.RouteTable()
 
-	if hdr.Flags == linux.NLM_F_REQUEST {
-		dst, err := parseForDestination(msg)
+	if hdr.Flags&(linux.NLM_F_DUMP|linux.NLM_F_ROOT) != 0 {
+		// We always send back an NLMSG_DONE.
+		ms.Multi = true
+		if family := dumpFamily(msg); family != linux.AF_UNSPEC {
+			var familyRoutes []inet.Route
+			for _, rt := range routeTables {
+				if rt.Family == family {
+					familyRoutes = append(familyRoutes, rt)
+				}
+			}
+			routeTables = familyRoutes
+		}
+	} else if hdr.Flags&linux.NLM_F_REQUEST != 0 {
+		family, dst, err := parseForDestination(msg)
 		if err != nil {
 			return err
 		}
-		route, err := fillRoute(routeTables, dst)
+		route, err := fillRoute(routeTables, family, dst)
 		if err != nil {
-			// TODO(gvisor.dev/issue/1237): return NLMSG_ERROR with ENETUNREACH.
-			return syserr.ErrNotSupported
+			return err
 		}
 		routeTables = append([]inet.Route{}, route)
-	} else if hdr.Flags&linux.NLM_F_DUMP == linux.NLM_F_DUMP {
-		// We always send back an NLMSG_DONE.
-		ms.Multi = true
 	} else {
 		// TODO(b/68878065): Only above cases are supported.
 		return syserr.ErrNotSupported
 	}
 
 	for _, rt := range routeTables {
-		m := ms.AddMessage(linux.NetlinkMessageHeader{
-			Type: linux.RTM_NEWROUTE,
-		})
-
-		m.Put(&linux.RouteMessage{
-			Family: rt.Family,
-			DstLen: rt.DstLen,
-			SrcLen: rt.SrcLen,
-			TOS:    rt.TOS,
-
-			// Always return the main table since we don't have multiple
-			// routing tables.
-			Table:    linux.RT_TABLE_MAIN,
-			Protocol: rt.Protocol,
-			Scope:    rt.Scope,
-			Type:     rt.Type,
-
-			Flags: rt.Flags,
-		})
-
-		m.PutAttr(254, primitive.AsByteSlice([]byte{123}))
-		if rt.DstLen > 0 {
-			m.PutAttr(linux.RTA_DST, primitive.AsByteSlice(rt.DstAddr))
+		var prefSrc []byte
+		if rt.OutputInterface != 0 && (!ms.Multi || (rt.Flags&linux.RTM_F_CLONED) != 0) {
+			for _, a := range stack.InterfaceAddrs()[rt.OutputInterface] {
+				if a.Family == rt.Family {
+					prefSrc = a.Addr
+					break
+				}
+			}
 		}
-		if rt.SrcLen > 0 {
-			m.PutAttr(linux.RTA_SRC, primitive.AsByteSlice(rt.SrcAddr))
-		}
-		if rt.OutputInterface != 0 {
-			m.PutAttr(linux.RTA_OIF, primitive.AllocateInt32(rt.OutputInterface))
-		}
-		if len(rt.GatewayAddr) > 0 {
-			m.PutAttr(linux.RTA_GATEWAY, primitive.AsByteSlice(rt.GatewayAddr))
-		}
-
-		// TODO(gvisor.dev/issue/578): There are many more attributes.
+		p.AddRouteMessage(ms, linux.RTM_NEWROUTE, 0, rt, prefSrc)
 	}
 
 	return nil
+}
+
+// AddRouteMessage appends an RTM_NEWROUTE or RTM_DELROUTE (typ) message for rt
+// into the message set. It produces the same layout as the
+// RTM_GETROUTE dump. RTA_PREFSRC is added if prefSrc is non-empty.
+// AddRouteMessage implements netlink.RouteProtocol.AddRouteMessage.
+func (p *Protocol) AddRouteMessage(ms *nlmsg.MessageSet, typ uint16, nlFlags uint16, rt inet.Route, prefSrc []byte) {
+	m := ms.AddMessage(linux.NetlinkMessageHeader{
+		Type:  typ,
+		Flags: nlFlags,
+	})
+
+	m.Put(&linux.RouteMessage{
+		Family: rt.Family,
+		DstLen: rt.DstLen,
+		SrcLen: rt.SrcLen,
+		TOS:    rt.TOS,
+
+		// Always return the main table since we don't have multiple
+		// routing tables.
+		Table:    linux.RT_TABLE_MAIN,
+		Protocol: rt.Protocol,
+		Scope:    rt.Scope,
+		Type:     rt.Type,
+
+		Flags: rt.Flags,
+	})
+
+	if rt.DstLen > 0 {
+		m.PutAttr(linux.RTA_DST, primitive.AsByteSlice(rt.DstAddr))
+	}
+	if rt.SrcLen > 0 {
+		m.PutAttr(linux.RTA_SRC, primitive.AsByteSlice(rt.SrcAddr))
+	}
+	if rt.OutputInterface != 0 {
+		m.PutAttr(linux.RTA_OIF, primitive.AllocateInt32(rt.OutputInterface))
+		if len(prefSrc) > 0 {
+			m.PutAttr(linux.RTA_PREFSRC, primitive.AsByteSlice(prefSrc))
+		}
+	}
+	if len(rt.GatewayAddr) > 0 {
+		m.PutAttr(linux.RTA_GATEWAY, primitive.AsByteSlice(rt.GatewayAddr))
+	}
+
+	// TODO(gvisor.dev/issue/578): There are many more attributes.
+}
+
+// withOrigin returns a context under which changes made while handling msg are
+// announced to multicast groups with the requester's port ID and sequence
+// number, like rtmsg_ifa() and rtnl_notify().
+func withOrigin(ctx context.Context, s *netlink.Socket, msg *nlmsg.Message) context.Context {
+	return inet.WithNetlinkOrigin(ctx, inet.NetlinkOrigin{PortID: s.GetPortID(), Seq: msg.Header().Seq})
 }
 
 // newAddr handles RTM_NEWADDR requests.
@@ -536,6 +618,10 @@ func (p *Protocol) newAddr(ctx context.Context, s *netlink.Socket, msg *nlmsg.Me
 		return syserr.ErrInvalidArgument
 	}
 
+	// IFA_LOCAL is the local address of the interface. IFA_ADDRESS is the
+	// prefix or peer address. If an IPv6 request has no IFA_LOCAL,
+	// IFA_ADDRESS is the local address.
+	var local, address, label []byte
 	for !attrs.Empty() {
 		ahdr, value, rest, ok := attrs.ParseFirst()
 		if !ok {
@@ -543,28 +629,21 @@ func (p *Protocol) newAddr(ctx context.Context, s *netlink.Socket, msg *nlmsg.Me
 		}
 		attrs = rest
 
-		// NOTE: A netlink message will contain multiple header attributes.
-		// Both the IFA_ADDRESS and IFA_LOCAL attributes are typically sent
-		// with IFA_ADDRESS being a prefix address and IFA_LOCAL being the
-		// local interface address. We add the local interface address here
-		// and ignore the IFA_ADDRESS.
 		switch ahdr.Type {
+		case linux.IFA_UNSPEC:
 		case linux.IFA_LOCAL:
-			err := stack.AddInterfaceAddr(int32(ifa.Index), inet.InterfaceAddr{
-				Family:    ifa.Family,
-				PrefixLen: ifa.PrefixLen,
-				Flags:     ifa.Flags,
-				Addr:      value,
-			})
-			if linuxerr.Equals(linuxerr.EEXIST, err) {
-				flags := msg.Header().Flags
-				if flags&linux.NLM_F_EXCL != 0 {
-					return syserr.ErrExists
-				}
-			} else if err != nil {
-				return syserr.ErrInvalidArgument
-			}
+			local = value
 		case linux.IFA_ADDRESS:
+			address = value
+		case linux.IFA_LABEL:
+			// Only IPv4 addresses have labels.
+			if ifa.Family != linux.AF_INET {
+				break
+			}
+			if len(value) == 0 || len(bytes.TrimSuffix(value, []byte{0})) >= linux.IFNAMSIZ {
+				return syserr.ErrRange
+			}
+			label = value
 		case linux.IFA_BROADCAST:
 			// TODO(b/340929168): support IFA_BROADCAST. The standard
 			// broadcast address (the last IP address of the subnet) is
@@ -573,6 +652,38 @@ func (p *Protocol) newAddr(ctx context.Context, s *netlink.Socket, msg *nlmsg.Me
 			ctx.Warningf("Unknown attribute: %v", ahdr.Type)
 			return syserr.ErrNotSupported
 		}
+	}
+
+	addr := local
+	if addr == nil && ifa.Family == linux.AF_INET6 {
+		addr = address
+	}
+	if addr == nil {
+		return syserr.ErrInvalidArgument
+	}
+
+	// gVisor keeps no label for each address. The address dump reports the
+	// interface name as the label.
+	if label != nil {
+		name, _, _ := bytes.Cut(label, []byte{0})
+		if iface, ok := stack.Interfaces()[int32(ifa.Index)]; ok && string(name) != iface.Name {
+			return syserr.ErrNotSupported
+		}
+	}
+
+	err := stack.AddInterfaceAddr(withOrigin(ctx, s, msg), int32(ifa.Index), inet.InterfaceAddr{
+		Family:    ifa.Family,
+		PrefixLen: ifa.PrefixLen,
+		Flags:     ifa.Flags,
+		Addr:      addr,
+	})
+	if linuxerr.Equals(linuxerr.EEXIST, err) {
+		flags := msg.Header().Flags
+		if flags&linux.NLM_F_EXCL != 0 {
+			return syserr.ErrExists
+		}
+	} else if err != nil {
+		return syserr.ErrInvalidArgument
 	}
 	return nil
 }
@@ -605,7 +716,7 @@ func (p *Protocol) delAddr(ctx context.Context, s *netlink.Socket, msg *nlmsg.Me
 		// remove the address and ignore the IFA_ADDRESS.
 		switch ahdr.Type {
 		case linux.IFA_LOCAL:
-			err := stack.RemoveInterfaceAddr(int32(ifa.Index), inet.InterfaceAddr{
+			err := stack.RemoveInterfaceAddr(withOrigin(ctx, s, msg), int32(ifa.Index), inet.InterfaceAddr{
 				Family:    ifa.Family,
 				PrefixLen: ifa.PrefixLen,
 				Flags:     ifa.Flags,
@@ -621,6 +732,23 @@ func (p *Protocol) delAddr(ctx context.Context, s *netlink.Socket, msg *nlmsg.Me
 	}
 
 	return nil
+}
+
+// dumpFamily returns the address family that an RTM_GETADDR or RTM_GETROUTE
+// dump is restricted to, or AF_UNSPEC if it covers all families. As in Linux,
+// families without a dedicated dump handler fall back to the AF_UNSPEC one.
+// See net/core/rtnetlink.c:rtnetlink_rcv_msg.
+func dumpFamily(msg *nlmsg.Message) uint8 {
+	var family primitive.Uint8
+	if _, ok := msg.GetData(&family); !ok {
+		return linux.AF_UNSPEC
+	}
+	switch uint8(family) {
+	case linux.AF_INET, linux.AF_INET6:
+		return uint8(family)
+	default:
+		return linux.AF_UNSPEC
+	}
 }
 
 // ProcessMessage implements netlink.Protocol.ProcessMessage.
@@ -642,7 +770,7 @@ func (p *Protocol) ProcessMessage(ctx context.Context, s *netlink.Socket, msg *n
 		}
 	}
 
-	if hdr.Flags&linux.NLM_F_DUMP == linux.NLM_F_DUMP {
+	if typeKind(hdr.Type) == kindGet && hdr.Flags&(linux.NLM_F_DUMP|linux.NLM_F_ROOT) != 0 {
 		// TODO(b/68878065): Only the dump variant of the types below are
 		// supported.
 		switch hdr.Type {
@@ -655,7 +783,7 @@ func (p *Protocol) ProcessMessage(ctx context.Context, s *netlink.Socket, msg *n
 		default:
 			return syserr.ErrNotSupported
 		}
-	} else if hdr.Flags&linux.NLM_F_REQUEST == linux.NLM_F_REQUEST {
+	} else if hdr.Flags&linux.NLM_F_REQUEST != 0 {
 		switch hdr.Type {
 		case linux.RTM_NEWLINK:
 			return p.newLink(ctx, s, msg, ms)
@@ -672,6 +800,8 @@ func (p *Protocol) ProcessMessage(ctx context.Context, s *netlink.Socket, msg *n
 			return p.dumpRoutes(ctx, s, msg, ms)
 		case linux.RTM_DELROUTE:
 			return p.deleteRoute(ctx, s, msg, ms)
+		case linux.RTM_GETADDR:
+			return p.dumpAddrs(ctx, s, msg, ms)
 		case linux.RTM_NEWADDR:
 			return p.newAddr(ctx, s, msg, ms)
 		case linux.RTM_DELADDR:

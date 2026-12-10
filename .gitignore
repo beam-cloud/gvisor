@@ -4,8 +4,13 @@
 /bazel-*
 # Generated build event file.
 /.build_events.json
+# Local fscheckpoint compatibility corpus checkout.
+/.fscheckpoint_corpus
 # Generated repository.
 /repo
 /repo.key
 # Generate webhook admission.
 /test/kubernetes/gvisor-injection-admission-webhook.yaml
+# clangd compilation database
+/.cache/clangd
+/compile_commands.json

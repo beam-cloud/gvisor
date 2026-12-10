@@ -67,8 +67,17 @@ func (k *Kernel) init(maxCPUs int) {
 			dpl = 3
 		}
 		// Note that we set all traps to use the interrupt stack, this
-		// is defined below when setting up the TSS.
-		k.globalIDT[v].setInterrupt(Kcode, uint64(kernelFunc(handler)), dpl, 1 /* ist */)
+		// is defined below when setting up the TSS. NMIs and debug
+		// exceptions have dedicated stacks; see paranoidException in
+		// entry_amd64.s.
+		ist := istDefault
+		switch v {
+		case NMI:
+			ist = istNMI
+		case Debug:
+			ist = istDebug
+		}
+		k.globalIDT[v].setInterrupt(Kcode, uint64(kernelFunc(handler)), dpl, ist)
 	}
 }
 
@@ -123,6 +132,16 @@ func (c *CPU) init(cpuID int) {
 	c.tss.ist1Lo = uint32(stackAddr)
 	c.tss.ist1Hi = uint32(stackAddr >> 32)
 
+	// Set the NMI and debug exception stacks. The expected kernel GS base
+	// is stored right above the top of each of them.
+	gsBase := kernelAddr(c.kernelEntry)
+	nmiStackAddr := paranoidStackTop(c.nmiStack[:], gsBase)
+	c.tss.ist2Lo = uint32(nmiStackAddr)
+	c.tss.ist2Hi = uint32(nmiStackAddr >> 32)
+	debugStackAddr := paranoidStackTop(c.debugStack[:], gsBase)
+	c.tss.ist3Lo = uint32(debugStackAddr)
+	c.tss.ist3Hi = uint32(debugStackAddr >> 32)
+
 	// Set the I/O bitmap base address beyond the last byte in the TSS
 	// to block access to the entire I/O address range.
 	//
@@ -145,6 +164,14 @@ func (c *CPU) init(cpuID int) {
 	c.hasXSAVE = hasXSAVE
 	c.hasXSAVEOPT = hasXSAVEOPT
 	c.hasFSGSBASE = hasFSGSBASE
+
+	// Need to sync XCR0 with the host, because xsave and xrstor can be
+	// called from different contexts.
+	if hasXSAVE {
+		// Exclude MPX bits. MPX has been deprecated and we have seen
+		// cases when it isn't supported in VM.
+		c.xcr0Eax = uint32(localXCR0 &^ (cpuid.XSAVEFeatureBNDCSR | cpuid.XSAVEFeatureBNDREGS))
+	}
 }
 
 // StackTop returns the kernel's stack address.
@@ -290,22 +317,6 @@ func doSwitchToUser(
 func startGo(c *CPU) {
 	// Save per-cpu.
 	writeGS(kernelAddr(c.kernelEntry))
-
-	//
-	// TODO(mpratt): Note that per the note above, this should be done
-	// before entering Go code. However for simplicity we leave it here for
-	// now, since the small critical sections with undefined FPU state
-	// should only contain very limited use of floating point instructions
-	// (notably, use of XMM15 as a zero register).
-	fninit()
-	// Need to sync XCR0 with the host, because xsave and xrstor can be
-	// called from different contexts.
-	if hasXSAVE {
-		// Exclude MPX bits. MPX has been deprecated and we have seen
-		// cases when it isn't supported in VM.
-		xcr0 := localXCR0 &^ (cpuid.XSAVEFeatureBNDCSR | cpuid.XSAVEFeatureBNDREGS)
-		xsetbv(0, xcr0)
-	}
 
 	// Set the syscall target.
 	wrmsr(_MSR_LSTAR, kernelFunc(addrOfSysenter()))

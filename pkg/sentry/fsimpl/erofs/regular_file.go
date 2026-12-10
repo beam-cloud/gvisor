@@ -25,7 +25,10 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/safemem"
+	"gvisor.dev/gvisor/pkg/sentry/hostfd"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -59,30 +62,47 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
 		return 0, nil
 	}
 
-	data, err := fd.inode().Data()
-	if err != nil {
-		return 0, err
-	}
-	r := &regularFileReader{
-		data: data,
-		off:  uint64(offset),
-	}
-	return dst.CopyOutFrom(ctx, r)
+	return dst.CopyOutFrom(ctx, &regularFileReader{inode: fd.inode(), off: uint64(offset)})
 }
 
 type regularFileReader struct {
-	data safemem.BlockSeq
-	off  uint64
+	inode *inode
+	off   uint64
 }
 
 // ReadToBlocks implements safemem.Reader.ReadToBlocks.
 func (r *regularFileReader) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) {
-	if r.off >= r.data.NumBytes() {
-		return 0, io.EOF
+	var done uint64
+	for !dsts.IsEmpty() {
+		if r.off >= r.inode.Size() {
+			return done, io.EOF
+		}
+		e, err := r.inode.MapBlocks(r.off)
+		if err != nil {
+			return done, err
+		}
+		within := r.off - e.Off
+		dst := dsts.TakeFirst64(min(e.Length-within, r.inode.Size()-r.off))
+		var n uint64
+		switch {
+		case !e.Mapped:
+			n, err = safemem.ZeroSeq(dst)
+		case r.inode.fs.useReadForIO:
+			n, err = hostfd.Preadv2(int32(r.inode.fs.image.FD()), dst, int64(e.ImageOff+within), 0 /* flags */)
+		default:
+			var data []byte
+			if data, err = r.inode.fs.image.BytesAt(e.ImageOff+within, dst.NumBytes()); err == nil {
+				n, err = safemem.CopySeq(dst, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(data)))
+			}
+		}
+		r.off += n
+		done += n
+		if err != nil || n < dst.NumBytes() {
+			return done, err
+		}
+		dsts = dsts.DropFirst64(n)
 	}
-	cp, err := safemem.CopySeq(dsts, r.data.DropFirst(int(r.off)))
-	r.off += cp
-	return cp, err
+	return done, nil
 }
 
 // Read implements vfs.FileDescriptionImpl.Read.
@@ -157,10 +177,12 @@ func (i *inode) CopyMapping(ctx context.Context, ms memmap.MappingSpace, srcAR, 
 // Translate implements memmap.Mappable.Translate.
 func (i *inode) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
 	pgend, _ := hostarch.PageRoundUp(i.Size())
+	var beyondEOF bool
 	if required.End > pgend {
 		if required.Start >= pgend {
-			return nil, &memmap.BusError{io.EOF}
+			return nil, &memmap.BusError{Err: io.EOF}
 		}
+		beyondEOF = true
 		required.End = pgend
 	}
 	if optional.End > pgend {
@@ -171,24 +193,79 @@ func (i *inode) Translate(ctx context.Context, required, optional memmap.Mappabl
 		inodeTranslateWriteWarnOnce.Do(func() {
 			log.Traceback("erofs.inode.Translate: unexpected access type %v", at)
 		})
-		return nil, &memmap.BusError{linuxerr.EROFS}
+		return nil, &memmap.BusError{Err: linuxerr.EROFS}
 	}
-	offset, err := i.DataOffset()
-	if err != nil {
-		return nil, &memmap.BusError{err}
-	}
-	mr := optional
-	return []memmap.Translation{
-		{
-			Source: mr,
+	var ts []memmap.Translation
+	for off := required.Start; off < required.End; {
+		e, err := i.MapBlocks(off)
+		if err != nil {
+			return ts, &memmap.BusError{Err: err}
+		}
+		if !e.Mapped {
+			// Every page of a hole is backed by the same zero page.
+			for end := min(e.Off+e.Length, required.End); off < end; off += uint64(hostarch.PageSize) {
+				ts = append(ts, memmap.Translation{
+					Source: memmap.MappableRange{Start: off, End: off + uint64(hostarch.PageSize)},
+					File:   i.fs.memoryFile,
+					Offset: i.fs.zeroPage.Start,
+					Perms:  hostarch.ReadExecute,
+				})
+			}
+			continue
+		}
+		t := memmap.Translation{
+			Source: memmap.MappableRange{Start: max(e.Off, optional.Start), End: min(e.Off+e.Length, optional.End)},
 			File:   &i.fs.mf,
-			Offset: mr.Start + offset,
 			Perms:  hostarch.ReadExecute,
-		},
-	}, nil
+		}
+		start := e.ImageOff
+		if e.Inline {
+			fr, err := i.inlineTailPages(ctx, e)
+			if err != nil {
+				return ts, &memmap.BusError{Err: err}
+			}
+			t.Source.End = min(e.Off+fr.Length(), optional.End)
+			t.File = i.fs.memoryFile
+			start = fr.Start
+		}
+		t.Offset = start + t.Source.Start - e.Off
+		ts = append(ts, t)
+		off = t.Source.End
+	}
+	if beyondEOF {
+		return ts, &memmap.BusError{Err: io.EOF}
+	}
+	return ts, nil
 }
 
 var inodeTranslateWriteWarnOnce sync.Once
+
+func (i *inode) inlineTailPages(ctx context.Context, e erofs.Extent) (memmap.FileRange, error) {
+	i.inlineTailMu.Lock()
+	defer i.inlineTailMu.Unlock()
+	if i.inlineTail.Length() != 0 {
+		return i.inlineTail, nil
+	}
+	data, err := i.fs.image.BytesAt(e.ImageOff, e.Length)
+	if err != nil {
+		return memmap.FileRange{}, err
+	}
+	length, _ := hostarch.PageRoundUp(e.Length)
+	fr, err := i.fs.memoryFile.Allocate(length, pgalloc.AllocOpts{Kind: usage.PageCache, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
+	if err != nil {
+		return memmap.FileRange{}, err
+	}
+	dsts, err := i.fs.memoryFile.MapInternal(fr, hostarch.Write)
+	if err == nil {
+		_, err = safemem.CopySeq(dsts, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(data)))
+	}
+	if err != nil {
+		i.fs.memoryFile.DecRef(fr)
+		return memmap.FileRange{}, err
+	}
+	i.inlineTail = fr
+	return fr, nil
+}
 
 // InvalidateUnsavable implements memmap.Mappable.InvalidateUnsavable.
 func (i *inode) InvalidateUnsavable(ctx context.Context) error {
@@ -215,11 +292,11 @@ func (mf *imageMemmapFile) DecRef(fr memmap.FileRange) {}
 // MapInternal implements memmap.File.MapInternal.
 func (mf *imageMemmapFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
 	if at.Write {
-		return safemem.BlockSeq{}, &memmap.BusError{linuxerr.EROFS}
+		return safemem.BlockSeq{}, &memmap.BusError{Err: linuxerr.EROFS}
 	}
 	bytes, err := mf.image.BytesAt(fr.Start, fr.Length())
 	if err != nil {
-		return safemem.BlockSeq{}, &memmap.BusError{err}
+		return safemem.BlockSeq{}, &memmap.BusError{Err: err}
 	}
 	return safemem.BlockSeqOf(safemem.BlockFromSafeSlice(bytes)), nil
 }

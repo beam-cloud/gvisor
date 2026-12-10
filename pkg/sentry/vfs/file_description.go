@@ -65,12 +65,16 @@ type FileDescription struct {
 	// asyncHandler handles O_ASYNC signal generation. It is set with the
 	// F_SETOWN or F_SETOWN_EX fcntls. For asyncHandler to be used, O_ASYNC must
 	// also be set by fcntl(2).
+	//
+	// +checklocks:flagsMu
 	asyncHandler FileAsync
 
-	// epolls is the set of epollInterests registered for this FileDescription.
-	// epolls is protected by epollMu.
 	epollMu epollMutex `state:"nosave"`
-	epolls  map[*epollInterest]struct{}
+
+	// epolls is the set of epollInterests registered for this FileDescription.
+	//
+	// +checklocks:epollMu
+	epolls map[*epollInterest]struct{}
 
 	// vd is the filesystem location at which this FileDescription was opened.
 	// A reference is held on vd. vd is immutable.
@@ -174,7 +178,17 @@ func (fd *FileDescription) Init(impl FileDescriptionImpl, flags uint32, creds *a
 	d.IncRef()
 	fd.opts = *opts
 	fd.impl = impl
+	mnt.vfs.numFiles.Add(1)
 	return nil
+}
+
+// NumFiles returns the number of live file descriptions, as reported in the
+// first field of /proc/sys/fs/file-nr.
+func (vfs *VirtualFilesystem) NumFiles() int64 {
+	if n := vfs.numFiles.Load(); n > 0 {
+		return n
+	}
+	return 0
 }
 
 // DecRef decrements fd's reference count.
@@ -187,7 +201,12 @@ func (fd *FileDescription) DecRef(ctx context.Context) {
 		}
 		fd.Dentry().InotifyWithParent(ctx, ev, 0, PathEvent)
 
-		// Unregister fd from all epoll instances.
+		// Detach the set before taking any EpollInstance.interestMu:
+		// registering or deleting an interest takes interestMu before epollMu.
+		//
+		// Linux's eventpoll_release_file likewise drops file->f_lock before
+		// acquiring ep->mtx:
+		// https://github.com/torvalds/linux/blob/adc218676/fs/eventpoll.c#L1095-L1107
 		fd.epollMu.Lock()
 		epolls := fd.epolls
 		fd.epolls = nil
@@ -228,6 +247,7 @@ func (fd *FileDescription) DecRef(ctx context.Context) {
 		if fd.IsWritable() && !fd.opts.SpecialFile {
 			fd.vd.mount.EndWrite()
 		}
+		fd.vd.mount.vfs.numFiles.Add(-1)
 		fd.vd.DecRef(ctx)
 	})
 }
@@ -334,6 +354,13 @@ func (fd *FileDescription) IsWritable() bool {
 // Impl returns the FileDescriptionImpl associated with fd.
 func (fd *FileDescription) Impl() FileDescriptionImpl {
 	return fd.impl
+}
+
+// SyncOptions contains options for FileDescriptionImpl.Sync.
+type SyncOptions struct {
+	// DataOnly indicates that only file data (and necessary metadata to read data)
+	// needs to be synced, equivalent to fdatasync(2).
+	DataOnly bool
 }
 
 // FileDescriptionImpl contains implementation details for an FileDescription.
@@ -465,7 +492,7 @@ type FileDescriptionImpl interface {
 	// Sync requests that cached state associated with the file represented by
 	// the FileDescription is synchronized with persistent storage, and blocks
 	// until this is complete.
-	Sync(ctx context.Context) error
+	Sync(ctx context.Context, opts SyncOptions) error
 
 	// ConfigureMMap mutates opts to implement mmap(2) for the file. Most
 	// implementations that support memory mapping can call
@@ -489,6 +516,12 @@ type FileDescriptionImpl interface {
 	// RemoveXattr removes the given extended attribute from the file.
 	RemoveXattr(ctx context.Context, name string) error
 
+	// GetPosixACL fetches the POSIX ACL from the file.
+	GetPosixACL(ctx context.Context, t ACLType) (*PosixACL, error)
+
+	// SetPosixACL sets the POSIX ACL for the file, returning the resulting ACL and mode.
+	SetPosixACL(ctx context.Context, t ACLType, acl *PosixACL, clearSGID bool) (*PosixACL, linux.FileMode, error)
+
 	// SupportsLocks indicates whether file locks are supported.
 	SupportsLocks() bool
 
@@ -507,7 +540,13 @@ type FileDescriptionImpl interface {
 	// TestPOSIX returns information about whether the specified lock can be held, in the style of the F_GETLK fcntl.
 	TestPOSIX(ctx context.Context, uid lock.UniqueID, t lock.LockType, r lock.LockRange) (linux.Flock, error)
 
+	// RegisterFileAsyncHandler registers fd's handler for I/O notifications.
+	// The caller holds fd.flagsMu. On error, the implementation must leave
+	// the handler unregistered.
 	RegisterFileAsyncHandler(fd *FileDescription) error
+
+	// UnregisterFileAsyncHandler removes a successful registration.
+	// The caller holds fd.flagsMu.
 	UnregisterFileAsyncHandler(fd *FileDescription)
 }
 
@@ -573,9 +612,16 @@ func (fd *FileDescription) Stat(ctx context.Context, opts StatOptions) (linux.St
 	} else {
 		stat, err = fd.impl.Stat(ctx, opts)
 	}
-	if err == nil && opts.Mask&linux.STATX_MNT_ID != 0 {
-		stat.MntID = fd.vd.mount.ID
-		stat.Mask |= linux.STATX_MNT_ID
+	if err == nil {
+		if opts.Mask&linux.STATX_MNT_ID != 0 {
+			stat.MntID = fd.vd.mount.ID
+			stat.Mask |= linux.STATX_MNT_ID
+		}
+		// A statx via this fd uses AT_EMPTY_PATH; set the mount-root bit here.
+		if fd.vd.dentry == fd.vd.mount.root {
+			stat.Attributes |= linux.STATX_ATTR_MOUNT_ROOT
+		}
+		stat.AttributesMask |= linux.STATX_ATTR_MOUNT_ROOT
 	}
 	return stat, err
 }
@@ -734,7 +780,12 @@ func (fd *FileDescription) Seek(ctx context.Context, offset int64, whence int32)
 
 // Sync has the semantics of fsync(2).
 func (fd *FileDescription) Sync(ctx context.Context) error {
-	return fd.impl.Sync(ctx)
+	return fd.impl.Sync(ctx, SyncOptions{DataOnly: false})
+}
+
+// SyncData has the semantics of fdatasync(2).
+func (fd *FileDescription) SyncData(ctx context.Context) error {
+	return fd.impl.Sync(ctx, SyncOptions{DataOnly: true})
 }
 
 // ConfigureMMap mutates opts to implement mmap(2) for the file represented by
@@ -836,6 +887,37 @@ func (fd *FileDescription) RemoveXattr(ctx context.Context, name string) error {
 	}
 	fd.Dentry().InotifyWithParent(ctx, linux.IN_ATTRIB, 0, InodeEvent)
 	return nil
+}
+
+// GetPosixACL gets the POSIX ACL from the file represented by fd.
+func (fd *FileDescription) GetPosixACL(ctx context.Context, t ACLType) (*PosixACL, error) {
+	if fd.opts.UseDentryMetadata {
+		vfsObj := fd.vd.mount.vfs
+		rp := vfsObj.getResolvingPath(auth.CredentialsFromContext(ctx), &PathOperation{
+			Root:  fd.vd,
+			Start: fd.vd,
+		})
+		acl, err := fd.vd.mount.fs.impl.GetPosixACLAt(ctx, rp, t)
+		rp.Release(ctx)
+		return acl, err
+	}
+	return fd.impl.GetPosixACL(ctx, t)
+}
+
+// SetPosixACL sets the POSIX ACL for the file represented by fd.
+// The resulting ACL and mode are returned.
+func (fd *FileDescription) SetPosixACL(ctx context.Context, t ACLType, acl *PosixACL, clearSGID bool) (*PosixACL, linux.FileMode, error) {
+	if fd.opts.UseDentryMetadata {
+		vfsObj := fd.vd.mount.vfs
+		rp := vfsObj.getResolvingPath(auth.CredentialsFromContext(ctx), &PathOperation{
+			Root:  fd.vd,
+			Start: fd.vd,
+		})
+		acl, mode, err := fd.vd.mount.fs.impl.SetPosixACLAt(ctx, rp, t, acl, clearSGID)
+		rp.Release(ctx)
+		return acl, mode, err
+	}
+	return fd.impl.SetPosixACL(ctx, t, acl, clearSGID)
 }
 
 // SyncFS instructs the filesystem containing fd to execute the semantics of
@@ -986,6 +1068,7 @@ func (fd *FileDescription) SetAsyncHandler(newHandler func() FileAsync) (FileAsy
 		fd.asyncHandler = newHandler()
 		if fd.statusFlags.RacyLoad()&linux.O_ASYNC != 0 {
 			if err := fd.impl.RegisterFileAsyncHandler(fd); err != nil {
+				fd.asyncHandler = nil
 				return nil, err
 			}
 		}
@@ -993,11 +1076,19 @@ func (fd *FileDescription) SetAsyncHandler(newHandler func() FileAsync) (FileAsy
 	return fd.asyncHandler, nil
 }
 
+const copyRegularFileDataBufSize = 32 * 1024 // arbitrary
+
+var copyRegularFileDataBufPool = sync.Pool{
+	New: func() any { return new([copyRegularFileDataBufSize]byte) },
+}
+
 // CopyRegularFileData copies data from srcFD to dstFD until reading from srcFD
 // returns EOF or an error. It returns the number of bytes copied.
 func CopyRegularFileData(ctx context.Context, dstFD, srcFD *FileDescription) (int64, error) {
 	done := int64(0)
-	buf := usermem.BytesIOSequence(make([]byte, 32*1024)) // arbitrary buffer size
+	bufPtr := copyRegularFileDataBufPool.Get().(*[copyRegularFileDataBufSize]byte)
+	defer copyRegularFileDataBufPool.Put(bufPtr)
+	buf := usermem.BytesIOSequence(bufPtr[:])
 	for {
 		readN, readErr := srcFD.Read(ctx, buf, ReadOptions{})
 		if readErr != nil && readErr != io.EOF {
@@ -1041,7 +1132,7 @@ func (fd *FileDescription) GetFilePrivileges(ctx context.Context) (auth.FilePriv
 		}
 	}
 
-	fileCaps, err := fd.GetXattr(ctx, &GetXattrOptions{Name: linux.XATTR_SECURITY_CAPABILITY, Size: linux.XATTR_CAPS_SZ_3})
+	fileCaps, err := fd.GetXattr(ctx, &GetXattrOptions{Name: linux.XATTR_SECURITY_CAPABILITY, Size: linux.XATTR_CAPS_SZ_3, RawCapability: true})
 	switch {
 	case linuxerr.Equals(linuxerr.ENODATA, err), linuxerr.Equals(linuxerr.EOPNOTSUPP, err):
 		return filePrivs, nil

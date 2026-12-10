@@ -26,7 +26,9 @@ import (
 )
 
 func executeOps(ctx context.Context, t *testing.T, set *Set, ops []linux.Sembuf, block bool) chan struct{} {
+	set.mu.Lock()
 	ch, _, err := set.executeOps(ctx, ops, 123)
+	set.mu.Unlock()
 	if err != nil {
 		t.Fatalf("ExecuteOps(ops) failed, err: %v, ops: %+v", err, ops)
 	}
@@ -124,6 +126,8 @@ func TestNoWait(t *testing.T) {
 
 	ops[0].SemOp = -2
 	ops[0].SemFlg = linux.IPC_NOWAIT
+	set.mu.Lock()
+	defer set.mu.Unlock()
 	if _, _, err := set.executeOps(ctx, ops, 123); err != linuxerr.ErrWouldBlock {
 		t.Fatalf("ExecuteOps(ops) wrong result, got: %v, expected: %v", err, linuxerr.ErrWouldBlock)
 	}
@@ -132,6 +136,41 @@ func TestNoWait(t *testing.T) {
 	ops[0].SemFlg = linux.IPC_NOWAIT
 	if _, _, err := set.executeOps(ctx, ops, 123); err != linuxerr.ErrWouldBlock {
 		t.Fatalf("ExecuteOps(ops) wrong result, got: %v, expected: %v", err, linuxerr.ErrWouldBlock)
+	}
+}
+
+func TestWaitMinInt16(t *testing.T) {
+	ctx := contexttest.Context(t)
+	set := &Set{obj: &ipc.Object{ID: 123}, sems: make([]sem, 1)}
+	ops := []linux.Sembuf{
+		{SemOp: valueMax},
+	}
+	executeOps(ctx, t, set, ops, false)
+
+	ops[0].SemOp = -32768
+	ops[0].SemFlg = linux.IPC_NOWAIT
+	set.mu.Lock()
+	_, _, err := set.executeOps(ctx, ops, 123)
+	set.mu.Unlock()
+	if err != linuxerr.ErrWouldBlock {
+		t.Fatalf("ExecuteOps(ops) wrong result, got: %v, expected: %v", err, linuxerr.ErrWouldBlock)
+	}
+	if got := set.sems[0].value; got != valueMax {
+		t.Fatalf("semaphore value got: %d, expected: %d", got, valueMax)
+	}
+
+	ops[0].SemFlg = 0
+	executeOps(ctx, t, set, ops, true)
+}
+
+func TestWaitMinInt16NotWoken(t *testing.T) {
+	ctx := contexttest.Context(t)
+	set := &Set{obj: &ipc.Object{ID: 123}, sems: make([]sem, 1)}
+	ch := executeOps(ctx, t, set, []linux.Sembuf{{SemOp: -32768}}, true)
+
+	executeOps(ctx, t, set, []linux.Sembuf{{SemOp: 1}}, false)
+	if signalled(ch) {
+		t.Fatalf("ExecuteOps(ops) channel should not have been signalled")
 	}
 }
 
@@ -160,7 +199,10 @@ func TestUnregister(t *testing.T) {
 	if err := r.Remove(set.obj.ID, creds); err != nil {
 		t.Fatalf("Remove(%d) failed, err: %v", set.obj.ID, err)
 	}
-	if !set.dead {
+	set.mu.Lock()
+	dead := set.dead
+	set.mu.Unlock()
+	if !dead {
 		t.Fatalf("set is not dead: %+v", set)
 	}
 	if got := r.FindByID(set.obj.ID); got != nil {

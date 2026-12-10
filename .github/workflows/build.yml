@@ -21,24 +21,25 @@ jobs:
     permissions:
       contents: read
     steps:
-    - name: bazel
-      run: |
-        export DEBIAN_FRONTEND=noninteractive
-        sudo -E apt update && sudo -E apt install -y make
-
     - name: Checkout
-      uses: actions/checkout@v5
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-    - name: build
+    - name: Build release
       env:
         CHECKPOINT_VERSION: ${{ inputs.checkpoint_version }}
       run: |
-          mkdir -p bin
-          [[ -z "$CHECKPOINT_VERSION" || "$CHECKPOINT_VERSION" =~ ^[0-9a-f]{12}$ ]]
-          make copy TARGETS=runsc DESTINATION=bin/ BAZEL_OPTIONS="--workspace_status_command='tools/workspace_status.sh $CHECKPOINT_VERSION'"
+        [[ -z "$CHECKPOINT_VERSION" || "$CHECKPOINT_VERSION" =~ ^[0-9a-f]{12}$ ]]
+        bazel build //:release //debian:gvisor-release-tar-zstd \
+          --workspace_status_command="tools/workspace_status.sh $CHECKPOINT_VERSION"
+        # runsc needs the gvisor-bin directory next to it, so publish them
+        # together. Artifacts don't keep file modes; the archive does.
+        mkdir artifact
+        cp bazel-bin/debian/gvisor.tar.zstd artifact/gvisor.x86_64.tar.zstd
+        (cd artifact && sha512sum gvisor.x86_64.tar.zstd > gvisor.x86_64.tar.zstd.sha512)
 
     - name: Upload runsc
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
           name: runsc
-          path: bin/runsc
+          path: artifact/
+          if-no-files-found: error

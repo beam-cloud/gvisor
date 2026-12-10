@@ -21,6 +21,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	pkgcontext "gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/hosttid"
 	"gvisor.dev/gvisor/pkg/log"
@@ -44,9 +45,10 @@ var (
 //
 // These constants are only used in subprocess.go.
 const (
-	ERESTARTSYS    = unix.Errno(512)
-	ERESTARTNOINTR = unix.Errno(513)
-	ERESTARTNOHAND = unix.Errno(514)
+	ERESTARTSYS           = unix.Errno(512)
+	ERESTARTNOINTR        = unix.Errno(513)
+	ERESTARTNOHAND        = unix.Errno(514)
+	ERESTART_RESTARTBLOCK = unix.Errno(516)
 )
 
 // globalPool exists to solve two distinct problems:
@@ -529,7 +531,10 @@ func (s *subprocess) switchToApp(c *context, ac *arch.Context64) (bool, error) {
 	tls := uint64(ac.TLS())
 
 	// Check for interrupts, and ensure that future interrupts will signal t.
-	if !c.interrupt.Enable(t) {
+	if c.thread.Load() != t {
+		c.thread.Store(t)
+	}
+	if !c.interrupt.Enable() {
 		// Pending interrupt; simulate.
 		c.signalInfo = linux.SignalInfo{Signo: int32(platform.SignalInterrupt)}
 		return false, nil
@@ -688,3 +693,13 @@ func (s *subprocess) PreFork() {}
 
 // PostFork implements platform.AddressSpace.PostFork.
 func (s *subprocess) PostFork() {}
+
+// PrepareForPtrace implements platform.AddressSpace.PrepareForPtrace.
+func (s *subprocess) PrepareForPtrace(ctx pkgcontext.Context, mm platform.MemoryManager) error {
+	return nil
+}
+
+// UserModifiedGS implements platform.AddressSpace.UserModifiedGS.
+func (s *subprocess) UserModifiedGS(ctx pkgcontext.Context, mm platform.MemoryManager) error {
+	return nil
+}

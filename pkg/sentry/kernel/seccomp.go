@@ -16,9 +16,10 @@ package kernel
 
 import (
 	"fmt"
-	"reflect"
+	"strings"
 
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/abi/sentry"
 	"gvisor.dev/gvisor/pkg/bpf"
@@ -30,40 +31,182 @@ import (
 const (
 	maxSyscallFilterInstructions = 1 << 15
 
-	// uncacheableBPFAction is an invalid seccomp action code.
-	// It is used as a sentinel value in `taskSeccompFilters.cache` to indicate
-	// that a specific syscall number is uncachable.
-	uncacheableBPFAction = linux.SECCOMP_RET_ACTION_FULL
+	// seccompCacheableInputSize is the size of the seccomp_data ABI prefix
+	// that holds the syscall number and audit architecture. Reads beyond it
+	// cannot be cached by syscall number.
+	seccompCacheableInputSize = 8
+
+	// noBPFAction is an invalid seccomp action code. It means that a syscall
+	// number has no action.
+	noBPFAction = linux.SECCOMP_RET_ACTION_FULL
 )
 
-// taskSeccomp holds seccomp-related data for a `Task`.
+// SyscallFilter is one seccomp filter. Immutable.
+//
+// +stateify savable
+type SyscallFilter struct {
+	// program is the BPF program of the filter.
+	// If `fixed` is non-nil, `program` is not necessarily correct for the
+	// syscalls that have a fixed action.
+	program bpf.Program
+
+	// fixed holds the actions that depend on the syscall number only.
+	// It may be nil.
+	fixed *fixedSyscallActions
+}
+
+// fixedSyscallActions maps syscall numbers to seccomp actions for one
+// architecture.
+//
+// +stateify savable
+type fixedSyscallActions struct {
+	// auditNumber is the AUDIT_ARCH_* constant that `actions` applies to.
+	auditNumber uint32
+
+	// actions is indexed by syscall number. `noBPFAction` means that
+	// the syscall has no fixed action.
+	actions [sentry.MaxSyscallNum + 1]linux.BPFAction
+}
+
+// NewSyscallFilter returns a filter that evaluates `program` for all
+// syscalls.
+func NewSyscallFilter(program bpf.Program) SyscallFilter {
+	return SyscallFilter{program: program}
+}
+
+// NewSyscallFilterWithFixedActions returns a filter for architecture
+// `auditNumber` that does not evaluate `program` for syscalls with a fixed
+// action.
+//
+// `fixedAction` returns the action for a syscall number, and whether this
+// action is fixed. An action is fixed when it does not depend on the syscall
+// arguments or on the instruction pointer.
+// `program` must return the correct action for all other syscalls, for
+// syscall numbers outside [0, `sentry.MaxSyscallNum`], and for other
+// architectures.
+func NewSyscallFilterWithFixedActions(auditNumber uint32, program bpf.Program, fixedAction func(sysno int32) (linux.BPFAction, bool)) SyscallFilter {
+	fixed := &fixedSyscallActions{auditNumber: auditNumber}
+	for sysno := range fixed.actions {
+		action, ok := fixedAction(int32(sysno))
+		switch {
+		case !ok:
+			action = noBPFAction
+		case action == noBPFAction:
+			panic(fmt.Sprintf("syscall %d has invalid fixed seccomp action %#x", sysno, uint32(action)))
+		}
+		fixed.actions[sysno] = action
+	}
+	return SyscallFilter{program: program, fixed: fixed}
+}
+
+// String returns a human-readable description of the filter.
+func (f SyscallFilter) String() string {
+	var b strings.Builder
+	if f.fixed != nil {
+		// Group the syscall numbers by action, in order of first use.
+		var actions []linux.BPFAction
+		sysnos := make(map[linux.BPFAction][]int)
+		for sysno, action := range f.fixed.actions {
+			if _, ok := sysnos[action]; !ok {
+				actions = append(actions, action)
+			}
+			sysnos[action] = append(sysnos[action], sysno)
+		}
+		fmt.Fprintf(&b, "Fixed actions for architecture %#x:\n", f.fixed.auditNumber)
+		for _, action := range actions {
+			if action == noBPFAction {
+				continue
+			}
+			fmt.Fprintf(&b, "  %#x (%v): syscalls %s\n", uint32(action), action, formatRanges(sysnos[action]))
+		}
+		fmt.Fprintf(&b, "No fixed action: syscalls %s\n", formatRanges(sysnos[noBPFAction]))
+		b.WriteString("Program for the syscalls with no fixed action:\n")
+	}
+	decoded, err := bpf.DecodeProgram(f.program)
+	if err != nil {
+		fmt.Fprintf(&b, "cannot decode program: %v\n", err)
+	} else {
+		b.WriteString(decoded)
+	}
+	return b.String()
+}
+
+// formatRanges formats sorted numbers as a list of ranges, such as "1-3, 7".
+// It returns "none" if there are no numbers.
+func formatRanges(sorted []int) string {
+	if len(sorted) == 0 {
+		return "none"
+	}
+	var b strings.Builder
+	for i := 0; i < len(sorted); {
+		j := i
+		for j+1 < len(sorted) && sorted[j+1] == sorted[j]+1 {
+			j++
+		}
+		if b.Len() > 0 {
+			b.WriteString(", ")
+		}
+		if i == j {
+			fmt.Fprintf(&b, "%d", sorted[i])
+		} else {
+			fmt.Fprintf(&b, "%d-%d", sorted[i], sorted[j])
+		}
+		i = j + 1
+	}
+	return b.String()
+}
+
+// ProgramLength returns the number of instructions of the BPF program of the
+// filter.
+func (f SyscallFilter) ProgramLength() int {
+	return f.program.Length()
+}
+
+// FixedAction returns the fixed action for `sysno` on architecture
+// `auditNumber`, if there is one.
+func (f SyscallFilter) FixedAction(sysno int32, auditNumber uint32) (linux.BPFAction, bool) {
+	if f.fixed == nil || f.fixed.auditNumber != auditNumber || sysno < 0 || sysno > sentry.MaxSyscallNum {
+		return 0, false
+	}
+	action := f.fixed.actions[sysno]
+	return action, action != noBPFAction
+}
+
+// Evaluate returns the result of the filter for `input`, which is a
+// serialized `linux.SeccompData`.
+func (f SyscallFilter) Evaluate(input bpf.Input) (uint32, error) {
+	if f.fixed != nil {
+		if len(input) < seccompCacheableInputSize {
+			return 0, fmt.Errorf("seccomp input has %d bytes, expected at least %d", len(input), seccompCacheableInputSize)
+		}
+		sysno := int32(hostarch.ByteOrder.Uint32(input))
+		auditNumber := hostarch.ByteOrder.Uint32(input[4:])
+		if action, ok := f.FixedAction(sysno, auditNumber); ok {
+			return uint32(action), nil
+		}
+	}
+	return bpf.Exec[bpf.NativeEndian](f.program, input)
+}
+
+// Immutable once a task uses it.
 //
 // +stateify savable
 type taskSeccomp struct {
-	// filters is the list of seccomp programs that are applied to the task,
+	// filters is the list of seccomp filters that are applied to the task,
 	// in the order in which they were installed.
-	filters []bpf.Program
+	filters []SyscallFilter
 
 	// cache maps syscall numbers to the action to take for that syscall number.
 	// It is only populated for syscalls where determining this action does not
 	// involve any input data other than the architecture and the syscall
 	// number in any of `filters`.
-	// If any other input is necessary, the cache stores `uncacheableBPFAction`
+	// If any other input is necessary, the cache stores `noBPFAction`
 	// to indicate that this syscall number's rules are not cacheable.
 	cache [sentry.MaxSyscallNum + 1]linux.BPFAction
 
 	// cacheAuditNumber is the AUDIT_ARCH_* constant of the task image used
 	// at the time of computing `cache`.
 	cacheAuditNumber uint32
-}
-
-// copy returns a copy of this `taskSeccomp`.
-func (ts *taskSeccomp) copy() *taskSeccomp {
-	return &taskSeccomp{
-		filters:          append(([]bpf.Program)(nil), ts.filters...),
-		cacheAuditNumber: ts.cacheAuditNumber,
-		cache:            ts.cache,
-	}
 }
 
 // dataAsBPFInput returns a serialized BPF program, only valid on the current task
@@ -93,19 +236,31 @@ func seccompSiginfo(t *Task, errno, sysno int32, ip hostarch.Addr) *linux.Signal
 // in because vsyscalls do not use the values in t.Arch().)
 //
 // Preconditions: The caller must be running on the task goroutine.
-func (t *Task) checkSeccompSyscall(sysno int32, args arch.SyscallArguments, ip hostarch.Addr) linux.BPFAction {
+func (t *Task) checkSeccompSyscall(sysno int32, args arch.SyscallArguments, ip hostarch.Addr, recheckAfterTrace bool) linux.BPFAction {
 	result := linux.BPFAction(t.evaluateSyscallFilters(sysno, args, ip))
-	action := result & linux.SECCOMP_RET_ACTION
+	// Extract the action using SECCOMP_RET_ACTION_FULL rather than
+	// SECCOMP_RET_ACTION: SECCOMP_RET_ACTION (0x7fff0000) would truncate
+	// SECCOMP_RET_KILL_PROCESS (0x80000000) to SECCOMP_RET_KILL_THREAD.
+	action := result & linux.SECCOMP_RET_ACTION_FULL
 	switch action {
 	case linux.SECCOMP_RET_TRAP:
 		// "Results in the kernel sending a SIGSYS signal to the triggering
 		// task without executing the system call. ... The SECCOMP_RET_DATA
 		// portion of the return value will be passed as si_errno." -
 		// Documentation/prctl/seccomp_filter.txt
+		//
+		// The signal is forced, analogous to Linux's
+		// kernel/seccomp.c:seccomp_send_sigsys() => force_sig_seccomp().
+		t.forceSignal(linux.SIGSYS, false /* unconditional */)
 		t.SendSignal(seccompSiginfo(t, int32(result.Data()), sysno, ip))
-		// "The return value register will contain an arch-dependent value." In
-		// practice, it's ~always the syscall number.
-		t.Arch().SetReturn(uintptr(sysno))
+		// Match Linux's syscall_rollback(): the return register holds the
+		// syscall number on x86_64 and the first argument on arm64.
+		switch t.Arch().Arch() {
+		case arch.ARM64:
+			t.Arch().SetReturn(args[0].Value)
+		default:
+			t.Arch().SetReturn(uintptr(sysno))
+		}
 
 	case linux.SECCOMP_RET_ERRNO:
 		// "Results in the lower 16-bits of the return value being passed to
@@ -117,6 +272,9 @@ func (t *Task) checkSeccompSyscall(sysno int32, args arch.SyscallArguments, ip h
 		// notify a ptrace()-based tracer prior to executing the system call.
 		// If there is no tracer present, -ENOSYS is returned to userland and
 		// the system call is not executed."
+		if recheckAfterTrace {
+			return linux.SECCOMP_RET_ALLOW
+		}
 		if !t.ptraceSeccomp(result.Data()) {
 			// This useless-looking temporary is needed because Go.
 			tmp := uintptr(unix.ENOSYS)
@@ -124,8 +282,17 @@ func (t *Task) checkSeccompSyscall(sysno int32, args arch.SyscallArguments, ip h
 			return linux.SECCOMP_RET_ERRNO
 		}
 
+	case linux.SECCOMP_RET_LOG:
+		t.Debugf("Syscall %d: logged by seccomp", sysno)
+		return linux.SECCOMP_RET_ALLOW
+
 	case linux.SECCOMP_RET_ALLOW:
 		// "Results in the system call being executed."
+
+	case linux.SECCOMP_RET_KILL_PROCESS:
+		// "Results in the entire process being killed immediately without
+		// executing the system call. The exit status of the process will be
+		// SIGSYS, not SIGKILL." - Documentation/prctl/seccomp_filter.txt
 
 	case linux.SECCOMP_RET_KILL_THREAD:
 		// "Results in the task exiting immediately without executing the
@@ -147,7 +314,7 @@ func (t *Task) evaluateSyscallFilters(sysno int32, args arch.SyscallArguments, i
 	}
 	arch := t.image.st.AuditNumber
 	if arch == ts.cacheAuditNumber && sysno >= 0 && sysno <= sentry.MaxSyscallNum {
-		if cached := ts.cache[sysno]; cached != uncacheableBPFAction {
+		if cached := ts.cache[sysno]; cached != noBPFAction {
 			return uint32(cached)
 		}
 	}
@@ -170,7 +337,7 @@ func (t *Task) evaluateSyscallFilters(sysno int32, args arch.SyscallArguments, i
 	// "Every filter successfully installed will be evaluated (in reverse
 	// order) for each system call the task makes." - kernel/seccomp.c
 	for i := len(ts.filters) - 1; i >= 0; i-- {
-		thisRet, err := bpf.Exec[bpf.NativeEndian](ts.filters[i], input)
+		thisRet, err := ts.filters[i].Evaluate(input)
 		if err != nil {
 			t.Debugf("seccomp-bpf filter %d returned error: %v", i, err)
 			thisRet = uint32(linux.SECCOMP_RET_KILL_THREAD)
@@ -186,7 +353,14 @@ func (t *Task) evaluateSyscallFilters(sysno int32, args arch.SyscallArguments, i
 		// "The ordering ensures that a min_t() over composed return values
 		// always selects the least permissive choice." -
 		// include/uapi/linux/seccomp.h
-		if (thisRet & linux.SECCOMP_RET_ACTION) < (ret & linux.SECCOMP_RET_ACTION) {
+		//
+		// Like Linux's seccomp_run_filters() (ACTION_ONLY()), compare the
+		// SECCOMP_RET_ACTION_FULL-masked actions as signed integers. This is
+		// required so that SECCOMP_RET_KILL_PROCESS (0x80000000) sorts before
+		// SECCOMP_RET_KILL_THREAD (0x0) and takes precedence; masking with
+		// SECCOMP_RET_ACTION (0x7fff0000) would truncate KILL_PROCESS to
+		// KILL_THREAD.
+		if int32(thisRet&linux.SECCOMP_RET_ACTION_FULL) < int32(ret&linux.SECCOMP_RET_ACTION_FULL) {
 			ret = thisRet
 		}
 	}
@@ -196,78 +370,72 @@ func (t *Task) evaluateSyscallFilters(sysno int32, args arch.SyscallArguments, i
 
 // checkFilterCacheability executes `program` on the given `input`, and
 // checks if its result is cacheable. If it is, it returns that result.
-func checkFilterCacheability(program bpf.Program, input bpf.Input) (uint32, error) {
-	// Look up Nr and Arch fields, we'll use their offsets later
-	// to verify whether they were accessed.
-	sdType := reflect.TypeFor[linux.SeccompData]()
-	nrField, ok := sdType.FieldByName("Nr")
-	if !ok {
-		panic("linux.SeccompData.Nr field not found")
+func checkFilterCacheability(program bpf.Program, input bpf.Input, metrics *bpf.ExecutionMetrics) (uint32, bool) {
+	if err := bpf.InstrumentedExecWithMetrics[bpf.NativeEndian](program, input, metrics); err != nil {
+		return 0, false
 	}
-	archField, ok := sdType.FieldByName("Arch")
-	if !ok {
-		panic("linux.SeccompData.Arch field not found")
-	}
-
-	exec, err := bpf.InstrumentedExec[bpf.NativeEndian](program, input)
-	if err != nil {
-		return 0, err
-	}
-	for offset, accessed := range exec.InputAccessed {
-		if !accessed {
-			continue // Input byte not accessed by the program.
+	for offset, accessed := range metrics.InputAccessed {
+		if accessed && offset >= seccompCacheableInputSize {
+			return 0, false
 		}
-		if uintptr(offset) >= nrField.Offset && uintptr(offset) < nrField.Offset+nrField.Type.Size() {
-			continue // The program accessed the "Nr" field, this is OK.
-		}
-		if uintptr(offset) >= archField.Offset && uintptr(offset) < archField.Offset+archField.Type.Size() {
-			continue // The program accessed the "Arch" field, this is OK.
-		}
-		return 0, fmt.Errorf("program accessed byte at offset %d which is not the sysno or arch field", offset)
 	}
-	return exec.ReturnValue, nil
+	return metrics.ReturnValue, true
 }
 
 // populateCache recomputes `ts.cache` from `ts.filters`.
+//
+// Preconditions: No task can evaluate `ts` at the same time.
 func (ts *taskSeccomp) populateCache(t *Task) {
-	ts.cacheAuditNumber = t.image.st.AuditNumber
-	sd := linux.SeccompData{}
+	auditNumber := t.image.st.AuditNumber
+	// cache holds the smallest result so far for each syscall number, or
+	// `noBPFAction` if a filter is not cacheable for it.
+	var cache [sentry.MaxSyscallNum + 1]linux.BPFAction
+	for sysno := range cache {
+		cache[sysno] = linux.SECCOMP_RET_ALLOW
+	}
+	// input only differs by syscall number between filter executions.
+	sd := linux.SeccompData{Arch: auditNumber}
 	input := bpf.Input(make([]byte, sd.SizeBytes()))
+	sd.MarshalBytes(input)
+	var metrics bpf.ExecutionMetrics
 
-	for sysno := int32(0); sysno <= sentry.MaxSyscallNum; sysno++ {
-		sd.Nr = sysno
-		sd.Arch = ts.cacheAuditNumber
-		clear(input)
-		sd.MarshalBytes(input)
-		sysnoIsCacheable := true
-		ret := linux.BPFAction(linux.SECCOMP_RET_ALLOW)
-		// See notes in `evaluateSyscallFilters` for how to properly interpret
-		// seccomp filter and results. We use the same approach here: iterate
-		// through filters backwards, and take the smallest result.
-		// If any filter is not cacheable, then we cannot cache the result for
-		// this sysno.
-		for i := len(ts.filters) - 1; i >= 0; i-- {
-			result, cacheErr := checkFilterCacheability(ts.filters[i], input)
-			if cacheErr != nil {
-				sysnoIsCacheable = false
-				break
+	// Apply the filters in the same way as `evaluateSyscallFilters`: iterate
+	// through them backwards, and keep the smallest result for each syscall
+	// number. A syscall number is not cacheable if any filter is not
+	// cacheable for it.
+	for i := len(ts.filters) - 1; i >= 0; i-- {
+		f := &ts.filters[i]
+		for sysno := int32(0); sysno <= sentry.MaxSyscallNum; sysno++ {
+			cached := cache[sysno]
+			if cached == noBPFAction {
+				continue
 			}
-			if (linux.BPFAction(result) & linux.SECCOMP_RET_ACTION) < (ret & linux.SECCOMP_RET_ACTION) {
-				ret = linux.BPFAction(result)
+			result, ok := f.FixedAction(sysno, auditNumber)
+			if !ok {
+				hostarch.ByteOrder.PutUint32(input, uint32(sysno))
+				ret, cacheable := checkFilterCacheability(f.program, input, &metrics)
+				if !cacheable {
+					cache[sysno] = noBPFAction
+					continue
+				}
+				result = linux.BPFAction(ret)
 			}
-		}
-		if sysnoIsCacheable {
-			ts.cache[sysno] = ret
-		} else {
-			ts.cache[sysno] = uncacheableBPFAction
+			// See the note in `evaluateSyscallFilters`: compare
+			// SECCOMP_RET_ACTION_FULL-masked actions as signed integers so
+			// that SECCOMP_RET_KILL_PROCESS takes precedence.
+			if int32(result&linux.SECCOMP_RET_ACTION_FULL) < int32(cached&linux.SECCOMP_RET_ACTION_FULL) {
+				cache[sysno] = result
+			}
 		}
 	}
+	ts.cache = cache
+	ts.cacheAuditNumber = auditNumber
 }
 
-// AppendSyscallFilter adds BPF program p as a system call filter.
+// AppendSyscallFilter adds f as a system call filter.
 //
 // Preconditions: The caller must be running on the task goroutine.
-func (t *Task) AppendSyscallFilter(p bpf.Program, syncAll bool) error {
+func (t *Task) AppendSyscallFilter(f SyscallFilter, syncAll bool) error {
 	// While syscallFilters are an atomic.Value we must take the mutex to prevent
 	// our read-copy-update from happening while another task is syncing syscall
 	// filters to us, this keeps the filters in a consistent state.
@@ -277,12 +445,12 @@ func (t *Task) AppendSyscallFilter(p bpf.Program, syncAll bool) error {
 	// Cap the combined length of all syscall filters (plus a penalty of 4
 	// instructions per filter beyond the first) to maxSyscallFilterInstructions.
 	// This restriction is inherited from Linux.
-	totalLength := p.Length()
+	totalLength := f.ProgramLength()
 	newSeccomp := &taskSeccomp{}
 
 	if ts := t.seccomp.Load(); ts != nil {
-		for _, f := range ts.filters {
-			totalLength += f.Length() + 4
+		for _, existing := range ts.filters {
+			totalLength += existing.ProgramLength() + 4
 		}
 		newSeccomp.filters = append(newSeccomp.filters, ts.filters...)
 	}
@@ -291,7 +459,7 @@ func (t *Task) AppendSyscallFilter(p bpf.Program, syncAll bool) error {
 		return linuxerr.ENOMEM
 	}
 
-	newSeccomp.filters = append(newSeccomp.filters, p)
+	newSeccomp.filters = append(newSeccomp.filters, f)
 	newSeccomp.populateCache(t)
 	t.seccomp.Store(newSeccomp)
 
@@ -304,9 +472,7 @@ func (t *Task) AppendSyscallFilter(p bpf.Program, syncAll bool) error {
 				if currentNoNewPrivs {
 					ot.SetNoNewPrivs()
 				}
-				seccompCopy := newSeccomp.copy()
-				seccompCopy.populateCache(ot)
-				ot.seccomp.Store(seccompCopy)
+				ot.seccomp.Store(newSeccomp)
 			}
 		}
 	}
@@ -347,7 +513,7 @@ func (r *runSeccompAfterExecveCredsLock) execute(t *Task) taskRunState {
 	}
 
 	defer t.execveCredsMutexUnlock()
-	if err := t.AppendSyscallFilter(r.program, true); err != nil {
+	if err := t.AppendSyscallFilter(NewSyscallFilter(r.program), true); err != nil {
 		return t.doSyscallError(err)
 	}
 	return (*runSyscallExit)(nil)

@@ -14,24 +14,47 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <linux/capability.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sched.h>
+#include <signal.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <ostream>
+#include <string>
 #include <vector>
 
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_format.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
-#include "test/util/capability_util.h"
+#include "absl/time/time.h"
+#include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
+#include "test/util/linux_capability_util.h"
+#include "test/util/logging.h"
+#include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/socket_util.h"
+#include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 
 namespace gvisor {
@@ -40,7 +63,10 @@ namespace {
 
 constexpr const char kProcNet[] = "/proc/net";
 constexpr const char kIpForward[] = "/proc/sys/net/ipv4/ip_forward";
+constexpr const char kIPv6KeepAddrOnDown[] =
+    "/proc/sys/net/ipv6/conf/all/keep_addr_on_down";
 constexpr const char kRangeFile[] = "/proc/sys/net/ipv4/ip_local_port_range";
+constexpr const char kProcSysNetIpv6[] = "/proc/sys/net/ipv6";
 
 TEST(ProcNetSymlinkTarget, FileMode) {
   struct stat s;
@@ -73,6 +99,26 @@ TEST(ProcNetIfInet6, Format) {
                   "^([a-f0-9]{32}( [a-f0-9]{2}){4} +[a-z][a-z0-9]*\n)+$"));
 }
 
+TEST(ProcSysNetIpv6, DirectoryExists) {
+  struct stat s;
+  ASSERT_THAT(stat(kProcSysNetIpv6, &s), SyscallSucceeds());
+  EXPECT_EQ(s.st_mode & S_IFMT, S_IFDIR);
+  EXPECT_EQ(s.st_mode & 0777, 0555);
+}
+
+TEST(ProcSysNetIpv6, FilesExist) {
+  const char* files[] = {
+      "/proc/sys/net/ipv6/auto_flowlabels",
+      "/proc/sys/net/ipv6/bindv6only",
+      "/proc/sys/net/ipv6/ip6frag_time",
+      "/proc/sys/net/ipv6/ip_nonlocal_bind",
+  };
+
+  for (const char* file : files) {
+    EXPECT_THAT(open(file, O_RDONLY), SyscallSucceeds()) << file;
+  }
+}
+
 TEST(ProcSysNetIpv4Sack, Exists) {
   EXPECT_THAT(open("/proc/sys/net/ipv4/tcp_sack", O_RDONLY), SyscallSucceeds());
 }
@@ -98,6 +144,61 @@ TEST(ProcSysNetIpv4Sack, CanReadAndWrite) {
   EXPECT_THAT(PreadFd(fd.get(), &buf, sizeof(buf), 0),
               SyscallSucceedsWithValue(sizeof(buf)));
   EXPECT_EQ(buf, to_write);
+}
+
+void CheckSysctlAcrossProcMounts(absl::string_view sysctl,
+                                 const std::string& first,
+                                 const std::string& second) {
+  SKIP_IF(IsRunningWithHostinet() ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  const auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  // The runner can own its mount namespace without owning its PID namespace.
+  // Mount proc from a child in a PID namespace owned by our user namespace.
+  const char* target = dir.path().c_str();
+  const pid_t child = syscall(SYS_clone, CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0);
+  if (child == 0) {
+    TEST_PCHECK(mount("proc", target, "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                      nullptr) == 0);
+    _exit(0);
+  }
+  ASSERT_THAT(child, SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+              SyscallSucceedsWithValue(child));
+  ASSERT_EQ(status, 0);
+  const Cleanup unmount(
+      [&] { EXPECT_THAT(umount(target), SyscallSucceeds()); });
+
+  const std::string original_path = JoinPath("/proc/sys/net/ipv4", sysctl);
+  const std::string mounted_path = JoinPath(dir.path(), "sys/net/ipv4", sysctl);
+  const std::string original =
+      ASSERT_NO_ERRNO_AND_VALUE(GetContents(original_path));
+  ASSERT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(mounted_path)), original);
+
+  // Linux separates the port numbers with a tab; gVisor uses a space.
+  const auto fields =
+      [](absl::string_view contents) -> std::vector<std::string> {
+    return absl::StrSplit(contents, absl::ByAnyChar(" \t\n"),
+                          absl::SkipEmpty());
+  };
+  const std::string& updated =
+      fields(original) == fields(first) ? second : first;
+  ASSERT_NO_ERRNO(SetContents(mounted_path, updated));
+  const Cleanup restore(
+      [&] { EXPECT_NO_ERRNO(SetContents(mounted_path, original)); });
+  EXPECT_EQ(fields(ASSERT_NO_ERRNO_AND_VALUE(GetContents(original_path))),
+            fields(updated));
+}
+
+TEST(ProcSysNetIpv4Sack, SharedAcrossProcMounts) {
+  CheckSysctlAcrossProcMounts("tcp_sack", "0\n", "1\n");
+}
+
+TEST(ProcSysNetPortRange, SharedAcrossProcMounts) {
+  CheckSysctlAcrossProcMounts("ip_local_port_range", "40000 50001\n",
+                              "40002 50003\n");
 }
 
 // DeviceEntry is an entry in /proc/net/dev
@@ -585,10 +686,37 @@ TEST(ProcSysNetIpv4IpForward, Exists) {
   auto fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kIpForward, O_RDONLY));
 }
 
+TEST(ProcSysNetIpv6KeepAddrOnDown, Exists) {
+  auto fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kIPv6KeepAddrOnDown, O_RDONLY));
+}
+
+TEST(ProcSysNetIpv6KeepAddrOnDown, CanReadAndWrite) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability((CAP_NET_ADMIN))) ||
+          IsRunningWithHostinet());
+
+  auto const fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kIPv6KeepAddrOnDown, O_RDWR));
+
+  char buf;
+  EXPECT_THAT(PreadFd(fd.get(), &buf, sizeof(buf), 0),
+              SyscallSucceedsWithValue(sizeof(buf)));
+
+  EXPECT_TRUE(buf == '0' || buf == '1')
+      << "unexpected keep_addr_on_down: " << buf;
+
+  char to_write = (buf == '1') ? '0' : '1';
+  EXPECT_THAT(PwriteFd(fd.get(), &to_write, sizeof(to_write), 0),
+              SyscallSucceedsWithValue(sizeof(to_write)));
+
+  buf = 0;
+  EXPECT_THAT(PreadFd(fd.get(), &buf, sizeof(buf), 0),
+              SyscallSucceedsWithValue(sizeof(buf)));
+  EXPECT_EQ(buf, to_write);
+}
+
 TEST(ProcSysNetIpv4IpForward, DefaultValueEqZero) {
   // Test is only valid in sandbox. Not hermetic in native tests
   // running on a arbitrary machine.
-  SKIP_IF(!IsRunningOnGvisor());
+  SKIP_IF(GvisorPlatform() == Platform::kNative);
   auto const fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kIpForward, O_RDONLY));
 
   char buf = 101;

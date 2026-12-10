@@ -16,6 +16,8 @@ package stack
 import (
 	"bytes"
 	"fmt"
+	"io"
+	"net/netip"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -748,6 +750,60 @@ func TestCalculateTransportChecksumUnknownProtocol(t *testing.T) {
 	pk.CalculateTransportChecksum()
 }
 
+func TestCalculateTransportChecksumIPv6Extensions(t *testing.T) {
+	const extensionSize = 8
+	src := netip.AddrFrom16([16]byte{0x20, 1, 0xdb, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1})
+	dst := netip.AddrFrom16([16]byte{0x20, 1, 0xdb, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2})
+	for _, protocol := range []tcpip.TransportProtocolNumber{header.TCPProtocolNumber, header.UDPProtocolNumber} {
+		for _, extension := range []header.IPv6ExtensionHeaderIdentifier{header.IPv6HopByHopOptionsExtHdrIdentifier, header.IPv6DestinationOptionsExtHdrIdentifier} {
+			t.Run(fmt.Sprintf("protocol=%d/extension=%d", protocol, extension), func(t *testing.T) {
+				pk := NewPacketBuffer(PacketBufferOptions{
+					ReserveHeaderBytes: header.IPv6MinimumSize + extensionSize + header.TCPMinimumSize,
+					Payload:            buffer.MakeWithData([]byte{1, 2, 3, 4}),
+				})
+				defer pk.DecRef()
+				pk.NetworkProtocolNumber = header.IPv6ProtocolNumber
+				pk.TransportProtocolNumber = protocol
+				var transport header.ChecksummableTransport
+				switch protocol {
+				case header.TCPProtocolNumber:
+					tcp := header.TCP(pk.TransportHeader().Push(header.TCPMinimumSize))
+					tcp.SetDataOffset(header.TCPMinimumSize)
+					transport = tcp
+				case header.UDPProtocolNumber:
+					udp := header.UDP(pk.TransportHeader().Push(header.UDPMinimumSize))
+					udp.SetLength(uint16(header.UDPMinimumSize + pk.Data().Size()))
+					transport = udp
+				}
+				transport.SetSourcePort(1234)
+				transport.SetDestinationPort(5678)
+				netHdr := pk.NetworkHeader().Push(header.IPv6MinimumSize + extensionSize)
+				header.IPv6(netHdr).Encode(&header.IPv6Fields{
+					PayloadLength:     uint16(extensionSize + len(pk.TransportHeader().Slice()) + pk.Data().Size()),
+					TransportProtocol: protocol,
+					SrcAddr:           src,
+					DstAddr:           dst,
+				})
+				header.IPv6(netHdr).SetNextHeader(uint8(extension))
+				netHdr[header.IPv6MinimumSize] = byte(protocol)
+
+				pk.CalculateTransportChecksum()
+
+				var valid bool
+				switch transport := transport.(type) {
+				case header.TCP:
+					valid = transport.IsChecksumValid(src, dst, pk.Data().Checksum(), uint16(pk.Data().Size()))
+				case header.UDP:
+					valid = transport.IsChecksumValid(src, dst, pk.Data().Checksum())
+				}
+				if !valid {
+					t.Errorf("invalid transport checksum: %#x", transport.Checksum())
+				}
+			})
+		}
+	}
+}
+
 // TestCalculateTransportChecksumUDPZero verifies that
 // CalculateTransportChecksum() when the checksum evaluates to zero.
 func TestCalculateTransportChecksumUDPZero(t *testing.T) {
@@ -766,8 +822,8 @@ func TestCalculateTransportChecksumUDPZero(t *testing.T) {
 	netHdr := header.IPv4(pk.NetworkHeader().Slice())
 	netHdr.Encode(&header.IPv4Fields{
 		Protocol: uint8(header.UDPProtocolNumber),
-		SrcAddr:  tcpip.AddrFrom4Slice([]byte{0, 0, 0, 0}),
-		DstAddr:  tcpip.AddrFrom4Slice([]byte{0, 0, 0, 0}),
+		SrcAddr:  netip.IPv4Unspecified(),
+		DstAddr:  netip.IPv4Unspecified(),
 	})
 
 	// Encode Transport Header (UDP)
@@ -782,5 +838,109 @@ func TestCalculateTransportChecksumUDPZero(t *testing.T) {
 
 	if got, want := udpHdr.Checksum(), uint16(0xFFFF); got != want {
 		t.Errorf("got udpHdr.Checksum() = 0x%x, want = 0x%x", got, want)
+	}
+}
+
+func TestPacketDataReadToPreservesHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		size    int
+		peek    bool
+		wantErr error
+		pieces  []string
+	}{
+		{name: "partial read", size: 3, wantErr: io.ErrShortWrite},
+		{name: "full read", size: 6},
+		{name: "fragmented partial read", size: 3, wantErr: io.ErrShortWrite, pieces: []string{"he", "adab", "cd", "ef"}},
+		{name: "peek", size: 3, peek: true, wantErr: io.ErrShortWrite},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pieces := tc.pieces
+			if len(pieces) == 0 {
+				pieces = []string{"headabcdef"}
+			}
+			var payload buffer.Buffer
+			for _, piece := range pieces {
+				fragment := buffer.MakeWithData([]byte(piece))
+				payload.Merge(&fragment)
+			}
+			pkt := NewPacketBuffer(PacketBufferOptions{Payload: payload})
+			defer pkt.DecRef()
+			if _, ok := pkt.NetworkHeader().Consume(2); !ok {
+				t.Fatal("network header Consume failed")
+			}
+			if _, ok := pkt.TransportHeader().Consume(2); !ok {
+				t.Fatal("header Consume failed")
+			}
+			observer := pkt.Clone()
+			defer observer.DecRef()
+			dst := make([]byte, tc.size)
+			writer := tcpip.SliceWriter(dst)
+			n, err := pkt.Data().ReadTo(&writer, tc.peek)
+			if n != tc.size || err != tc.wantErr || string(dst) != "abcdef"[:tc.size] {
+				t.Fatalf("ReadTo = (%d, %v, %q), want (%d, %v, %q)", n, err, dst, tc.size, tc.wantErr, "abcdef"[:tc.size])
+			}
+			checkPacketHeader(t, "network", pkt.NetworkHeader(), []byte("he"))
+			checkPacketHeader(t, "transport", pkt.TransportHeader(), []byte("ad"))
+			removed := n
+			if tc.peek {
+				removed = 0
+			}
+			if got, want := string(pkt.Data().AsRange().ToSlice()), "abcdef"[removed:]; got != want {
+				t.Errorf("payload = %q, want %q", got, want)
+			}
+			var rest bytes.Buffer
+			if _, err := pkt.Data().ReadTo(&rest, false); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := rest.String(), "abcdef"[removed:]; got != want {
+				t.Errorf("remaining read = %q, want %q", got, want)
+			}
+			checkPacketHeader(t, "network", pkt.NetworkHeader(), []byte("he"))
+			checkPacketHeader(t, "transport", pkt.TransportHeader(), []byte("ad"))
+			if got := string(observer.Data().AsRange().ToSlice()); got != "abcdef" {
+				t.Errorf("observer payload = %q, want abcdef", got)
+			}
+		})
+	}
+}
+
+func BenchmarkPacketDataReadTo(b *testing.B) {
+	for _, headerSize := range []int{0, 4} {
+		for _, fragments := range []int{1, 16} {
+			b.Run(fmt.Sprintf("headers=%d/fragments=%d", headerSize, fragments), func(b *testing.B) {
+				var payload buffer.Buffer
+				for range fragments {
+					fragment := buffer.MakeWithData(make([]byte, 1536/fragments))
+					payload.Merge(&fragment)
+				}
+				defer payload.Release()
+				var dst [64]byte
+				b.ReportAllocs()
+				b.SetBytes(int64(1536 - headerSize))
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					pkt := NewPacketBuffer(PacketBufferOptions{Payload: payload.Clone()})
+					if headerSize != 0 {
+						if _, ok := pkt.TransportHeader().Consume(headerSize); !ok {
+							b.Fatal("header Consume failed")
+						}
+					}
+					for pkt.Data().Size() != 0 {
+						remaining := pkt.Data().Size()
+						writer := tcpip.SliceWriter(dst[:])
+						n, err := pkt.Data().ReadTo(&writer, false)
+						var wantErr error
+						if remaining > len(dst) {
+							wantErr = io.ErrShortWrite
+						}
+						if want := min(remaining, len(dst)); n != want || err != wantErr {
+							b.Fatalf("ReadTo = %d, %v; want %d, %v", n, err, want, wantErr)
+						}
+					}
+					pkt.DecRef()
+				}
+			})
+		}
 	}
 }

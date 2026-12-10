@@ -109,6 +109,10 @@ const (
 
 	// NT_ARM_TLS is for ARM TLS register.
 	NT_ARM_TLS = 0x401
+
+	// NT_ARM_PAC_ENABLED_KEYS is for controlling which ARM
+	// pointer authentication keys are enabled.
+	NT_ARM_PAC_ENABLED_KEYS = 0x40a
 )
 
 // ElfHeader64 is the ELF64 file header.
@@ -163,3 +167,18 @@ type ElfProg64 struct {
 	Memsz  uint64 // Size of contents in memory.
 	Align  uint64 // Alignment in memory and file.
 }
+
+// Values for `ElfProg64.Type`.
+const (
+	// PT_LOAD is a loadable segment.
+	PT_LOAD = 1
+
+	// PT_PHDR is the program header table.
+	PT_PHDR = 6
+)
+
+// Flags for `ElfProg64.Flags`.
+const (
+	// PF_W marks a writable segment.
+	PF_W = 0x2
+)

@@ -24,8 +24,11 @@ go_test(
     srcs = [
         "watchdog_test.go",
     ],
-    library = ":watchdog",
+    embed = [":watchdog"],
     deps = [
+        "//pkg/log",
+        "//pkg/sleep",
+        "//pkg/syncevent",
         "@com_github_google_go_cmp//cmp:go_default_library",
     ],
 )

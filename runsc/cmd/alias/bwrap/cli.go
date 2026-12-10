@@ -28,6 +28,8 @@ import (
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/flag"
+	"gvisor.dev/gvisor/runsc/version"
+	"gvisor.dev/gvisor/sandboxexec/sandbox"
 )
 
 const (
@@ -52,7 +54,22 @@ const (
 	flagUnshareCgroup = "unshare-cgroup"
 	flagUnshareAll    = "unshare-all"
 	flagShareNet      = "share-net"
+	flagCapDrop       = "cap-drop"
+	flagCapAdd        = "cap-add"
+	flagNewSession    = "new-session"
+	flagDieWithParent = "die-with-parent"
+	flagArgv0         = "argv0"
+	flagPerms         = "perms"
+	flagDir           = "dir"
+	flagAsPID1        = "as-pid-1"
+	flagDev           = "dev"
+	flagVersion       = "version"
 )
+
+// bubblewrapVersion is the bubblewrap release that this personality's command
+// line is compatible with. --version reports it, followed by the runsc version. It
+// does not mean that every flag of that release is supported.
+const bubblewrapVersion = "0.11.0"
 
 // Cli implements subcommands.Command for the "bwrap" command.
 type Cli struct {
@@ -61,7 +78,6 @@ type Cli struct {
 	roBind        string
 	tmpfs         string
 	unshareNet    bool
-	shareNet      bool
 	chdir         string
 	setEnv        string
 	clearEnv      bool
@@ -76,6 +92,16 @@ type Cli struct {
 	unshareAll    bool
 	hostname      string
 	proc          string
+	capDrop       string
+	capAdd        string
+	newSession    bool
+	dieWithParent bool
+	argv0         string
+	perms         string
+	dir           string
+	asPID1        bool
+	dev           string
+	version       bool
 }
 
 // Name implements subcommands.Command.Name.
@@ -99,7 +125,6 @@ func (c *Cli) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.roBind, flagRoBind, "", "Read-only bind mount SRC to DEST.")
 	f.StringVar(&c.tmpfs, flagTmpfs, "", "Mount tmpfs at DEST.")
 	f.BoolVar(&c.unshareNet, flagUnshareNet, false, "Unshare network namespace.")
-	f.BoolVar(&c.shareNet, flagShareNet, false, "Share network namespace.")
 	f.StringVar(&c.chdir, flagChdir, "", "Change directory to DIR.")
 	f.StringVar(&c.setEnv, flagSetEnv, "", "Set an environment variable")
 	f.BoolVar(&c.clearEnv, flagClearEnv, false, "Unset all environment variables")
@@ -114,6 +139,16 @@ func (c *Cli) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.proc, flagProc, "", "Mount new procfs on DEST")
 	f.BoolVar(&c.unshareCgroup, flagUnshareCgroup, false, "Create new cgroup namespace")
 	f.BoolVar(&c.unshareAll, flagUnshareAll, false, "Unshare every namespace we support by default")
+	f.StringVar(&c.capDrop, flagCapDrop, "", "Drop capabilities when running as privileged user")
+	f.StringVar(&c.capAdd, flagCapAdd, "", "Add capabilities when running as privileged user")
+	f.BoolVar(&c.newSession, flagNewSession, false, "Create a new terminal session")
+	f.BoolVar(&c.dieWithParent, flagDieWithParent, false, "Kills with SIGKILL child process (COMMAND) when runsc or runsc's parent dies")
+	f.StringVar(&c.argv0, flagArgv0, "", "Set argv[0] to VALUE before running the program")
+	f.StringVar(&c.perms, flagPerms, "", "Set permissions of the next argument (--tmpfs, --dir)")
+	f.StringVar(&c.dir, flagDir, "", "Create dir at DEST")
+	f.BoolVar(&c.asPID1, flagAsPID1, false, "Do not install a reaper process with PID=1")
+	f.StringVar(&c.dev, flagDev, "", "Mount new dev on DEST")
+	f.BoolVar(&c.version, flagVersion, false, "Print the version and exit.")
 
 	// Override the default usage function to print the custom usage message.
 	f.Usage = func() {
@@ -140,6 +175,19 @@ func parseBwrapArgs(bwrapArgs []string) (*bwrapConfig, error) {
 	var err error
 	for i := 0; i < len(bwrapArgs); {
 		arg := bwrapArgs[i]
+
+		// Stop at --version without checking the rest of the command line,
+		// a pending --perms included.
+		if arg == "--"+flagVersion {
+			cfg.PrintVersion = true
+			return cfg, nil
+		}
+
+		// --perms only modifies the operation that immediately follows it.
+		if cfg.nextPerms != nil && (!strings.HasPrefix(arg, "--") || !acceptsPerms(strings.TrimPrefix(arg, "--"))) {
+			return nil, fmt.Errorf("bwrap: --%s must be followed by an option that creates a file", flagPerms)
+		}
+
 		// Bwrap passes the rest of the arguments to the command.
 		if arg == "--" {
 			cfg.Args = bwrapArgs[i+1:]
@@ -185,12 +233,26 @@ func parseBwrapArgs(bwrapArgs []string) (*bwrapConfig, error) {
 			i, err = cfg.parseUserns(bwrapArgs, i)
 		case flagHostname:
 			i, err = cfg.parseHostname(bwrapArgs, i)
-		case flagUnshareIPC, flagUnsharePID, flagUnshareUTS, flagUnshareCgroup:
+		case flagUnshareIPC, flagUnsharePID, flagUnshareUTS, flagUnshareCgroup, flagNewSession, flagDieWithParent:
 			i, err = cfg.parseNoopZeroArg(bwrapArgs, i)
 		case flagProc:
 			i, err = cfg.parseProc(bwrapArgs, i)
 		case flagUnshareAll:
 			i, err = cfg.parseUnshareAll(bwrapArgs, i)
+		case flagCapDrop:
+			i, err = cfg.parseCapDrop(bwrapArgs, i)
+		case flagCapAdd:
+			i, err = cfg.parseCapAdd(bwrapArgs, i)
+		case flagArgv0:
+			i, err = cfg.parseArgv0(bwrapArgs, i)
+		case flagPerms:
+			i, err = cfg.parsePerms(bwrapArgs, i)
+		case flagDir:
+			i, err = cfg.parseDir(bwrapArgs, i)
+		case flagAsPID1:
+			i, err = cfg.parseAsPID1(bwrapArgs, i)
+		case flagDev:
+			i, err = cfg.parseDev(bwrapArgs, i)
 		default:
 			return nil, fmt.Errorf("bwrap: Unknown option: %s", arg)
 		}
@@ -207,31 +269,24 @@ func parseBwrapArgs(bwrapArgs []string) (*bwrapConfig, error) {
 	return cfg, nil
 }
 
-func (c *Cli) getBwrapArgs(args []string) []string {
-	delimiter := c.Name()
-	// Skip all arguments until the delimiter.
-	for i, arg := range args {
-		if arg == delimiter {
-			return args[i+1:]
-		}
-	}
-	return nil
-}
-
 // Execute implements subcommands.Command.Execute.
-func (c *Cli) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
+func (c *Cli) Execute(ctx context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
 	conf := args[0].(*config.Config)
 	waitStatus := args[1].(*unix.WaitStatus)
 
-	// Parse bwrap arguments.
-	bwrapArgs := c.getBwrapArgs(os.Args)
-	cfg, err := parseBwrapArgs(bwrapArgs)
+	// The bwrap arguments follow the subcommand name, which is the first
+	// argument after the global flags. When runsc runs as "bwrap",
+	// HandleAlias inserts that name.
+	cfg, err := parseBwrapArgs(flag.CommandLine.Args()[1:])
 	if err != nil {
 		return util.Errorf("bwrap: %v", err)
 	}
+	if cfg.PrintVersion {
+		fmt.Fprintf(os.Stdout, "bubblewrap %s (runsc %s)\n", bubblewrapVersion, version.Version())
+		return subcommands.ExitSuccess
+	}
 	cfg.runscConfig = conf
-	// When called as `runsc bwrap`, arguments start at index 2.
-	return do(cfg, waitStatus)
+	return do(ctx, cfg, waitStatus)
 }
 
 /*
@@ -242,7 +297,7 @@ func (c *bwrapConfig) parseBind(args []string, i int) (int, error) {
 	if i+2 >= len(args) {
 		return i, fmt.Errorf("bwrap: --%s takes 2 arguments", flagBind)
 	}
-	mnt, err := c.newMountOp(args[i+1], args[i+2], MountOpBind)
+	mnt, err := c.newMount(args[i+1], args[i+2], sandbox.MountTypeBind, false /* readOnly */)
 	if err != nil {
 		return i, err
 	}
@@ -254,7 +309,7 @@ func (c *bwrapConfig) parseRoBind(args []string, i int) (int, error) {
 	if i+2 >= len(args) {
 		return i, fmt.Errorf("bwrap: --%s takes 2 arguments", flagRoBind)
 	}
-	mnt, err := c.newMountOp(args[i+1], args[i+2], MountOpRoBind)
+	mnt, err := c.newMount(args[i+1], args[i+2], sandbox.MountTypeBind, true /* readOnly */)
 	if err != nil {
 		return i, err
 	}
@@ -266,10 +321,45 @@ func (c *bwrapConfig) parseTmpfs(args []string, i int) (int, error) {
 	if i+1 >= len(args) {
 		return i, fmt.Errorf("bwrap: --%s takes 1 argument", flagTmpfs)
 	}
-	mnt, err := c.newMountOp("", args[i+1], MountOpTmpfs)
+	mnt, err := c.newMount("", args[i+1], sandbox.MountTypeTmpfs, false /* readOnly */)
 	if err != nil {
 		return i, err
 	}
+	mnt.Mode = c.takePerms()
+	c.Mounts = append(c.Mounts, mnt)
+	return i + 2, nil
+}
+
+// parseDir handles --dir DEST. It is a no-op
+// when DEST exists, otherwise a mkdir in whatever filesystem holds DEST. When
+// a bind mount declared before --dir covers DEST, that filesystem is on the
+// host, so do() applies the same rules to the host path. Otherwise DEST lives
+// in a sandbox filesystem that runsc cannot reach before the sandbox starts.
+// DEST already exists there if an earlier mount sits at or below it, so --dir
+// does nothing. If not, an empty tmpfs mounted at DEST stands in for the
+// directory.
+func (c *bwrapConfig) parseDir(args []string, i int) (int, error) {
+	if i+1 >= len(args) {
+		return i, fmt.Errorf("bwrap: --%s takes 1 argument", flagDir)
+	}
+	dst := args[i+1]
+	perms := c.takePerms()
+	if bind, hostPath, ok := c.hostPath(dst); ok {
+		dir := HostDir{Dest: dst, Path: hostPath, ReadOnly: bind.ReadOnly, Perms: defaultDirPerms}
+		if perms != nil {
+			dir.Perms = *perms
+		}
+		c.HostDirs = append(c.HostDirs, dir)
+		return i + 2, nil
+	}
+	if c.hasMountAtOrBelow(dst) {
+		return i + 2, nil
+	}
+	mnt, err := c.newMount("", dst, sandbox.MountTypeTmpfs, false /* readOnly */)
+	if err != nil {
+		return i, err
+	}
+	mnt.Mode = perms
 	c.Mounts = append(c.Mounts, mnt)
 	return i + 2, nil
 }
@@ -362,15 +452,42 @@ func (c *bwrapConfig) parseProc(args []string, i int) (int, error) {
 
 	dst := filepath.Clean(args[i+1])
 	for _, m := range c.Mounts {
-		if m.Type == MountOpProc && m.Dst == dst {
+		if m.Type == sandbox.MountTypeProc && m.Destination == dst {
 			return i + 2, nil
 		}
 	}
-	mnt, err := c.newMountOp("", dst, MountOpProc)
+	mnt, err := c.newMount("", dst, sandbox.MountTypeProc, false /* readOnly */)
 	if err != nil {
 		return i, err
 	}
 	c.Mounts = append(c.Mounts, mnt)
+
+	return i + 2, nil
+}
+
+// parseDev handles --dev DEST. gVisor's dev filesystem provides the device
+// nodes and symlinks that bubblewrap bind mounts from the host, but only an
+// empty pts directory, so a devpts is mounted at DEST/pts as bubblewrap does.
+func (c *bwrapConfig) parseDev(args []string, i int) (int, error) {
+	if i+1 >= len(args) {
+		return i, fmt.Errorf("bwrap: --%s takes 1 argument", flagDev)
+	}
+
+	dst := filepath.Clean(args[i+1])
+	for _, m := range append(defaultMounts(), c.Mounts...) {
+		if m.Type == sandbox.MountTypeDevtmpfs && m.Destination == dst {
+			return i + 2, nil
+		}
+	}
+	dev, err := c.newMount("", dst, sandbox.MountTypeDevtmpfs, false /* readOnly */)
+	if err != nil {
+		return i, err
+	}
+	pts, err := c.newMount("", filepath.Join(dst, "pts"), sandbox.MountTypeDevpts, false /* readOnly */)
+	if err != nil {
+		return i, err
+	}
+	c.Mounts = append(c.Mounts, dev, pts)
 
 	return i + 2, nil
 }
@@ -382,15 +499,37 @@ func (c *bwrapConfig) parseUserns(args []string, i int) (int, error) {
 }
 
 // parseNoopZeroArg parses flags that are treated as no-ops.
-// gVisor's Sentry kernel inherently virtualizes and isolates IPC, PID, and UTS
-// namespaces by default. These flags are parsed solely for CLI compatibility
+//
+// --unshare-ipc, --unshare-pid, --unshare-uts and --unshare-cgroup are no-ops
+// because the Sentry already virtualizes those namespaces in every sandbox.
+//
+// --new-session is a no-op because its purpose is to block TIOCSTI input
+// injection into the host terminal, and the Sentry leaves TIOCSTI
+// unimplemented (see pkg/sentry/fsimpl/host/tty.go).
+//
+// --die-with-parent is a no-op because the sandbox init process is a
+// /bin/sleep placeholder (see sandboxexec/sandbox/oci.go) and COMMAND runs as
+// an exec inside it, so there is no parent-child relationship for
+// PR_SET_PDEATHSIG to act on. do() instead bounds the sandbox lifetime with
+// sandbox.Close(), which does not run if runsc is SIGKILLed.
+//
+// All are accepted for bubblewrap CLI compatibility.
 func (c *bwrapConfig) parseNoopZeroArg(args []string, i int) (int, error) {
 	return i + 1, nil
 }
 
-func (c *bwrapConfig) parseShareNet(args []string, i int) (int, error) {
-	c.ShareNet = true
+// parseAsPID1 handles --as-pid-1. The /bin/sleep placeholder is PID 1 of the
+// sandbox and COMMAND runs as an exec inside it, so do() runs COMMAND in a new
+// PID namespace where it is PID 1. The Sentry always gives the sandbox its own
+// PID namespace, so this does not require --unshare-pid.
+func (c *bwrapConfig) parseAsPID1(args []string, i int) (int, error) {
+	c.AsPID1 = true
 	return i + 1, nil
+}
+
+// TODO: Support --share-net once netstack has a rootless mode.
+func (c *bwrapConfig) parseShareNet(args []string, i int) (int, error) {
+	return i + 1, fmt.Errorf("bwrap: --%s is currently not supported by runsc", flagShareNet)
 }
 
 // Todo: - set unshare-user-try to true also after implementing it.
@@ -398,4 +537,64 @@ func (c *bwrapConfig) parseUnshareAll(args []string, i int) (int, error) {
 	c.UnshareUser = true
 	c.UnshareNet = true
 	return i + 1, nil
+}
+
+func (c *bwrapConfig) parseCapDrop(args []string, i int) (int, error) {
+	if i+1 >= len(args) {
+		return i, fmt.Errorf("--%s takes 1 argument", flagCapDrop)
+	}
+	c.CapOps = append(c.CapOps, &CapOp{Type: CapOpDrop, Cap: args[i+1]})
+	return i + 2, nil
+}
+
+func (c *bwrapConfig) parseCapAdd(args []string, i int) (int, error) {
+	if i+1 >= len(args) {
+		return i, fmt.Errorf("--%s takes 1 argument", flagCapAdd)
+	}
+	c.CapOps = append(c.CapOps, &CapOp{Type: CapOpAdd, Cap: args[i+1]})
+	return i + 2, nil
+}
+
+func (c *bwrapConfig) parseArgv0(args []string, i int) (int, error) {
+	if i+1 >= len(args) {
+		return i, fmt.Errorf("bwrap: --%s takes one argument", flagArgv0)
+	}
+
+	if args[i+1] == "" {
+		return i, fmt.Errorf("bwrap: --%s does not support an empty value", flagArgv0)
+	}
+
+	if c.hasArgv0 {
+		return i, fmt.Errorf("bwrap: --%s used multiple times", flagArgv0)
+	}
+	c.Argv0 = args[i+1]
+	c.hasArgv0 = true
+	return i + 2, nil
+}
+
+const maxPerms = 07777
+
+func (c *bwrapConfig) parsePerms(args []string, i int) (int, error) {
+	if i+1 >= len(args) {
+		return i, fmt.Errorf("bwrap: --%s takes 1 argument", flagPerms)
+	}
+	if c.nextPerms != nil {
+		return i, fmt.Errorf("bwrap: --%s given twice for the same action", flagPerms)
+	}
+	perms, err := strconv.ParseUint(args[i+1], 8, 32)
+	if err != nil || perms > maxPerms {
+		return i, fmt.Errorf("bwrap: --%s takes an octal argument <= %#o", flagPerms, maxPerms)
+	}
+	p := uint32(perms)
+	c.nextPerms = &p
+	return i + 2, nil
+}
+
+// acceptsPerms reports whether the flag consumes a pending --perms value.
+// --perms itself is included so that repeating it reports its own error.
+//
+// TODO: b/508701483 - bubblewrap also accepts --perms before --file, --bind-data
+// and --ro-bind-data. Add them here as they are implemented.
+func acceptsPerms(flagName string) bool {
+	return flagName == flagTmpfs || flagName == flagDir || flagName == flagPerms
 }
