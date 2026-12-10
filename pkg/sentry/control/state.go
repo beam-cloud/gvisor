@@ -107,6 +107,20 @@ type SaveOpts struct {
 	// CudaCheckpointSequential indicates whether cuda-checkpoint should be run
 	// sequentially (rather than in parallel).
 	CudaCheckpointSequential bool `json:"cuda_checkpoint_sequential"`
+
+	// BackgroundPages indicates that the sandbox should resume before most
+	// pages have been written to the pages file, and write them while the
+	// application runs; see kernel.Kernel.SaveTo. It requires Resume and
+	// HavePagesFile, and is not supported with UseCheckpointGofer.
+	BackgroundPages bool `json:"background_pages"`
+
+	// BackgroundPagesMemory is kernel.BackgroundPageSaveOpts.Memory. It is
+	// only used if BackgroundPages is true.
+	BackgroundPagesMemory int64 `json:"background_pages_memory"`
+
+	// BackgroundPagesToken is kernel.BackgroundPageSaveOpts.Token. It is only
+	// used if BackgroundPages is true.
+	BackgroundPagesToken string `json:"background_pages_token"`
 }
 
 // SaveRestoreExecOpts contains options for executing a binary
@@ -134,6 +148,17 @@ func ConvertToStateSaveOpts(o *SaveOpts) (*state.SaveOpts, error) {
 		Resume:                         o.Resume,
 		CudaCheckpointPath:             o.CudaCheckpointPath,
 		CudaCheckpointSequential:       o.CudaCheckpointSequential,
+	}
+	if o.BackgroundPages {
+		if !o.Resume || !o.HavePagesFile || o.UseCheckpointGofer {
+			// The caller is responsible for the files in o, as for other
+			// errors below.
+			return nil, fmt.Errorf("pages can only be saved in the background to a local pages file, by a sandbox that resumes after saving")
+		}
+		saveOpts.BackgroundPages = &kernel.BackgroundPageSaveOpts{
+			Memory: o.BackgroundPagesMemory,
+			Token:  o.BackgroundPagesToken,
+		}
 	}
 	if err := setSaveOpts(o, saveOpts); err != nil {
 		saveOpts.Close()
