@@ -121,9 +121,39 @@ func TestHostFileDataSeeker(t *testing.T) {
 		{off: page(13), want: memmap.FileRange{f.TotalSize(), f.TotalSize()}},
 		{off: page(15), want: memmap.FileRange{f.TotalSize(), f.TotalSize()}},
 	} {
-		got, err := d.dataAtOrAfter(call.off)
+		got, err := d.dataAtOrAfter(call.off, f.TotalSize())
 		if err != nil || got != call.want {
 			t.Errorf("dataAtOrAfter(%#x): got (%v, %v), want (%v, nil)", call.off, got, err, call.want)
+		}
+	}
+
+	// The seeker finds where data ends only if the data begins before the
+	// end of what the caller asks about.
+	d = f.newHostFileDataSeeker()
+	for _, call := range []struct {
+		off, end uint64
+		want     memmap.FileRange
+		// wantCur is the last data range that the seeker has found the end
+		// of.
+		wantCur memmap.FileRange
+	}{
+		{off: page(0), end: page(1), want: memmap.FileRange{page(2), page(2)}},
+		{off: page(1), end: page(2), want: memmap.FileRange{page(2), page(2)}},
+		{off: page(1), end: page(3), want: memmap.FileRange{page(2), page(4)}, wantCur: memmap.FileRange{page(2), page(4)}},
+		{off: page(3), end: page(4), want: memmap.FileRange{page(3), page(4)}, wantCur: memmap.FileRange{page(2), page(4)}},
+		{off: page(4), end: page(8), want: memmap.FileRange{page(9), page(9)}, wantCur: memmap.FileRange{page(2), page(4)}},
+		{off: page(5), end: page(9), want: memmap.FileRange{page(9), page(9)}, wantCur: memmap.FileRange{page(2), page(4)}},
+		{off: page(9), end: page(10), want: memmap.FileRange{page(9), page(10)}, wantCur: memmap.FileRange{page(9), page(10)}},
+		{off: page(10), end: page(12), want: memmap.FileRange{page(12), page(12)}, wantCur: memmap.FileRange{page(9), page(10)}},
+		{off: page(13), end: page(14), want: memmap.FileRange{f.TotalSize(), f.TotalSize()}, wantCur: memmap.FileRange{f.TotalSize(), f.TotalSize()}},
+		{off: page(14), end: page(16), want: memmap.FileRange{f.TotalSize(), f.TotalSize()}, wantCur: memmap.FileRange{f.TotalSize(), f.TotalSize()}},
+	} {
+		got, err := d.dataAtOrAfter(call.off, call.end)
+		if err != nil || got != call.want {
+			t.Errorf("dataAtOrAfter(%#x, %#x): got (%v, %v), want (%v, nil)", call.off, call.end, got, err, call.want)
+		}
+		if d.cur != call.wantCur {
+			t.Errorf("dataAtOrAfter(%#x, %#x): the seeker has found the end of %v, want %v", call.off, call.end, d.cur, call.wantCur)
 		}
 	}
 

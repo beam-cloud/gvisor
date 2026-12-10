@@ -454,7 +454,7 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 			return nil
 		}
 		for fr.Length() != 0 {
-			data, err := dataSeeker.dataAtOrAfter(fr.Start)
+			data, err := dataSeeker.dataAtOrAfter(fr.Start, fr.End)
 			if err != nil {
 				return err
 			}
@@ -629,8 +629,15 @@ func (f *MemoryFile) seekDataReportsDirtyPages() bool {
 // dataAtOrAfter returns the first page-aligned data range at or after off, or
 // an empty range at the end of the file if there is none.
 //
-// Preconditions: off must be >= the off passed to any previous call.
-func (d *hostFileDataSeeker) dataAtOrAfter(off uint64) (memmap.FileRange, error) {
+// If that data begins at or after end, an empty range at its beginning is
+// returned instead: the host finds where data ends by walking all of it, so a
+// caller that asks only about the pages before end, which are then a hole,
+// would otherwise pay for all of the memory that follows them.
+//
+// Preconditions:
+//   - off must be >= the off passed to any previous call.
+//   - off < end.
+func (d *hostFileDataSeeker) dataAtOrAfter(off, end uint64) (memmap.FileRange, error) {
 	if d.cur.End <= off {
 		data, err := unix.Seek(d.fd, int64(off), unix.SEEK_DATA)
 		if err == unix.ENXIO {
@@ -640,11 +647,19 @@ func (d *hostFileDataSeeker) dataAtOrAfter(off uint64) (memmap.FileRange, error)
 		if err != nil {
 			return memmap.FileRange{}, fmt.Errorf("SEEK_DATA from %#x: %w", off, err)
 		}
+		if data < int64(off) || uint64(data) >= d.size {
+			return memmap.FileRange{}, fmt.Errorf("SEEK_DATA from %#x returned %#x, file size %#x", off, data, d.size)
+		}
+		if start := hostarch.PageRoundDown(uint64(data)); start >= end {
+			// d.cur is unchanged, so the next call looks for this data
+			// again, which is cheap next to finding its end.
+			return memmap.FileRange{start, start}, nil
+		}
 		hole, err := unix.Seek(d.fd, data, unix.SEEK_HOLE)
 		if err != nil {
 			return memmap.FileRange{}, fmt.Errorf("SEEK_HOLE from %#x: %w", data, err)
 		}
-		if data < int64(off) || uint64(data) >= d.size || hole <= data {
+		if hole <= data {
 			return memmap.FileRange{}, fmt.Errorf("SEEK_DATA from %#x returned %#x, SEEK_HOLE returned %#x, file size %#x", off, data, hole, d.size)
 		}
 		d.cur = memmap.FileRange{
