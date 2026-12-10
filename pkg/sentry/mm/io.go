@@ -637,9 +637,9 @@ retry:
 	// Downgrade to a read-lock on activeMu since we don't need to mutate pmas
 	// anymore.
 	mm.activeMu.DowngradeLock()
-	defer mm.activeMu.RUnlock()
 
 	err = mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectDefault)
+	mm.activeMu.RUnlock()
 	return translateIOError(ctx, err)
 }
 
@@ -656,6 +656,11 @@ retry:
 // reacquire activeMu, or acquire a mutex preceding it, including mappingMu.
 // checklocks does not carry the held lock state through the function value.
 //
+// withInternalMappings is called for every copy to or from application
+// memory, and unlocks activeMu on each path rather than with defer: because
+// of the retry loop, a deferred call here is allocated on the heap for every
+// call.
+//
 // Preconditions: 0 < ar.Length() <= math.MaxInt64.
 //
 // +checklocksexclude:mm.mappingMu
@@ -669,8 +674,8 @@ retry:
 		// On failure, fall back to the slow path, which handles partial
 		// success.
 		if ims, err := mm.internalMappingsLocked(pseg, ar); err == nil {
-			defer mm.activeMu.RUnlock()
 			n, err := f(ims)
+			mm.activeMu.RUnlock()
 			// Do not convert errors returned by f to EFAULT.
 			return int64(n), err
 		}
@@ -708,10 +713,10 @@ retry:
 	}
 	imbs, t, imerr := mm.getIOMappingsLocked(pseg, ar, at)
 	mm.activeMu.DowngradeLock()
-	defer mm.activeMu.RUnlock()
 	if imlen := imbs.NumBytes(); imlen < uint64(ar.Length()) {
 		if imlen == 0 {
 			t.flush(0, nil)
+			mm.activeMu.RUnlock()
 			return 0, translateIOError(ctx, imerr)
 		}
 		ar.End = ar.Start + hostarch.Addr(imlen)
@@ -719,6 +724,7 @@ retry:
 
 	// Do I/O.
 	un, err := t.flush(f(imbs))
+	mm.activeMu.RUnlock()
 	n := int64(un)
 
 	// Return the first error in order of progress through ar.
@@ -741,7 +747,8 @@ retry:
 // internal mappings for the subset of ars for which this property holds.
 //
 // f has the same mapping-lifetime and lock-order requirements as in
-// withInternalMappings.
+// withInternalMappings, and activeMu is unlocked without defer for the same
+// reason.
 //
 // Preconditions: !ars.IsEmpty().
 //
@@ -763,8 +770,8 @@ retry:
 		// On failure, fall back to the slow path, which handles partial
 		// success.
 		if ims, err := mm.vecInternalMappingsLocked(ars); err == nil {
-			defer mm.activeMu.RUnlock()
 			n, err := f(ims)
+			mm.activeMu.RUnlock()
 			// Do not convert errors returned by f to EFAULT.
 			return int64(n), err
 		}
@@ -796,14 +803,15 @@ retry:
 	}
 	imbs, t, imerr := mm.getVecIOMappingsLocked(pars, at)
 	mm.activeMu.DowngradeLock()
-	defer mm.activeMu.RUnlock()
 	if imbs.NumBytes() == 0 {
 		t.flush(0, nil)
+		mm.activeMu.RUnlock()
 		return 0, translateIOError(ctx, imerr)
 	}
 
 	// Do I/O.
 	un, err := t.flush(f(imbs))
+	mm.activeMu.RUnlock()
 	n := int64(un)
 
 	// Return the first error in order of progress through ars.

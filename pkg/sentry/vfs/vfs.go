@@ -44,7 +44,6 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/bitmap"
-	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
@@ -600,26 +599,29 @@ func (vfs *VirtualFilesystem) OpenAt(ctx context.Context, creds *auth.Credential
 				fd.DecRef(ctx)
 				return nil, linuxerr.EACCES
 			}
-			fdCleanup := cleanup.Make(func() {
-				fd.DecRef(ctx)
-			})
-			defer fdCleanup.Clean()
-
+			// fd is released on each failure below rather than by a deferred
+			// call: a defer in this loop would be allocated on the heap for
+			// every open, and would keep the compiler from inlining the
+			// deferred release of rp above.
 			if err := rp.finalizeScoped(ctx, fd.VirtualDentry()); err != nil {
+				fd.DecRef(ctx)
 				return nil, err
 			}
 
 			if opts.FileExec {
 				if fd.Mount().Options().Flags.NoExec {
+					fd.DecRef(ctx)
 					return nil, linuxerr.EACCES
 				}
 
 				// Only a regular file can be executed.
 				stat, err := fd.Stat(ctx, StatOptions{Mask: linux.STATX_TYPE})
 				if err != nil {
+					fd.DecRef(ctx)
 					return nil, err
 				}
 				if stat.Mask&linux.STATX_TYPE == 0 || stat.Mode&linux.S_IFMT != linux.S_IFREG {
+					fd.DecRef(ctx)
 					return nil, linuxerr.EACCES
 				}
 			}
@@ -629,7 +631,6 @@ func (vfs *VirtualFilesystem) OpenAt(ctx context.Context, creds *auth.Credential
 			// So the order is: IN_OPEN first, then IN_MODIFY.
 			// See https://github.com/torvalds/linux/commit/7b8c9d7bb4570ee4800642009c8f2d9756004552,
 			// merged in Linux 6.5.
-			fdCleanup.Release()
 			fd.Dentry().InotifyWithParent(ctx, linux.IN_OPEN, 0, PathEvent)
 			if opts.Flags&linux.O_TRUNC != 0 && !fd.IsCreated() {
 				fd.Dentry().InotifyWithParent(ctx, linux.IN_MODIFY, 0, PathEvent)
