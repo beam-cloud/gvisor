@@ -118,6 +118,33 @@ func TestShouldExposeDevice(t *testing.T) {
 	}
 }
 
+// A sandbox whose spec names /dev/nvidia-uvm-tools starts on a host without
+// that device, and not on one without a device that nvproxy needs.
+func TestSetupDevOnHostWithoutDevice(t *testing.T) {
+	for _, tc := range []struct {
+		path    string
+		wantErr bool
+	}{
+		{path: "/dev/nvidia-uvm-tools"},
+		{path: "/dev/nvidia-uvm", wantErr: true},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			if _, err := os.Stat(tc.path); !errors.Is(err, os.ErrNotExist) {
+				t.Skipf("the host has %s (err: %v)", tc.path, err)
+			}
+			root := t.TempDir()
+			spec := &specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{{Path: tc.path, Type: "c"}}}}
+			err := SetupDev(spec, &config.Config{NVProxy: true}, root, "/proc")
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Errorf("SetupDev() = %v, want error: %t", err, tc.wantErr)
+			}
+			if _, err := os.Lstat(filepath.Join(root, tc.path)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("os.Lstat(%q in the root) err = %v, want %v", tc.path, err, os.ErrNotExist)
+			}
+		})
+	}
+}
+
 func TestSafeSetupAndMoveMountDanglingSymlink(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {

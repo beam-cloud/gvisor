@@ -16,6 +16,7 @@ package sandboxsetup
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -628,6 +629,16 @@ func SetupDev(spec *specs.Spec, conf *config.Config, root, procPath string) erro
 	for _, dev := range spec.Linux.Devices {
 		if !ShouldExposeDevice(dev.Path, nvproxyEnabled, tpuproxyEnabled, rdmaproxyEnabled) {
 			continue
+		}
+		// Sandboxes started on hosts that have no /dev/nvidia-uvm-tools
+		// before the device was exposed. nvproxy opens the host's device
+		// only when an application opens the sandbox's, which then fails
+		// as it does outside of a sandbox.
+		if dev.Path == "/dev/nvidia-uvm-tools" {
+			if _, err := os.Stat(dev.Path); errors.Is(err, os.ErrNotExist) {
+				log.Warningf("Not exposing device %q: the host has none", dev.Path)
+				continue
+			}
 		}
 		// The rootfs may contain symlinks at dev.Path; resolve them within
 		// root so the mount point is never created outside the rootfs.
