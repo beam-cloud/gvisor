@@ -15,6 +15,7 @@
 package stateio
 
 import (
+	"errors"
 	"io"
 
 	"golang.org/x/sys/unix"
@@ -25,6 +26,19 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/hostfd"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 )
+
+// directWrites is true if `NewFDWriter` accepts `O_DIRECT` file descriptors.
+var directWrites bool
+
+// SetDirectWrites sets whether `NewFDWriter` accepts `O_DIRECT` file
+// descriptors.
+// `FDWriter` writes to them through Linux AIO.
+//
+// Preconditions:
+// - No call to `NewFDWriter` is in progress.
+func SetDirectWrites(allowed bool) {
+	directWrites = allowed
+}
 
 // FDWriter implements AsyncWriter for a host file descriptor.
 type FDWriter struct {
@@ -68,7 +82,10 @@ type fdWrite struct {
 }
 
 // NewFDWriter returns an FDWriter that writes to the given host file
-// descriptor. It takes ownership of the file descriptor.
+// descriptor. It takes ownership of the file descriptor, even if it returns an
+// error.
+//
+// Fails if `fd` is `O_DIRECT` and `SetDirectWrites(true)` was not called.
 //
 // Note that FDWriter.MaxWriteBytes()/MaxRanges() may be less than
 // maxWriteBytes/maxRanges respectively, due to implementation constraints.
@@ -78,7 +95,7 @@ type fdWrite struct {
 // - maxWriteBytes > 0.
 // - maxRanges > 0.
 // - maxParallel > 0.
-func NewFDWriter(fd int32, maxWriteBytes uint64, maxRanges, maxParallel int) *FDWriter {
+func NewFDWriter(fd int32, maxWriteBytes uint64, maxRanges, maxParallel int) (*FDWriter, error) {
 	if maxWriteBytes <= 0 {
 		panic("invalid maxWriteBytes")
 	}
@@ -91,10 +108,14 @@ func NewFDWriter(fd int32, maxWriteBytes uint64, maxRanges, maxParallel int) *FD
 
 	direct := false
 	if statusFlags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0); err != nil {
-		log.Warningf("stateio.FDWriter: failed to get file status flags for FD %d: %v", fd, err)
+		log.Warningf("PERF: stateio.FDWriter: failed to get file status flags for FD %d: %v; falling back to serial aio.GoQueue", fd, err)
 		// leave direct false
 	} else {
 		direct = (statusFlags & unix.O_DIRECT) != 0
+	}
+	if direct && !directWrites {
+		_ = unix.Close(int(fd))
+		return nil, errors.New("cannot write to an O_DIRECT file: the sandbox did not start with --checkpointable=directio")
 	}
 
 	var q aio.Queue
@@ -116,7 +137,7 @@ func NewFDWriter(fd int32, maxWriteBytes uint64, maxRanges, maxParallel int) *FD
 			preextend = true
 			break
 		}
-		log.Warningf("stateio.FDWriter: failed to create aio.LinuxQueue with capacity %d: %v; falling back to serial aio.GoQueue", maxParallel, err)
+		log.Warningf("PERF: stateio.FDWriter: failed to create aio.LinuxQueue with capacity %d: %v; falling back to serial aio.GoQueue", maxParallel, err)
 		fallthrough
 	case false:
 		// Don't use parallel aio.GoQueue for writing since most filesystems
@@ -134,7 +155,7 @@ func NewFDWriter(fd int32, maxWriteBytes uint64, maxRanges, maxParallel int) *FD
 		q:             q,
 		inflight:      make([]fdWrite, maxParallel),
 		cs:            make([]aio.Completion, 0, maxParallel),
-	}
+	}, nil
 }
 
 // Close implements AsyncWriter.Close.
@@ -194,7 +215,7 @@ func (w *FDWriter) Wait(cs []Completion, minCompletions int) ([]Completion, erro
 		if err := unix.Ftruncate(int(w.fd.Load()), newSize); err != nil {
 			// This can occur if e.g. the file is FUSE-backed, and the FUSE
 			// server doesn't support file extension.
-			log.Infof("stateio.FDWriter: ftruncate(%d, %d) failed: %v", w.fd.Load(), newSize, err)
+			log.Infof("PERF: stateio.FDWriter: ftruncate(%d, %d) failed: %v; disabling file pre-extension", w.fd.Load(), newSize, err)
 			w.preextend = false
 			// Update w.fileSize assuming that all writes complete
 			// successfully, as below.

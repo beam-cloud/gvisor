@@ -46,8 +46,8 @@ const packetTruncateSize = header.IPv4MaximumHeaderSize + header.TCPHeaderMaximu
 
 // Flags.
 var (
-	inFileName  = flag.String("in", "/dev/stdin", "log file containing sniffer output to be parsed (default: stdin)")
-	outFileName = flag.String("out", "/dev/stdout", "file to write to (default: stdout)")
+	inFileName  = flag.String("in", "", "log file containing sniffer output to be parsed (default: stdin)")
+	outFileName = flag.String("out", "", "file to write to (default: stdout)")
 )
 
 // Regular expression for matching sniffer output.
@@ -64,19 +64,14 @@ func main() {
 func run() error {
 	flag.Parse()
 
-	// Open the input log file.
-	input, err := os.Open(*inFileName)
+	input, err := openInput(*inFileName)
 	if err != nil {
-		return fmt.Errorf("failed to open input file %s: %w", *inFileName, err)
+		return err
 	}
-	defer input.Close()
-
-	// Open the output pcap file.
-	output, err := os.Create(*outFileName)
+	output, err := openOutput(*outFileName)
 	if err != nil {
-		return fmt.Errorf("failed to open output file %s: %w", *outFileName, err)
+		return err
 	}
-	defer output.Close()
 
 	// Write the pcap header.
 	ep, err := sniffer.NewWithWriter(nil, output, packetTruncateSize)
@@ -98,6 +93,33 @@ func run() error {
 	}
 
 	return nil
+}
+
+// openInput opens the input file, or returns os.Stdin if path is empty, to
+// avoid relying on operating-system-specific device files like "/dev/stdin".
+func openInput(path string) (*os.File, error) {
+	if path == "" {
+		return os.Stdin, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open input file %s: %w", path, err)
+	}
+	return f, nil
+}
+
+// openOutput opens the output file for writing, or returns os.Stdout if path
+// is empty, to avoid relying on operating-system-specific device files like
+// "/dev/stdout".
+func openOutput(path string) (*os.File, error) {
+	if path == "" {
+		return os.Stdout, nil
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open output file %s: %w", path, err)
+	}
+	return f, nil
 }
 
 func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
@@ -134,7 +156,7 @@ func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
 	case "recv":
 		direction = sniffer.DirectionRecv
 	default:
-		panic(fmt.Sprintf("unknown direction %q", tokens[0]))
+		return fmt.Errorf("unknown direction %q", tokens[0])
 	}
 	tokens = tokens[1:]
 
@@ -279,7 +301,7 @@ func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
 		windowScale, err := consumeFieldUint[uint16](&tokens, "WS")
 		if err != nil {
 			// -1 is special output for "no window scaling".
-			if tokens[0] != "WS:-1" {
+			if len(tokens) == 0 || tokens[0] != "WS:-1" {
 				return fmt.Errorf("bad window scale: %w", err)
 			}
 			tokens = tokens[1:]
@@ -301,7 +323,7 @@ func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
 			return fmt.Errorf("bad SACKPermitted: %w", err)
 		}
 		// "Flags:" can be ignored, as it's used internally only.
-		if !strings.HasPrefix(tokens[0], "Flags:") {
+		if len(tokens) == 0 || !strings.HasPrefix(tokens[0], "Flags:") {
 			return fmt.Errorf("bad \"Flags:\"")
 		}
 		tokens = tokens[1:]
@@ -335,14 +357,20 @@ func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
 		}
 
 		// For now, just skip SACK blocks by looking for a "]".
-		if !strings.HasPrefix(tokens[0], "SACKBlocks:[") {
+		if len(tokens) == 0 || !strings.HasPrefix(tokens[0], "SACKBlocks:[") {
 			return fmt.Errorf("bad missing SACKBlocks field")
 		}
+		sackEnd := -1
 		for i, token := range tokens {
 			if strings.Contains(token, "]") {
-				tokens = tokens[i+1:]
+				sackEnd = i
+				break
 			}
 		}
+		if sackEnd == -1 {
+			return fmt.Errorf("unterminated SACKBlocks field")
+		}
+		tokens = tokens[sackEnd+1:]
 
 		options = header.TCPOptions{
 			TS:         timestamp,
@@ -448,8 +476,8 @@ func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
 			TOS:         0,  // Made up.
 			Protocol:    uint8(transProto),
 			Checksum:    csum,
-			SrcAddr:     tcpip.AddrFrom4(srcIP.As4()),
-			DstAddr:     tcpip.AddrFrom4(dstIP.As4()),
+			SrcAddr:     netip.AddrFrom4(srcIP.As4()),
+			DstAddr:     netip.AddrFrom4(dstIP.As4()),
 			Options:     nil,
 		})
 		ipHdr = hdr
@@ -459,8 +487,8 @@ func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
 		hdr.Encode(&header.IPv6Fields{
 			PayloadLength:     uint16(len(tcpHdr)),
 			TransportProtocol: transProto,
-			SrcAddr:           tcpip.AddrFrom16(srcIP.As16()),
-			DstAddr:           tcpip.AddrFrom16(dstIP.As16()),
+			SrcAddr:           netip.AddrFrom16(srcIP.As16()),
+			DstAddr:           netip.AddrFrom16(dstIP.As16()),
 			ExtensionHeaders:  header.IPv6ExtHdrSerializer{},
 		})
 		ipHdr = hdr

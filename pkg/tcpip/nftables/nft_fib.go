@@ -17,6 +17,7 @@ package nftables
 import (
 	"encoding/binary"
 	"fmt"
+	"net/netip"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/log"
@@ -35,7 +36,7 @@ type fib struct {
 }
 
 // fibIPv4AddrRouteType determines the route type of the given IPv4 address.
-func fibIPv4AddrRouteType(st *stack.Stack, addr tcpip.Address, nicID tcpip.NICID, rt *stack.Route) uint32 {
+func fibIPv4AddrRouteType(st *stack.Stack, addr netip.Addr, nicID tcpip.NICID, rt *stack.Route) uint32 {
 	switch {
 	case addr == header.IPv4Any || addr == header.IPv4Broadcast:
 		return uint32(linux.RTN_BROADCAST)
@@ -54,7 +55,7 @@ func fibIPv4AddrRouteType(st *stack.Stack, addr tcpip.Address, nicID tcpip.NICID
 }
 
 // fibIPv6AddrRouteType determines the route type of the given IPv6 address.
-func fibIPv6AddrRouteType(st *stack.Stack, addr tcpip.Address, nicID tcpip.NICID, rt *stack.Route) uint32 {
+func fibIPv6AddrRouteType(st *stack.Stack, addr netip.Addr, nicID tcpip.NICID, rt *stack.Route) uint32 {
 	switch {
 	case header.IsV6MulticastAddress(addr):
 		return uint32(linux.RTN_MULTICAST)
@@ -74,7 +75,7 @@ func fibIPv6AddrRouteType(st *stack.Stack, addr tcpip.Address, nicID tcpip.NICID
 // fibGetAddrRouteType determines the route type of the given address.
 // nicID represents the constraint interface ID.
 // rt is the route to 'addr' (if one was found).
-func fibGetAddrRouteType(netProto tcpip.NetworkProtocolNumber, st *stack.Stack, addr tcpip.Address, nicID tcpip.NICID, rt *stack.Route) uint32 {
+func fibGetAddrRouteType(netProto tcpip.NetworkProtocolNumber, st *stack.Stack, addr netip.Addr, nicID tcpip.NICID, rt *stack.Route) uint32 {
 	switch netProto {
 	case header.IPv4ProtocolNumber:
 		return fibIPv4AddrRouteType(st, addr, nicID, rt)
@@ -89,10 +90,9 @@ func fibGetAddrRouteType(netProto tcpip.NetworkProtocolNumber, st *stack.Stack, 
 func (op *fib) storeResult(regs *registerSet, nicID tcpip.NICID, st *stack.Stack) {
 	// Just set the boolean result if the flag is set.
 	if op.flags&linux.NFTA_FIB_F_PRESENT != 0 {
+		binary.NativeEndian.PutUint32(regs.data[op.dregIdx:], 0)
 		if nicID != 0 {
 			regs.data[op.dregIdx] = uint8(1)
-		} else {
-			regs.data[op.dregIdx] = uint8(0)
 		}
 		return
 	}
@@ -101,9 +101,11 @@ func (op *fib) storeResult(regs *registerSet, nicID tcpip.NICID, st *stack.Stack
 	case linux.NFT_FIB_RESULT_OIF:
 		binary.NativeEndian.PutUint32(regs.data[op.dregIdx:], uint32(nicID))
 	case linux.NFT_FIB_RESULT_OIFNAME:
-		name := st.FindNICNameFromID(nicID)
 		startIdx, endIdx := op.dregIdx, op.dregIdx+linux.IFNAMSIZ
-		copy(regs.data[startIdx:endIdx], name)
+		clear(regs.data[startIdx:endIdx])
+		if nicID != 0 {
+			copy(regs.data[startIdx:endIdx], st.FindNICNameFromID(nicID))
+		}
 	}
 }
 
@@ -123,7 +125,7 @@ func fibValidatePktHeader(pkt *stack.PacketBuffer) bool {
 	return true
 }
 
-func fibGetSrcDstAddr(pkt *stack.PacketBuffer) (tcpip.Address, tcpip.Address, bool) {
+func fibGetSrcDstAddr(pkt *stack.PacketBuffer) (netip.Addr, netip.Addr, bool) {
 	switch pkt.NetworkProtocolNumber {
 	case header.IPv4ProtocolNumber:
 		hdr := pkt.NetworkHeader().Slice()
@@ -134,13 +136,13 @@ func fibGetSrcDstAddr(pkt *stack.PacketBuffer) (tcpip.Address, tcpip.Address, bo
 		iph := header.IPv6(hdr)
 		return iph.SourceAddress(), iph.DestinationAddress(), true
 	}
-	return tcpip.Address{}, tcpip.Address{}, false
+	return netip.Addr{}, netip.Addr{}, false
 }
 
 // fibGetOrFindRoute returns a route from the stack. If the route is found in the
 // evalCtx, it is returned directly. Otherwise, the route is found using
 // FindRoute.
-func fibGetOrFindRoute(evalCtx opEvalCtx, srcAddr, dstAddr tcpip.Address, netProto tcpip.NetworkProtocolNumber, nicID tcpip.NICID, dAddr bool) (rt *stack.Route, release func(), err tcpip.Error) {
+func fibGetOrFindRoute(evalCtx opEvalCtx, srcAddr, dstAddr netip.Addr, netProto tcpip.NetworkProtocolNumber, nicID tcpip.NICID, dAddr bool) (rt *stack.Route, release func(), err tcpip.Error) {
 	if dAddr && evalCtx.route != nil {
 		return evalCtx.route, func() {}, nil
 	}
@@ -171,20 +173,18 @@ func (op *fib) evaluateOIF(regs *registerSet, evalCtx opEvalCtx) {
 	// this constraint, and only store the result if they match.
 	nicID := tcpip.NICID(0)
 	if op.flags&linux.NFTA_FIB_F_OIF != 0 {
-		if evalCtx.route != nil {
-			nicID = evalCtx.route.OutgoingNIC()
-		}
+		nicID = evalCtx.outNICID
 	} else if op.flags&linux.NFTA_FIB_F_IIF != 0 {
 		nicID = pkt.InputNICID
 	}
 
 	if !fibValidatePktHeader(evalCtx.pkt) {
-		regs.verdict = stack.NFVerdict{Code: VC(linux.NFT_BREAK)}
+		regs.verdict = Verdict{Code: VC(linux.NFT_BREAK)}
 		return
 	}
 	srcAddr, dstAddr, ok := fibGetSrcDstAddr(pkt)
 	if !ok {
-		regs.verdict = stack.NFVerdict{Code: VC(linux.NFT_BREAK)}
+		regs.verdict = Verdict{Code: VC(linux.NFT_BREAK)}
 		return
 	}
 
@@ -223,46 +223,37 @@ func (op *fib) evaluateOIF(regs *registerSet, evalCtx opEvalCtx) {
 		if srcAddr == header.IPv4Broadcast || header.IsV4MulticastAddress(srcAddr) ||
 			// Ref: include/linux/in.h:ipv4_is_zeronet()
 			srcAddr == header.IPv4Any {
-			srcAddr = tcpip.Address{}
+			srcAddr = netip.Addr{}
 		}
 	}
 	addr := dstAddr
 
-	// Set the default result to 0 now and only set the regs based on the
-	// the result of route lookup.
-	// Linux had a CVE-2026-53134 related to not clearing the register.
-	if op.result == linux.NFT_FIB_RESULT_OIFNAME {
-		startIdx, endIdx := op.dregIdx, op.dregIdx+linux.IFNAMSIZ
-		clear(regs.data[startIdx:endIdx])
-	} else {
-		binary.NativeEndian.PutUint32(regs.data[op.dregIdx:], uint32(0))
-	}
-
 	rt, release, err := fibGetOrFindRoute(evalCtx, srcAddr, dstAddr, netProto, nicID, dAddr)
 	defer release()
 	if err != nil {
+		op.storeResult(regs, 0, st)
 		return
 	}
 
 	addrType := fibGetAddrRouteType(netProto, st, addr, nicID, rt)
 	if addrType == linux.RTN_LOCAL {
+		op.storeResult(regs, 0, st)
 		return
 	}
 
-	// Just need to set the result to NICID if it is not 0.
-	if nicID == 0 {
+	switch nicID {
+	case 0:
 		op.storeResult(regs, rt.NICID(), st)
-		return
-	}
-	if rt.OutgoingNIC() == nicID {
+	case rt.OutgoingNIC():
 		op.storeResult(regs, nicID, st)
-		return
+	default:
+		op.storeResult(regs, 0, st)
 	}
 }
 
 // fibIPv6SkipICMP returns true if FIB should skip the route lookup.
 // Ref: net/ipv6/netfilter/nft_fib_ipv6.c:nft_fib_v6_skip_icmpv6()
-func fibIPv6SkipICMP(pkt *stack.PacketBuffer, saddr, daddr tcpip.Address) bool {
+func fibIPv6SkipICMP(pkt *stack.PacketBuffer, saddr, daddr netip.Addr) bool {
 	if pkt.TransportProtocolNumber != header.ICMPv6ProtocolNumber {
 		return false
 	}
@@ -276,13 +267,13 @@ func fibIPv6SkipICMP(pkt *stack.PacketBuffer, saddr, daddr tcpip.Address) bool {
 func (op *fib) evaluateAddrType(regs *registerSet, evalCtx opEvalCtx) {
 	pkt := evalCtx.pkt
 	if !fibValidatePktHeader(pkt) {
-		regs.verdict = stack.NFVerdict{Code: VC(linux.NFT_BREAK)}
+		regs.verdict = Verdict{Code: VC(linux.NFT_BREAK)}
 		return
 	}
 
 	srcAddr, dstAddr, ok := fibGetSrcDstAddr(pkt)
 	if !ok {
-		regs.verdict = stack.NFVerdict{Code: VC(linux.NFT_BREAK)}
+		regs.verdict = Verdict{Code: VC(linux.NFT_BREAK)}
 		return
 	}
 
@@ -299,9 +290,7 @@ func (op *fib) evaluateAddrType(regs *registerSet, evalCtx opEvalCtx) {
 	if op.flags&linux.NFTA_FIB_F_IIF != 0 {
 		nicID = pkt.InputNICID
 	} else if op.flags&linux.NFTA_FIB_F_OIF != 0 {
-		if evalCtx.route != nil {
-			nicID = evalCtx.route.OutgoingNIC()
-		}
+		nicID = evalCtx.outNICID
 	}
 
 	// Find route to determine address type.
@@ -331,11 +320,14 @@ func (op *fib) GetExprName() string {
 // Dump implements operation's Dump interface.
 func (op *fib) Dump() ([]byte, *syserr.AnnotatedError) {
 	m := &nlmsg.Message{}
-	m.PutAttr(linux.NFTA_FIB_DREG, nlmsg.PutU32(formatRegIdxForDump(op.dregIdx)))
+	m.PutAttr(linux.NFTA_FIB_DREG, formatRegIdxForDump(op.dregIdx))
 	m.PutAttr(linux.NFTA_FIB_RESULT, nlmsg.PutU32(uint32(op.result)))
 	m.PutAttr(linux.NFTA_FIB_FLAGS, nlmsg.PutU32(op.flags))
 	return m.Buffer(), nil
 }
+
+// destroy implements operation.destroy.
+func (op *fib) destroy() {}
 
 // deepCopy implements operation's deepCopy interface.
 func (op *fib) deepCopy() operation {
@@ -345,6 +337,9 @@ func (op *fib) deepCopy() operation {
 	opCopy.dregIdx = op.dregIdx
 	return opCopy
 }
+
+// updateReferences implements operation.updateReferences.
+func (op *fib) updateReferences(table *Table, sourceTable *Table, sourceOp operation) {}
 
 // checkCompatibility implements operation.checkCompatibility.
 // Ref: net/netfilter/nft_fib.c:nft_fib_validate()
@@ -433,6 +428,16 @@ func newFIB(result int, flags uint32, dreg uint8) (*fib, *syserr.AnnotatedError)
 		return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("unknown fib result: %d", result))
 	}
 
+	if flags&linux.NFTA_FIB_F_PRESENT != 0 {
+		if result != linux.NFT_FIB_RESULT_OIF {
+			return nil, syserr.NewAnnotatedError(
+				syserr.ErrInvalidArgument,
+				"fib PRESENT flag can only be used with OIF result",
+			)
+		}
+		resLen = 1 // size of uint8
+	}
+
 	dataLen := resLen
 	dregIdx, err := regNumToIdx(dreg, dataLen)
 	if err != nil {
@@ -448,18 +453,18 @@ const nftFibFlagsAll = linux.NFTA_FIB_F_SADDR | linux.NFTA_FIB_F_DADDR |
 
 // Ref: net/netfilter/nft_fib.c:nft_fib_policy
 var nftFibPolicy = []NlaPolicy{
-	{nlaType: linux.NLA_U32, validator: AttrMaskValidator[uint32](nftFibFlagsAll)},
-	{nlaType: linux.NLA_U32},
-	{nlaType: linux.NLA_U32},
+	linux.NFTA_FIB_DREG:   {nlaType: linux.NLA_BE32, validator: AttrMaxValidator[uint32](linux.NFT_REG32_15)},
+	linux.NFTA_FIB_RESULT: {nlaType: linux.NLA_U32},
+	linux.NFTA_FIB_FLAGS:  {nlaType: linux.NLA_BE32, validator: AttrMaskValidator[uint32](nftFibFlagsAll)},
 }
 
 // Ref: net/netfilter/nft_fib.c:nft_fib_init()
 func initFIB(tab *Table, exprInfo ExprInfo) (operation, *syserr.AnnotatedError) {
-	attrs, ok := NfParseWithOpts(exprInfo.ExprData, &NfParseOpts{
+	attrs, err := NfParseWithOpts(exprInfo.ExprData, &NfParseOpts{
 		Policy: nftFibPolicy,
 	})
-	if !ok {
-		return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "failed to parse fib expression data")
+	if err != nil {
+		return nil, err
 	}
 	dreg, ok := AttrNetToHost[uint32](linux.NFTA_FIB_DREG, attrs)
 	if !ok {

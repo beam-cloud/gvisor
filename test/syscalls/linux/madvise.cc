@@ -21,6 +21,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <string>
 
 #include "gmock/gmock.h"
@@ -113,6 +117,32 @@ TEST(MadviseDontneedTest, CleansPrivateFilePage) {
   ExpectAllMappingBytes(m, 5);
   ASSERT_THAT(madvise(m.ptr(), m.len(), MADV_DONTNEED), SyscallSucceeds());
   ExpectAllMappingBytes(m, 4);
+}
+
+TEST(MadviseDontneedTest, CleansPrivateFileHugePageSubrange) {
+  constexpr char kFileValue = 4;
+  constexpr char kPrivateValue = 5;
+  TempPath f = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileWith(
+      /* parent = */ GetAbsoluteTestTmpdir(),
+      /* content = */ std::string(kHugePageSize, kFileValue),
+      TempPath::kDefaultFileMode));
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(f.path(), O_RDWR));
+
+  Mapping m = ASSERT_NO_ERRNO_AND_VALUE(Mmap(nullptr, kHugePageSize,
+                                             PROT_READ | PROT_WRITE,
+                                             MAP_PRIVATE, fd.get(), 0));
+  memset(m.ptr(), kPrivateValue, m.len());
+  ExpectAllMappingBytes(m, kPrivateValue);
+
+  char* const advised = static_cast<char*>(m.ptr()) + kPageSize;
+  ASSERT_THAT(madvise(advised, kPageSize, MADV_DONTNEED), SyscallSucceeds());
+
+  auto const v = m.view();
+  for (size_t i = 0; i < v.size(); ++i) {
+    EXPECT_EQ(v[i],
+              i >= kPageSize && i < 2 * kPageSize ? kFileValue : kPrivateValue)
+        << "at offset " << i;
+  }
 }
 
 TEST(MadviseDontneedTest, DoesNotModifySharedFilePage) {
@@ -333,6 +363,27 @@ TEST(MadviseDontforkTest, DontforkAnonPrivate) {
   ExpectAllMappingBytes(mp1, 1);
   ExpectAllMappingBytes(mp2, 2);
   ExpectAllMappingBytes(mp3, 3);
+}
+
+// The grown page is not mapped in the child. The page after the hole is.
+TEST(MadviseDontforkTest, InPlaceMremap) {
+  Mapping m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  void* addr = m.ptr();
+  m.release();
+  ASSERT_THAT(munmap(reinterpret_cast<char*>(addr) + kPageSize, kPageSize),
+              SyscallSucceeds());
+  ASSERT_THAT(madvise(addr, kPageSize, MADV_DONTFORK), SyscallSucceeds());
+  void* grown = ASSERT_NO_ERRNO_AND_VALUE(
+      Mremap(addr, kPageSize, kPageSize * 2, 0, nullptr));
+  ASSERT_EQ(grown, addr);
+
+  const auto rest = [&] {
+    TEST_CHECK(!IsMapped(reinterpret_cast<uintptr_t>(addr)));
+    TEST_CHECK(!IsMapped(reinterpret_cast<uintptr_t>(addr) + kPageSize));
+    TEST_CHECK(IsMapped(reinterpret_cast<uintptr_t>(addr) + 2 * kPageSize));
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
 
 }  // namespace

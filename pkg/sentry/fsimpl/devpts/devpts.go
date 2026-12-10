@@ -35,6 +35,18 @@ import (
 // Name is the filesystem name.
 const Name = "devpts"
 
+// rootMode is the mode of the root directory. Linux fixes it and never applies
+// the mode mount option to it. See fs/devpts/inode.c:devpts_fill_super().
+const rootMode = linux.FileMode(0755)
+
+// defaultReplicaMode is the mode of a replica when the mode mount option is
+// absent. See fs/devpts/inode.c:DEVPTS_DEFAULT_MODE.
+const defaultReplicaMode = linux.FileMode(0600)
+
+// defaultPtmxMode is the mode of ptmx when the ptmxmode mount option is absent.
+// See fs/devpts/inode.c:DEVPTS_DEFAULT_PTMX_MODE.
+const defaultPtmxMode = linux.FileMode(0000)
+
 // FilesystemType implements vfs.FilesystemType.
 //
 // +stateify savable
@@ -48,11 +60,18 @@ type FilesystemType struct {
 	root *vfs.Dentry
 }
 
+// +stateify savable
 type fileSystemOpts struct {
 	mode     linux.FileMode
 	ptmxMode linux.FileMode
 	uid      auth.KUID
 	gid      auth.KGID
+
+	// setuid and setgid record whether the uid and gid mount options were
+	// given. Replicas fall back to the credentials of the process creating
+	// them when they were not. See fs/devpts/inode.c:devpts_pty_new().
+	setuid bool
+	setgid bool
 }
 
 // Name implements vfs.FilesystemType.Name.
@@ -64,10 +83,10 @@ func (*FilesystemType) Name() string {
 func (fstype *FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, source string, opts vfs.GetFilesystemOptions) (*vfs.Filesystem, *vfs.Dentry, error) {
 	mopts := vfs.GenericParseMountOptions(opts.Data)
 	fsOpts := fileSystemOpts{
-		mode:     0555,
-		ptmxMode: 0666,
-		uid:      creds.EffectiveKUID,
-		gid:      creds.EffectiveKGID,
+		mode:     defaultReplicaMode,
+		ptmxMode: defaultPtmxMode,
+		uid:      creds.FilesystemKUID,
+		gid:      creds.FilesystemKGID,
 	}
 	if modeStr, ok := mopts["mode"]; ok {
 		delete(mopts, "mode")
@@ -100,6 +119,7 @@ func (fstype *FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Vir
 			return nil, nil, linuxerr.EINVAL
 		}
 		fsOpts.uid = kuid
+		fsOpts.setuid = true
 	}
 	if gidStr, ok := mopts["gid"]; ok {
 		delete(mopts, "gid")
@@ -114,6 +134,7 @@ func (fstype *FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Vir
 			return nil, nil, linuxerr.EINVAL
 		}
 		fsOpts.gid = kgid
+		fsOpts.setgid = true
 	}
 	newinstance := false
 	if _, ok := mopts["newinstance"]; ok {
@@ -180,9 +201,13 @@ func (fstype *FilesystemType) newFilesystem(ctx context.Context, vfsObj *vfs.Vir
 
 	// Construct the root directory. This is always inode id 1.
 	root := &rootInode{
-		replicas: make(map[uint32]*replicaInode),
+		opts:      opts,
+		replicas:  make(map[uint32]*replicaInode),
+		externals: make(map[uint32]*ExternalReplica),
 	}
-	root.InodeAttrs.InitWithIDs(ctx, opts.uid, opts.gid, linux.UNNAMED_MAJOR, devMinor, 1, linux.ModeDirectory|opts.mode)
+	// Linux fixes the root mode and ownership independently of mount options.
+	// See fs/devpts/inode.c:devpts_fill_super() and fs/inode.c:inode_init_always().
+	root.InodeAttrs.InitWithIDs(ctx, creds.UserNamespace.MapToKUID(auth.RootUID), creds.UserNamespace.MapToKGID(auth.RootGID), linux.UNNAMED_MAJOR, devMinor, 1, linux.ModeDirectory|rootMode)
 	root.OrderedChildren.Init(kernfs.OrderedChildrenOptions{})
 	root.InitRefs()
 
@@ -194,7 +219,7 @@ func (fstype *FilesystemType) newFilesystem(ctx context.Context, vfsObj *vfs.Vir
 	master := &masterInode{
 		root: root,
 	}
-	master.InodeAttrs.InitWithIDs(ctx, opts.uid, opts.gid, linux.UNNAMED_MAJOR, devMinor, 2, linux.ModeCharacterDevice|opts.ptmxMode)
+	master.InodeAttrs.Init(ctx, creds, linux.UNNAMED_MAJOR, devMinor, 2, linux.ModeCharacterDevice|opts.ptmxMode)
 
 	// Add the master as a child of the root.
 	links := root.OrderedChildren.Populate(map[string]kernfs.Inode{
@@ -237,31 +262,40 @@ type rootInode struct {
 	// master is the master pty inode. Immutable.
 	master *masterInode
 
-	// mu protects the fields below.
 	mu sync.Mutex `state:"nosave"`
 
+	// opts is the mount options this filesystem was created with. Immutable.
+	opts fileSystemOpts
+
 	// replicas maps pty ids to replica inodes.
+	//
+	// +checklocks:mu
 	replicas map[uint32]*replicaInode
 
-	// nextIdx is the next pty index to use. Must be accessed atomically.
+	// externals maps pty ids to replica inodes of terminals that are not
+	// implemented by devpts. Their ids do not overlap with the ids in
+	// replicas.
+	//
+	// +checklocks:mu
+	externals map[uint32]*ExternalReplica
+
+	// nextIdx is the next pty index to use.
+	//
+	// +checklocks:mu
 	nextIdx uint32
 }
 
 var _ kernfs.Inode = (*rootInode)(nil)
 
 // allocateTerminal creates a new Terminal and installs a pts node for it.
+//
+// +checklocksexclude:i.mu
 func (i *rootInode) allocateTerminal(ctx context.Context, creds *auth.Credentials) (*Terminal, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if i.nextIdx == math.MaxUint32 {
-		return nil, linuxerr.ENOMEM
-	}
-	idx := i.nextIdx
-	i.nextIdx++
-
-	// Sanity check that replica with idx does not exist.
-	if _, ok := i.replicas[idx]; ok {
-		panic(fmt.Sprintf("pty index collision; index %d already exists", idx))
+	idx, err := i.allocateIndexLocked()
+	if err != nil {
+		return nil, err
 	}
 
 	// Create the new terminal and replica.
@@ -271,20 +305,61 @@ func (i *rootInode) allocateTerminal(ctx context.Context, creds *auth.Credential
 	}
 	t.masterKTTY = kernel.NewTTY(idx, t)
 	t.replicaKTTY = kernel.NewTTY(idx, t)
+	// Linux applies job control ioctls on the master to the replica (see
+	// drivers/tty/tty_io.c:tty_pair_get_tty()), so the controlling terminal
+	// is the replica in both cases.
+	t.masterKTTY.SetDeviceID(linux.UNIX98_PTY_REPLICA_MAJOR, idx)
+	t.replicaKTTY.SetDeviceID(linux.UNIX98_PTY_REPLICA_MAJOR, idx)
 	t.ld = newLineDiscipline(linux.DefaultReplicaTermios, t)
 	replica := &replicaInode{
 		root: i,
 		t:    t,
 	}
-	// Linux always uses pty index + 3 as the inode id. See
-	// fs/devpts/inode.c:devpts_pty_new().
-	replica.InodeAttrs.Init(ctx, creds, i.InodeAttrs.DevMajor(), i.InodeAttrs.DevMinor(), uint64(idx+3), linux.ModeCharacterDevice|0600)
+	i.initReplicaAttrs(ctx, &replica.InodeAttrs, creds, idx)
 	i.replicas[idx] = replica
 
 	return t, nil
 }
 
+// allocateIndexLocked returns an unused pty index.
+//
+// +checklocks:i.mu
+func (i *rootInode) allocateIndexLocked() (uint32, error) {
+	if i.nextIdx == math.MaxUint32 {
+		return 0, linuxerr.ENOMEM
+	}
+	idx := i.nextIdx
+	i.nextIdx++
+
+	// Sanity check that a replica with idx does not exist.
+	_, ok := i.replicas[idx]
+	_, extOK := i.externals[idx]
+	if ok || extOK {
+		panic(fmt.Sprintf("pty index collision; index %d already exists", idx))
+	}
+	return idx, nil
+}
+
+// initReplicaAttrs initializes the attributes of the replica inode with index
+// idx.
+func (i *rootInode) initReplicaAttrs(ctx context.Context, attrs *kernfs.InodeAttrs, creds *auth.Credentials, idx uint32) {
+	// The uid and gid options name the owner of a replica. Without them it is
+	// owned by whoever created it. See fs/devpts/inode.c:devpts_pty_new().
+	uid, gid := creds.FilesystemKUID, creds.FilesystemKGID
+	if i.opts.setuid {
+		uid = i.opts.uid
+	}
+	if i.opts.setgid {
+		gid = i.opts.gid
+	}
+	// Linux always uses pty index + 3 as the inode id. See
+	// fs/devpts/inode.c:devpts_pty_new().
+	attrs.InitWithIDs(ctx, uid, gid, i.InodeAttrs.DevMajor(), i.InodeAttrs.DevMinor(), uint64(idx+3), linux.ModeCharacterDevice|i.opts.mode)
+}
+
 // masterClose is called when the master end of t is closed.
+//
+// +checklocksexclude:i.mu
 func (i *rootInode) masterClose(ctx context.Context, t *Terminal) {
 	// When the master is closed, hang up the slave (replica) side.
 	// This corresponds to Linux's pty_close() calling tty_vhangup(tty->link).
@@ -318,6 +393,8 @@ func (i *rootInode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.D
 }
 
 // Lookup implements kernfs.Inode.Lookup.
+//
+// +checklocksexclude:i.mu
 func (i *rootInode) Lookup(ctx context.Context, name string) (kernfs.Inode, error) {
 	// Check if a static entry was looked up.
 	if d, err := i.OrderedChildren.Lookup(ctx, name); err == nil {
@@ -334,21 +411,36 @@ func (i *rootInode) Lookup(ctx context.Context, name string) (kernfs.Inode, erro
 	if ri, ok := i.replicas[uint32(idx)]; ok {
 		ri.IncRef() // This ref is passed to the dentry upon creation via Init.
 		return ri, nil
-
+	}
+	if er, ok := i.externals[uint32(idx)]; ok {
+		er.IncRef() // This ref is passed to the dentry upon creation via Init.
+		return er, nil
 	}
 	return nil, linuxerr.ENOENT
 }
 
 // IterDirents implements kernfs.Inode.IterDirents.
+//
+// cb runs with i.mu held and must not call methods that acquire the same mutex.
+// checklocks cannot convey this receiver's lock through the callback interface.
+//
+// +checklocksexclude:i.mu
 func (i *rootInode) IterDirents(ctx context.Context, mnt *vfs.Mount, cb vfs.IterDirentsCallback, offset, relOffset int64) (int64, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	i.InodeAttrs.TouchAtime(ctx, mnt)
-	if relOffset >= int64(len(i.replicas)) {
+	if relOffset >= int64(len(i.replicas)+len(i.externals)) {
 		return offset, nil
 	}
-	ids := make([]int, 0, len(i.replicas))
-	for id := range i.replicas {
+	inos := make(map[uint32]uint64, len(i.replicas)+len(i.externals))
+	for id, ri := range i.replicas {
+		inos[id] = ri.InodeAttrs.Ino()
+	}
+	for id, er := range i.externals {
+		inos[id] = er.InodeAttrs.Ino()
+	}
+	ids := make([]int, 0, len(inos))
+	for id := range inos {
 		ids = append(ids, int(id))
 	}
 	sort.Ints(ids)
@@ -356,7 +448,7 @@ func (i *rootInode) IterDirents(ctx context.Context, mnt *vfs.Mount, cb vfs.Iter
 		dirent := vfs.Dirent{
 			Name:    strconv.FormatUint(uint64(id), 10),
 			Type:    linux.DT_CHR,
-			Ino:     i.replicas[uint32(id)].InodeAttrs.Ino(),
+			Ino:     inos[uint32(id)],
 			NextOff: offset + 1,
 		}
 		if err := cb.Handle(dirent); err != nil {

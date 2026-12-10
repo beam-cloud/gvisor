@@ -15,9 +15,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
-#include <string.h>
+#include <sched.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cstdint>
@@ -104,10 +107,9 @@ TEST(LinkTest, HardlinkChangeMode) {
   EXPECT_THAT(lstat(newname.c_str(), &stat1), SyscallSucceeds());
   EXPECT_THAT(lstat(oldfile.path().c_str(), &stat2), SyscallSucceeds());
 
-  // Expect inode numbers to be preserved, even with save/restore enabled in
-  // this test. Since file_fd is open, the gofer filesystem should preserve the
-  // inode number across save/restore. Do not use IsSameFile() here because it
-  // disables save/reftore feature.
+  // Expect both names to report the same device and inode numbers, even with
+  // save/restore enabled in this test, since they refer to the same host file.
+  // Do not use IsSameFile() here because it disables save/restore.
 
   EXPECT_EQ(stat1.st_dev, stat2.st_dev);
   EXPECT_EQ(stat1.st_ino, stat2.st_ino);
@@ -442,6 +444,13 @@ TEST(LinkTest, LinkAtWithEmptyPathNeedsNoCapForSameCreds) {
 }
 
 TEST(LinkTest, LinkAtWithEmptyPathNeedsCapDacReadSearch) {
+  // The Linux commit 42bd2af5950456d described above appears only in 6.10.
+  if (!IsRunningOnGvisor()) {
+    KernelVersion version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
+    if (version.major < 6 || (version.major == 6 && version.minor < 10)) {
+      GTEST_SKIP() << "Kernel version is too old";
+    }
+  }
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_DAC_READ_SEARCH)));
 
   auto old_file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
@@ -552,6 +561,39 @@ TEST(LinkTest, LinkAtWithEmptyPathNeedsNoCapForAtFcwd) {
         TEST_CHECK_SUCCESS(res);
       }),
       IsPosixErrorOkAndHolds(0));
+}
+
+TEST(LinkTest, ExistingNewnameIsEexistBeforeProtectedHardlinkEperm) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn("/tmp"));
+  ASSERT_THAT(chmod(dir.path().c_str(), 0777), SyscallSucceeds());
+  const TempPath src =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(dir.path()));
+  ASSERT_THAT(chmod(src.path().c_str(), 0644), SyscallSucceeds());
+  const TempPath existing =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(dir.path()));
+  const std::string fresh = JoinPath(dir.path(), "fresh");
+  constexpr uid_t kNobody = 65534;
+  struct statfs sfs;
+  ASSERT_THAT(statfs(dir.path().c_str(), &sfs), SyscallSucceeds());
+  constexpr int64_t kFuseSuperMagic = 0x65735546;
+  SKIP_IF(static_cast<int64_t>(sfs.f_type) == kFuseSuperMagic);
+
+  const auto rest = [&] {
+    if (syscall(SYS_setresuid, kNobody, kNobody, kNobody) != 0) {
+      _exit(2);
+    }
+    if (link(src.path().c_str(), fresh.c_str()) == 0 || errno != EPERM) {
+      _exit(3);
+    }
+    TEST_CHECK(link(src.path().c_str(), existing.path().c_str()) < 0 &&
+               errno == EEXIST);
+  };
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess(rest));
+  SKIP_IF(WIFEXITED(status) &&
+          (WEXITSTATUS(status) == 2 || WEXITSTATUS(status) == 3));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << "exit status " << status;
 }
 
 }  // namespace

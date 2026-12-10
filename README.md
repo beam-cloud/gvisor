@@ -1,9 +1,9 @@
 ![gVisor](g3doc/logo.png)
 
 [![Build status](https://badge.buildkite.com/3b159f20b9830461a71112566c4171c0bdfd2f980a8e4c0ae6.svg?branch=master)](https://buildkite.com/gvisor/pipeline)
-[![Issue reviver](https://github.com/google/gvisor/actions/workflows/issue_reviver.yml/badge.svg)](https://github.com/google/gvisor/actions/workflows/issue_reviver.yml)
-[![CodeQL](https://github.com/google/gvisor/actions/workflows/codeql.yml/badge.svg)](https://github.com/google/gvisor/actions/workflows/codeql.yml)
-[![gVisor chat](https://badges.gitter.im/gvisor/community.png)](https://gitter.im/gvisor/community)
+[![Issue reviver](https://github.com/gvisor/gvisor/actions/workflows/issue_reviver.yml/badge.svg)](https://github.com/gvisor/gvisor/actions/workflows/issue_reviver.yml)
+[![CodeQL](https://github.com/gvisor/gvisor/actions/workflows/codeql.yml/badge.svg)](https://github.com/gvisor/gvisor/actions/workflows/codeql.yml)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17098/badge)](https://www.bestpractices.dev/projects/17098)
 [![code search](https://img.shields.io/badge/code-search-blue)](https://cs.opensource.google/gvisor/gvisor)
 
 ## What is gVisor?
@@ -68,17 +68,18 @@ dependencies are wrapped in a build container. It is possible to use
 
 Make sure the following dependencies are installed:
 
-*   Linux 4.14.77+ ([older linux][old-linux])
+*   Linux 5.6+
 *   [Docker version 17.09.0 or greater][docker]
 
 ### Building
 
-Build and install the `runsc` binary:
+Build a release tarball containing `runsc`, the `containerd-shim-runsc-v1`
+containerd shim, and a few sidecar binaries that `runsc` expects to find in a
+`gvisor-bin/` directory next to itself, then extract it to `/usr/local/bin`:
 
 ```sh
-mkdir -p bin
-make copy TARGETS=runsc DESTINATION=bin/
-sudo cp ./bin/runsc /usr/local/bin
+make release-tarball DESTINATION=bin/
+sudo tar -C /usr/local/bin -xf bin/gvisor.tar.bz2
 ```
 
 To build specific libraries or binaries, you can specify the target:
@@ -100,7 +101,7 @@ to get started:
 After setting up dependencies, using Bazel is similar to the Makefile:
 
 ```sh
-bazel build //runsc:runsc
+bazel build -c opt //debian:gvisor-release-tar-bz2
 ```
 
 ### Testing
@@ -123,63 +124,82 @@ bazel test //runsc:version_test
 
 ### Mac OS
 
-Some packages support running tests directly on macOS. At the time of this
-writing, gVisor requires bazel 8, which you can install via homebrew:
+Some packages support running tests directly on macOS. Install Bazelisk with
+Homebrew to select the version pinned by the repository:
 
 ```sh
-brew install bazel@8
+brew install bazelisk
 
 # You can then run the tests, e.g.:
-$(brew --prefix bazel@8)/bin/bazel test --macos_sdk_version=$(xcrun --show-sdk-version) -- //tools/nogo/... //tools/check{aligned,const,escape,linkname,locks,unsafe}/...
+bazelisk test --macos_sdk_version=$(xcrun --show-sdk-version) -- //tools/nogo/... //tools/check{aligned,const,escape,linkname,locks,unsafe}/...
 ```
 
 ### Using `go get`
 
 This project uses [bazel][bazel] to build and manage dependencies. A synthetic
 `go` branch is maintained that is compatible with standard `go` tooling for
-convenience.
+convenience. This is useful for external packages and libraries that depend on
+gVisor subpackages (e.g. userspace networking via Netstack) to import gVisor Go
+code into their Go projects.
 
-For example, to build and install `runsc` directly from this branch:
-
-```sh
-echo "module runsc" > go.mod
-GO111MODULE=on go get gvisor.dev/gvisor/runsc@go
-CGO_ENABLED=0 GO111MODULE=on sudo -E go build -o /usr/local/bin/runsc gvisor.dev/gvisor/runsc
-```
-
-Subsequently, you can build and install the shim binary for `containerd`:
+Select this branch explicitly with the `go` branch query. `@latest` resolves
+`master`, which requires Bazel and is not compatible with standard Go tooling:
 
 ```sh
-GO111MODULE=on sudo -E go build -o /usr/local/bin/containerd-shim-runsc-v1 gvisor.dev/gvisor/shim
+go get gvisor.dev/gvisor/pkg/tcpip/transport/tcp@go
 ```
 
-Note that this branch is supported in a best effort capacity, and direct
-development on this branch is not supported. Development should occur on the
-`master` branch, which is then reflected into the `go` branch.
+**NOTE**: **`runsc` builds from this branch are not supported**. gVisor and
+`runsc` require several binaries (some of which are not even written in Go) in
+order to function. The `go` branch is supported in a best effort capacity, and
+direct development on this branch is not supported. Development should occur on
+the `master` branch, which is then reflected into the `go` branch.
 
 ## Community & Governance
 
-See [GOVERNANCE.md](GOVERNANCE.md) for project governance information.
+See [GOVERNANCE.md](GOVERNANCE.md) for project governance information. gVisor
+follows the CNCF Code of Conduct. See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+
+See [ADOPTERS.md](ADOPTERS.md) for a list of known production users and
+adopters.
+
+Join us on the [CNCF Slack][cncf-slack] workspace: use [#gvisor][slack-gvisor]
+for questions and discussion, and [#gvisor-dev][slack-gvisor-dev] for
+development and contribution. Before you can join the channels, you must be a
+member of the CNCF Slack workspace:
+
+1.  Get an invitation from the self-service page at
+    [slack.cncf.io][cncf-slack-invite].
+2.  Accept the invitation that you get in your email.
+3.  Join the [#gvisor][slack-gvisor] and [#gvisor-dev][slack-gvisor-dev]
+    channels.
 
 The [gvisor-users mailing list][gvisor-users-list] and
-[gvisor-dev mailing list][gvisor-dev-list] are good starting points for
+[gvisor-dev mailing list][gvisor-dev-list] are also good starting points for
 questions and discussion.
 
 ## Security Policy
 
 See [SECURITY.md](SECURITY.md).
 
+## Releases
+
+See [Releases](g3doc/release.md).
+
 ## Contributing
 
 See [Contributing.md](CONTRIBUTING.md).
 
 [bazel]: https://bazel.build
+[cncf-slack]: https://cloud-native.slack.com
+[cncf-slack-invite]: https://slack.cncf.io/
 [docker]: https://www.docker.com
 [gvisor-users-list]: https://groups.google.com/forum/#!forum/gvisor-users
 [gvisor-dev]: https://gvisor.dev
 [gvisor-dev-list]: https://groups.google.com/forum/#!forum/gvisor-dev
 [linux]: https://en.wikipedia.org/wiki/Linux_kernel_interfaces
 [oci]: https://www.opencontainers.org
-[old-linux]: https://gvisor.dev/docs/user_guide/networking/#gso
 [sandbox]: https://en.wikipedia.org/wiki/Sandbox_(computer_security)
+[slack-gvisor]: https://cloud-native.slack.com/archives/C0CCKLKSN31
+[slack-gvisor-dev]: https://cloud-native.slack.com/archives/C0CCZ4S4V62
 [bazelisk]: https://github.com/bazelbuild/bazelisk

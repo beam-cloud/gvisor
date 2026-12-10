@@ -95,16 +95,18 @@ func runNode(b *testing.B, hey *tools.Hey) {
 	// Start-up the Node server.
 	nodeApp := serverMachine.GetContainer(ctx, b)
 	if err := nodeApp.Spawn(ctx, dockerutil.RunOpts{
-		Image:   "benchmarks/node",
-		WorkDir: "/usr/src/app",
-		Links:   []string{redis.MakeLink("redis")},
+		Image:      "benchmarks/node",
+		WorkDir:    "/usr/src/app",
+		Links:      []string{redis.MakeLink("redis")},
+		CpusetCpus: harness.ServerCPUSet(),
 	}, "node", "index.js", redisIP.String()); err != nil {
 		b.Fatalf("failed to spawn node instance: %v", err)
 	}
 	defer nodeApp.CleanUp(ctx)
 
-	// Wait until the Client sees the server as up.
-	harness.WaitUntilContainerServing(ctx, clientMachine, nodeApp, port)
+	if err := harness.WaitUntilContainerServing(ctx, clientMachine, nodeApp, port); err != nil {
+		b.Fatalf("waiting for Node on port %d: %v", port, err)
+	}
 
 	heyCmd := hey.MakeCmd("node", port)
 
@@ -112,8 +114,9 @@ func runNode(b *testing.B, hey *tools.Hey) {
 	b.ResetTimer()
 	client := clientMachine.GetNativeContainer(ctx, b)
 	out, err := client.Run(ctx, dockerutil.RunOpts{
-		Image: "benchmarks/hey",
-		Links: []string{nodeApp.MakeLink("node")},
+		Image:      "benchmarks/hey",
+		Links:      []string{nodeApp.MakeLink("node")},
+		CpusetCpus: harness.ClientCPUSet(),
 	}, heyCmd...)
 	if err != nil {
 		b.Fatalf("hey container failed: %v logs: %s", err, out)

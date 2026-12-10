@@ -14,19 +14,18 @@ go_test(
     data = [
         "latin10k.txt",
         "mysql.sql",
-        # runsc is needed to invalidate the bazel cache in case of any code changes.
-        "//runsc",
+        # Needed to invalidate the bazel cache in case of any code changes.
+        "//:release",
     ],
-    library = ":image",
-    tags = [
-        # Requires docker and runsc to be configured before the test runs.
-        "manual",
-        "local",
-    ],
+    embed = [":image"],
+    # Requires docker and runsc to be configured before the test runs.
+    local = True,
+    tags = ["manual"],
     visibility = ["//:sandbox"],
     deps = [
         "//pkg/test/dockerutil",
         "//pkg/test/testutil",
+        "//test/moby/mobyutil",
         "@com_github_cenkalti_backoff//:go_default_library",
         "@in_gopkg_yaml_v3//:go_default_library",
     ],

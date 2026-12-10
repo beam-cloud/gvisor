@@ -14,24 +14,33 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/capability.h>
+#include <linux/limits.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <string>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "test/util/capability_util.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
+#include "test/util/linux_capability_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
+#include "test/util/thread_util.h"
 
 using ::testing::AnyOf;
-using ::testing::Matches;
+using ::testing::Eq;
 
 namespace gvisor {
 namespace testing {
@@ -503,7 +512,17 @@ TEST(Renameat2Test, NoReplaceDot) {
       SyscallFailsWithErrno(AnyOf(ENOSYS, EINVAL, EEXIST)));
 }
 
+// gVisor only supports RENAME_EXCHANGE when running under runsc, and its FUSE
+// implementation does not support it at all.
+bool RenameExchangeSupported() {
+  if (IsRunningOnGvisor() && !IsRunningOnRunsc()) {
+    return false;
+  }
+  return absl::NullSafeStringView(getenv("GVISOR_FUSE_TEST")) != "TRUE";
+}
+
 TEST(Renameat2Test, ExchangeDirectories) {
+  SKIP_IF(!RenameExchangeSupported());
   absl::string_view c1 = "xyz";
   absl::string_view c2 = "abc";
   const auto d1 =
@@ -514,45 +533,32 @@ TEST(Renameat2Test, ExchangeDirectories) {
       TempPath::CreateFileWith(d1.path(), c1, TempPath::kDefaultFileMode));
   auto f2 = ASSERT_NO_ERRNO_AND_VALUE(
       TempPath::CreateFileWith(d2.path(), c2, TempPath::kDefaultFileMode));
-  // renameat2 returns EINVAL if the flag is unsupported.
-  auto rename_result = renameat2(AT_FDCWD, d1.path().c_str(), AT_FDCWD,
-                                 d2.path().c_str(), RENAME_EXCHANGE);
-  EXPECT_THAT(rename_result,
-              AnyOf(SyscallFailsWithErrno(EINVAL), SyscallSucceeds()));
+  ASSERT_THAT(renameat2(AT_FDCWD, d1.path().c_str(), AT_FDCWD,
+                        d2.path().c_str(), RENAME_EXCHANGE),
+              SyscallSucceeds());
 
-  if (Matches(SyscallSucceeds())(rename_result)) {
-    EXPECT_THAT(Exists(JoinPath(d1.path(), Basename(f2.path()))),
-                IsPosixErrorOkAndHolds(true));
-    EXPECT_THAT(Exists(JoinPath(d1.path(), Basename(f1.path()))),
-                IsPosixErrorOkAndHolds(false));
-    EXPECT_THAT(Exists(JoinPath(d2.path(), Basename(f1.path()))),
-                IsPosixErrorOkAndHolds(true));
-    EXPECT_THAT(Exists(JoinPath(d2.path(), Basename(f2.path()))),
-                IsPosixErrorOkAndHolds(false));
-  } else {
-    EXPECT_THAT(Exists(JoinPath(d1.path(), Basename(f2.path()))),
-                IsPosixErrorOkAndHolds(false));
-    EXPECT_THAT(Exists(JoinPath(d1.path(), Basename(f1.path()))),
-                IsPosixErrorOkAndHolds(true));
-    EXPECT_THAT(Exists(JoinPath(d2.path(), Basename(f1.path()))),
-                IsPosixErrorOkAndHolds(false));
-    EXPECT_THAT(Exists(JoinPath(d2.path(), Basename(f2.path()))),
-                IsPosixErrorOkAndHolds(true));
-  }
+  EXPECT_THAT(Exists(JoinPath(d1.path(), Basename(f2.path()))),
+              IsPosixErrorOkAndHolds(true));
+  EXPECT_THAT(Exists(JoinPath(d1.path(), Basename(f1.path()))),
+              IsPosixErrorOkAndHolds(false));
+  EXPECT_THAT(Exists(JoinPath(d2.path(), Basename(f1.path()))),
+              IsPosixErrorOkAndHolds(true));
+  EXPECT_THAT(Exists(JoinPath(d2.path(), Basename(f2.path()))),
+              IsPosixErrorOkAndHolds(false));
 }
 
 TEST(Renameat2Test, PathDoesNotExist) {
+  SKIP_IF(!RenameExchangeSupported());
   const auto d1 =
       ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(GetAbsoluteTestTmpdir()));
   // d2 doesn't exist.
   const auto d2 = NewTempAbsPathInDir(GetAbsoluteTestTmpdir());
   EXPECT_THAT(renameat2(AT_FDCWD, d1.path().c_str(), AT_FDCWD, d2.c_str(),
                         RENAME_EXCHANGE),
-              SyscallFailsWithErrno(AnyOf(ENOSYS, EINVAL, ENOENT)));
-  // renameat2 returns EINVAL if the flag is unsupported.
+              SyscallFailsWithErrno(ENOENT));
   EXPECT_THAT(renameat2(AT_FDCWD, d2.c_str(), AT_FDCWD, d1.path().c_str(),
                         RENAME_EXCHANGE),
-              SyscallFailsWithErrno(AnyOf(EINVAL, ENOENT)));
+              SyscallFailsWithErrno(ENOENT));
 }
 
 TEST(Renameat2Test, InvalidFlags) {
@@ -567,6 +573,7 @@ TEST(Renameat2Test, InvalidFlags) {
 }
 
 TEST(Renameat2Test, ExchangeFiles) {
+  SKIP_IF(!RenameExchangeSupported());
   absl::string_view c1 = "xyz";
   absl::string_view c2 = "abc";
   const auto p1 =
@@ -577,19 +584,206 @@ TEST(Renameat2Test, ExchangeFiles) {
       TempPath::CreateFileWith(p1.path(), c1, TempPath::kDefaultFileMode));
   const auto f2 = ASSERT_NO_ERRNO_AND_VALUE(
       TempPath::CreateFileWith(p2.path(), c2, TempPath::kDefaultFileMode));
-  auto rename_result = renameat2(AT_FDCWD, f1.path().c_str(), AT_FDCWD,
-                                 f2.path().c_str(), RENAME_EXCHANGE);
-  // renameat2 returns EINVAL if the flag is unsupported.
-  EXPECT_THAT(rename_result,
-              AnyOf(SyscallFailsWithErrno(EINVAL), SyscallSucceeds()));
+  ASSERT_THAT(renameat2(AT_FDCWD, f1.path().c_str(), AT_FDCWD,
+                        f2.path().c_str(), RENAME_EXCHANGE),
+              SyscallSucceeds());
 
-  if (Matches(SyscallSucceeds())(rename_result)) {
-    EXPECT_THAT(GetContents(f2.path()), IsPosixErrorOkAndHolds(c1));
-    EXPECT_THAT(GetContents(f1.path()), IsPosixErrorOkAndHolds(c2));
-  } else {
-    EXPECT_THAT(GetContents(f1.path()), IsPosixErrorOkAndHolds(c1));
-    EXPECT_THAT(GetContents(f2.path()), IsPosixErrorOkAndHolds(c2));
+  EXPECT_THAT(GetContents(f2.path()), IsPosixErrorOkAndHolds(c1));
+  EXPECT_THAT(GetContents(f1.path()), IsPosixErrorOkAndHolds(c2));
+}
+
+TEST(Renameat2Test, ExchangeFilesSameParent) {
+  SKIP_IF(!RenameExchangeSupported());
+  absl::string_view c1 = "xyz";
+  absl::string_view c2 = "abc";
+  const auto parent =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(GetAbsoluteTestTmpdir()));
+  const auto f1 = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileWith(parent.path(), c1, TempPath::kDefaultFileMode));
+  const auto f2 = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileWith(parent.path(), c2, TempPath::kDefaultFileMode));
+  ASSERT_THAT(renameat2(AT_FDCWD, f1.path().c_str(), AT_FDCWD,
+                        f2.path().c_str(), RENAME_EXCHANGE),
+              SyscallSucceeds());
+
+  EXPECT_THAT(GetContents(f2.path()), IsPosixErrorOkAndHolds(c1));
+  EXPECT_THAT(GetContents(f1.path()), IsPosixErrorOkAndHolds(c2));
+}
+
+TEST(Renameat2Test, ExchangeFileAndDirectory) {
+  SKIP_IF(!RenameExchangeSupported());
+  absl::string_view c = "xyz";
+  const auto p1 =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(GetAbsoluteTestTmpdir()));
+  const auto p2 =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(GetAbsoluteTestTmpdir()));
+  const auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(p1.path()));
+  // The exchanged directory need not be empty.
+  const auto dir_child =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(dir.path()));
+  const auto file = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileWith(p2.path(), c, TempPath::kDefaultFileMode));
+  ASSERT_THAT(renameat2(AT_FDCWD, dir.path().c_str(), AT_FDCWD,
+                        file.path().c_str(), RENAME_EXCHANGE),
+              SyscallSucceeds());
+
+  const struct stat dir_st = ASSERT_NO_ERRNO_AND_VALUE(Stat(dir.path()));
+  EXPECT_TRUE(S_ISREG(dir_st.st_mode));
+  const struct stat file_st = ASSERT_NO_ERRNO_AND_VALUE(Stat(file.path()));
+  EXPECT_TRUE(S_ISDIR(file_st.st_mode));
+  EXPECT_THAT(GetContents(dir.path()), IsPosixErrorOkAndHolds(c));
+  EXPECT_THAT(Exists(JoinPath(file.path(), Basename(dir_child.path()))),
+              IsPosixErrorOkAndHolds(true));
+}
+
+TEST(Renameat2Test, ExchangeWithAncestorDirectory) {
+  SKIP_IF(!RenameExchangeSupported());
+  const auto ancestor =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(GetAbsoluteTestTmpdir()));
+  const auto descendant =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(ancestor.path()));
+  const auto deep_descendant =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(descendant.path()));
+  EXPECT_THAT(renameat2(AT_FDCWD, ancestor.path().c_str(), AT_FDCWD,
+                        descendant.path().c_str(), RENAME_EXCHANGE),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(renameat2(AT_FDCWD, descendant.path().c_str(), AT_FDCWD,
+                        ancestor.path().c_str(), RENAME_EXCHANGE),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(renameat2(AT_FDCWD, ancestor.path().c_str(), AT_FDCWD,
+                        deep_descendant.path().c_str(), RENAME_EXCHANGE),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(renameat2(AT_FDCWD, deep_descendant.path().c_str(), AT_FDCWD,
+                        ancestor.path().c_str(), RENAME_EXCHANGE),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+// getcwd() must return either the old or the new path of a working directory
+// that is concurrently exchanged with another directory.
+TEST(Renameat2Test, ExchangeConcurrentWithGetcwd) {
+  SKIP_IF(!RenameExchangeSupported());
+  const DisableSave ds;  // Too many syscalls.
+
+  const auto parent =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(GetAbsoluteTestTmpdir()));
+  // The names have different lengths, so a getcwd() that observes an
+  // inconsistent name also returns a path with an unexpected length.
+  const std::string short_path = JoinPath(parent.path(), "a");
+  const std::string long_path =
+      JoinPath(parent.path(), std::string(NAME_MAX, 'b'));
+  ASSERT_THAT(mkdir(short_path.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(long_path.c_str(), 0755), SyscallSucceeds());
+
+  const std::string old_cwd = ASSERT_NO_ERRNO_AND_VALUE(GetCWD());
+  ASSERT_THAT(chdir(short_path.c_str()), SyscallSucceeds());
+  const auto restore_cwd =
+      Cleanup([&] { EXPECT_THAT(chdir(old_cwd.c_str()), SyscallSucceeds()); });
+
+  // getcwd() returns a canonical path, which can differ from short_path if the
+  // test temporary directory path contains symbolic links.
+  const std::string want_short = ASSERT_NO_ERRNO_AND_VALUE(GetCWD());
+  const std::string want_long =
+      JoinPath(Dirname(want_short), Basename(long_path));
+
+  constexpr absl::Duration kRuntime = absl::Seconds(3);
+  ScopedThread exchanger([&] {
+    for (auto start = absl::Now(); absl::Now() - start < kRuntime;) {
+      ASSERT_THAT(renameat2(AT_FDCWD, short_path.c_str(), AT_FDCWD,
+                            long_path.c_str(), RENAME_EXCHANGE),
+                  SyscallSucceeds());
+    }
+  });
+  for (auto start = absl::Now(); absl::Now() - start < kRuntime;) {
+    const std::string cwd = ASSERT_NO_ERRNO_AND_VALUE(GetCWD());
+    ASSERT_THAT(cwd, AnyOf(Eq(want_short), Eq(want_long)));
   }
+}
+
+TEST(Renameat2Test, IntoUnsearchableDirectoryRevealsNoNames) {
+  AutoCapability cap1(CAP_DAC_OVERRIDE, false);
+  AutoCapability cap2(CAP_DAC_READ_SEARCH, false);
+
+  const TempPath src = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileIn(GetAbsoluteTestTmpdir()));
+  const TempPath dir =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(GetAbsoluteTestTmpdir()));
+  const TempPath file =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(dir.path()));
+  const TempPath subdir =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(dir.path()));
+  ASSERT_THAT(chmod(dir.path().c_str(), 0), SyscallSucceeds());
+  auto restore = Cleanup(
+      [&] { EXPECT_THAT(chmod(dir.path().c_str(), 0755), SyscallSucceeds()); });
+
+  const std::string missing = JoinPath(dir.path(), "missing");
+  for (const std::string& dst : {file.path(), subdir.path(), missing}) {
+    EXPECT_THAT(renameat2(AT_FDCWD, src.path().c_str(), AT_FDCWD, dst.c_str(),
+                          RENAME_NOREPLACE),
+                SyscallFailsWithErrno(AnyOf(Eq(EACCES), Eq(EINVAL))))
+        << dst;
+  }
+  SKIP_IF(!RenameExchangeSupported());
+  for (const std::string& dst :
+       {file.path(), subdir.path(), missing, file.path() + "/",
+        subdir.path() + "/", missing + "/"}) {
+    EXPECT_THAT(renameat2(AT_FDCWD, src.path().c_str(), AT_FDCWD, dst.c_str(),
+                          RENAME_EXCHANGE),
+                SyscallFailsWithErrno(EACCES))
+        << dst;
+  }
+  for (const std::string& dst : {file.path(), subdir.path(), missing}) {
+    EXPECT_THAT(rename(src.path().c_str(), dst.c_str()),
+                SyscallFailsWithErrno(EACCES))
+        << dst;
+  }
+}
+
+#ifndef RENAME_WHITEOUT
+#define RENAME_WHITEOUT (1 << 2)
+#endif
+
+TEST(Renameat2Test, MissingNameIntoUnsearchableDirectoryIsEacces) {
+  AutoCapability cap1(CAP_DAC_OVERRIDE, false);
+  AutoCapability cap2(CAP_DAC_READ_SEARCH, false);
+
+  const TempPath dir =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(GetAbsoluteTestTmpdir()));
+  ASSERT_THAT(chmod(dir.path().c_str(), 0), SyscallSucceeds());
+  auto restore = Cleanup(
+      [&] { EXPECT_THAT(chmod(dir.path().c_str(), 0755), SyscallSucceeds()); });
+
+  const std::string missing = JoinPath(GetAbsoluteTestTmpdir(), "missing");
+  EXPECT_THAT(rename(missing.c_str(), JoinPath(dir.path(), "x").c_str()),
+              SyscallFailsWithErrno(EACCES));
+}
+
+TEST(Renameat2Test, ExchangeWithWhiteoutIsEinvalBeforeLookups) {
+  const TempPath src = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileIn(GetAbsoluteTestTmpdir()));
+  const std::string missing = JoinPath(GetAbsoluteTestTmpdir(), "missing");
+  EXPECT_THAT(renameat2(AT_FDCWD, src.path().c_str(), AT_FDCWD, missing.c_str(),
+                        RENAME_EXCHANGE | RENAME_WHITEOUT),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+TEST(Renameat2Test, ExchangeWithOwnAncestorIsEinvalBeforePermissionChecks) {
+  AutoCapability cap1(CAP_DAC_OVERRIDE, false);
+  AutoCapability cap2(CAP_DAC_READ_SEARCH, false);
+
+  const TempPath dir =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(GetAbsoluteTestTmpdir()));
+  const TempPath sub =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(dir.path()));
+  const TempPath file =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(sub.path()));
+  SKIP_IF(!RenameExchangeSupported());
+  ASSERT_THAT(chmod(dir.path().c_str(), 0555), SyscallSucceeds());
+  auto restore = Cleanup(
+      [&] { EXPECT_THAT(chmod(dir.path().c_str(), 0755), SyscallSucceeds()); });
+
+  EXPECT_THAT(renameat2(AT_FDCWD, file.path().c_str(), AT_FDCWD,
+                        sub.path().c_str(), RENAME_EXCHANGE),
+              SyscallFailsWithErrno(EINVAL));
 }
 
 }  // namespace

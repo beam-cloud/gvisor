@@ -16,18 +16,30 @@ package bwrap
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
+
+// newRunRootDir returns a runtime root directory, deleted at test cleanup.
+func newRunRootDir(t *testing.T) string {
+	t.Helper()
+	runRootDir := t.TempDir()
+	t.Cleanup(func() { specutils.UnmountNullNetNS(runRootDir) })
+	return runRootDir
+}
 
 func TestEnvVars(t *testing.T) {
 	if err := testutil.ConfigureExePath(); err != nil {
@@ -36,8 +48,6 @@ func TestEnvVars(t *testing.T) {
 
 	stop := testutil.StartReaper()
 	defer stop()
-
-	rootDir := t.TempDir()
 
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -102,10 +112,7 @@ func TestEnvVars(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			runRootDir := filepath.Join(rootDir, tc.name)
-			if err := os.MkdirAll(runRootDir, 0755); err != nil {
-				t.Fatalf("creating root dir: %v", err)
-			}
+			runRootDir := newRunRootDir(t)
 
 			args := append([]string{
 				"--root", runRootDir,
@@ -118,7 +125,7 @@ func TestEnvVars(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout = &stdout
 			cmd.Stderr = &stderr
-			if err := cmd.Run(); err != nil {
+			if err := testutil.RunCmd(cmd); err != nil {
 				t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
 			}
 
@@ -135,6 +142,42 @@ func TestEnvVars(t *testing.T) {
 	}
 }
 
+func TestBind(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat("/mnt"); err != nil || !info.IsDir() {
+		t.Fatalf("bind destination /mnt is not a directory: %v", err)
+	}
+	stop := testutil.StartReaper()
+	defer stop()
+
+	workDir := t.TempDir()
+	const contents = "bind mount contents\n"
+	if err := os.WriteFile(filepath.Join(workDir, "input"), []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(specutils.ExePath,
+		"--root", newRunRootDir(t), "bwrap",
+		"--ro-bind", "/", "/", "--bind", workDir, "/mnt",
+		"--", "/bin/sh", "-ec", "cat /mnt/input; cp /mnt/input /mnt/output")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+	}
+	if got := stdout.String(); got != contents {
+		t.Errorf("bind mount contents = %q, want %q", got, contents)
+	}
+	output, err := os.ReadFile(filepath.Join(workDir, "output"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(output) != contents {
+		t.Errorf("written bind mount contents = %q, want %q", output, contents)
+	}
+}
+
 func TestUserAndGroup(t *testing.T) {
 	if err := testutil.ConfigureExePath(); err != nil {
 		t.Fatalf("failed to configure exe path: %v", err)
@@ -142,8 +185,6 @@ func TestUserAndGroup(t *testing.T) {
 
 	stop := testutil.StartReaper()
 	defer stop()
-
-	rootDir := t.TempDir()
 
 	tests := []struct {
 		name      string
@@ -200,10 +241,7 @@ func TestUserAndGroup(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			runRootDir := filepath.Join(rootDir, tc.name)
-			if err := os.MkdirAll(runRootDir, 0755); err != nil {
-				t.Fatalf("creating root dir: %v", err)
-			}
+			runRootDir := newRunRootDir(t)
 
 			args := append([]string{
 				"--root", runRootDir,
@@ -216,7 +254,7 @@ func TestUserAndGroup(t *testing.T) {
 			cmd.Stdout = &stdout
 			cmd.Stderr = &stderr
 
-			if err := cmd.Run(); err != nil {
+			if err := testutil.RunCmd(cmd); err != nil {
 				t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
 			}
 
@@ -244,8 +282,6 @@ func TestHostname(t *testing.T) {
 	stop := testutil.StartReaper()
 	defer stop()
 
-	rootDir := t.TempDir()
-
 	tests := []struct {
 		name       string
 		bwrapArgs  []string
@@ -265,10 +301,7 @@ func TestHostname(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			runRootDir := filepath.Join(rootDir, tc.name)
-			if err := os.MkdirAll(runRootDir, 0755); err != nil {
-				t.Fatalf("creating root dir: %v", err)
-			}
+			runRootDir := newRunRootDir(t)
 
 			args := append([]string{
 				"--root", runRootDir,
@@ -280,7 +313,7 @@ func TestHostname(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout = &stdout
 			cmd.Stderr = &stderr
-			if err := cmd.Run(); err != nil {
+			if err := testutil.RunCmd(cmd); err != nil {
 				t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
 			}
 
@@ -299,8 +332,6 @@ func TestProc(t *testing.T) {
 
 	stop := testutil.StartReaper()
 	defer stop()
-
-	rootDir := t.TempDir()
 
 	tests := []struct {
 		name       string
@@ -322,10 +353,7 @@ func TestProc(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			runRootDir := filepath.Join(rootDir, tc.name)
-			if err := os.MkdirAll(runRootDir, 0755); err != nil {
-				t.Fatalf("creating root dir: %v", err)
-			}
+			runRootDir := newRunRootDir(t)
 
 			args := append([]string{
 				"--root", runRootDir,
@@ -337,7 +365,7 @@ func TestProc(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout = &stdout
 			cmd.Stderr = &stderr
-			if err := cmd.Run(); err != nil {
+			if err := testutil.RunCmd(cmd); err != nil {
 				t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
 			}
 
@@ -347,4 +375,1022 @@ func TestProc(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCapabilities(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+
+	stop := testutil.StartReaper()
+	defer stop()
+
+	tests := []struct {
+		name       string
+		bwrapArgs  []string
+		wantOutput string
+	}{
+		{
+			name: "CapDropAll",
+			bwrapArgs: []string{
+				"--unshare-all",
+				"--ro-bind", "/", "/",
+				"--cap-drop", "ALL",
+				"--",
+				"/bin/cat", "/proc/self/status",
+			},
+			// All bits zeroed out after dropping ALL capabilities.
+			wantOutput: "CapEff:\t0000000000000000",
+		},
+		{
+			name: "CapDropAllAndAddNetAdmin",
+			bwrapArgs: []string{
+				"--unshare-all",
+				"--ro-bind", "/", "/",
+				"--cap-drop", "ALL",
+				"--cap-add", "NET_ADMIN",
+				"--",
+				"/bin/cat", "/proc/self/status",
+			},
+			// CAP_NET_ADMIN is bit 12 (1 << 12 = 0x1000).
+			wantOutput: "CapEff:\t0000000000001000",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runRootDir := newRunRootDir(t)
+
+			args := append([]string{
+				"--root", runRootDir,
+				"bwrap",
+			}, tc.bwrapArgs...)
+
+			cmd := exec.Command(specutils.ExePath, args...)
+
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := testutil.RunCmd(cmd); err != nil {
+				t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+			}
+
+			output := strings.TrimSpace(stdout.String())
+			if tc.wantOutput != "" && !strings.Contains(output, tc.wantOutput) {
+				t.Errorf("output missing expected capability mask:\ngot:\n%s\nwant to contain: %q", output, tc.wantOutput)
+			}
+		})
+	}
+}
+
+func TestArgv0(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+
+	stop := testutil.StartReaper()
+	defer stop()
+
+	tests := []struct {
+		name       string
+		bwrapArgs  []string
+		wantOutput string
+	}{
+		{
+			name: "CustomArgv0",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--argv0", "my-custom-sh",
+				"--",
+				"/bin/sh", "-c", "echo $0",
+			},
+			wantOutput: "my-custom-sh",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runRootDir := newRunRootDir(t)
+
+			args := append([]string{
+				"--root", runRootDir,
+				"bwrap",
+			}, tc.bwrapArgs...)
+
+			cmd := exec.Command(specutils.ExePath, args...)
+
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := testutil.RunCmd(cmd); err != nil {
+				t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+			}
+
+			output := strings.TrimSpace(stdout.String())
+			if tc.wantOutput != "" && !strings.Contains(output, tc.wantOutput) {
+				t.Errorf("output = %q, want it to contain %q", output, tc.wantOutput)
+			}
+		})
+	}
+}
+
+func TestPerms(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+
+	stop := testutil.StartReaper()
+	defer stop()
+
+	tests := []struct {
+		name       string
+		bwrapArgs  []string
+		wantOutput string
+	}{
+		{
+			name: "TmpfsPerms",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--perms", "0700", "--tmpfs", "/foo",
+				"--",
+				"/bin/sh", "-c", "stat -c %a /foo",
+			},
+			wantOutput: "700",
+		},
+		{
+			// Without --perms the tmpfs keeps gVisor's default mode, which is
+			// 0777 plus the sticky bit.
+			name: "TmpfsDefaultPerms",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--tmpfs", "/foo",
+				"--",
+				"/bin/sh", "-c", "stat -c %a /foo",
+			},
+			wantOutput: "1777",
+		},
+		{
+			// --perms is consumed by the mount that follows it, so /b falls back
+			// to the tmpfs default instead of inheriting the 0700.
+			name: "PermsDoNotApplyToNextTmpfs",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--perms", "0700", "--tmpfs", "/a",
+				"--tmpfs", "/b",
+				"--",
+				"/bin/sh", "-c", "echo $(stat -c %a /a) $(stat -c %a /b)",
+			},
+			wantOutput: "700 1777",
+		},
+		{
+			name: "PermsApplyIndependentlyPerTmpfs",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--perms", "0700", "--tmpfs", "/a",
+				"--perms", "0500", "--tmpfs", "/b",
+				"--",
+				"/bin/sh", "-c", "echo $(stat -c %a /a) $(stat -c %a /b)",
+			},
+			wantOutput: "700 500",
+		},
+		{
+			// --perms only ever affects what follows it, so the mount declared
+			// before it keeps the default mode.
+			name: "PermsDoNotApplyToEarlierTmpfs",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--tmpfs", "/a",
+				"--perms", "0700", "--tmpfs", "/b",
+				"--",
+				"/bin/sh", "-c", "echo $(stat -c %a /a) $(stat -c %a /b)",
+			},
+			wantOutput: "1777 700",
+		},
+		// The --dir cases below sit under a tmpfs, where --dir is itself a tmpfs
+		// mount and --perms sets its mode.
+		{
+			name: "DirPerms",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--tmpfs", "/mnt",
+				"--perms", "0700", "--dir", "/mnt/foo",
+				"--",
+				"/bin/sh", "-c", "stat -c %a /mnt/foo",
+			},
+			wantOutput: "700",
+		},
+		{
+			// Without --perms the directory keeps gVisor's tmpfs default mode,
+			// which is 0777 plus the sticky bit.
+			name: "DirDefaultPerms",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--tmpfs", "/mnt",
+				"--dir", "/mnt/foo",
+				"--",
+				"/bin/sh", "-c", "stat -c %a /mnt/foo",
+			},
+			wantOutput: "1777",
+		},
+		{
+			// --perms is consumed by the directory that follows it, so /mnt/b
+			// falls back to the tmpfs default instead of inheriting the 0700.
+			name: "PermsDoNotApplyToNextDir",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--tmpfs", "/mnt",
+				"--perms", "0700", "--dir", "/mnt/a",
+				"--dir", "/mnt/b",
+				"--",
+				"/bin/sh", "-c", "echo $(stat -c %a /mnt/a) $(stat -c %a /mnt/b)",
+			},
+			wantOutput: "700 1777",
+		},
+		{
+			name: "PermsApplyIndependentlyPerDir",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--tmpfs", "/mnt",
+				"--perms", "0700", "--dir", "/mnt/a",
+				"--perms", "0500", "--dir", "/mnt/b",
+				"--",
+				"/bin/sh", "-c", "echo $(stat -c %a /mnt/a) $(stat -c %a /mnt/b)",
+			},
+			wantOutput: "700 500",
+		},
+		{
+			// --perms only ever affects what follows it, so the directory
+			// declared before it keeps the default mode.
+			name: "PermsDoNotApplyToEarlierDir",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--tmpfs", "/mnt",
+				"--dir", "/mnt/a",
+				"--perms", "0700", "--dir", "/mnt/b",
+				"--",
+				"/bin/sh", "-c", "echo $(stat -c %a /mnt/a) $(stat -c %a /mnt/b)",
+			},
+			wantOutput: "1777 700",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runRootDir := newRunRootDir(t)
+
+			args := append([]string{
+				"--root", runRootDir,
+				"bwrap",
+			}, tc.bwrapArgs...)
+
+			cmd := exec.Command(specutils.ExePath, args...)
+
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := testutil.RunCmd(cmd); err != nil {
+				t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+			}
+
+			output := strings.TrimSpace(stdout.String())
+			if tc.wantOutput != "" && !strings.Contains(output, tc.wantOutput) {
+				t.Errorf("output = %q, want it to contain %q", output, tc.wantOutput)
+			}
+		})
+	}
+}
+
+func TestDir(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+
+	stop := testutil.StartReaper()
+	defer stop()
+
+	// hostDir is bind mounted at /mnt in the cases that need a writable host
+	// directory. Each case gets a fresh one.
+	const hostDir = "HOST_DIR"
+	tests := []struct {
+		name string
+		// setup prepares hostDir before the run.
+		setup func(t *testing.T, hostDir string)
+		// bwrapArgs are the arguments, with hostDir standing in for the host
+		// directory.
+		bwrapArgs  []string
+		wantOutput string
+		// wantErr, if set, is text the failed run's stderr must contain.
+		wantErr string
+		// wantHostMode is the mode of hostDir/new afterwards, 0 if it must not
+		// exist.
+		wantHostMode os.FileMode
+		// wantHostFile is a path under hostDir that must exist afterwards.
+		wantHostFile string
+	}{
+		// Without a bind mount behind DEST, --dir is a tmpfs stand-in.
+		{
+			name: "CreatesParents",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--tmpfs", "/mnt",
+				"--dir", "/mnt/a/b/c",
+				"--",
+				"/bin/sh", "-c", "test -d /mnt/a/b/c && echo ok",
+			},
+			wantOutput: "ok",
+		},
+		{
+			name: "Writable",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--tmpfs", "/mnt",
+				"--dir", "/mnt/foo",
+				"--",
+				"/bin/sh", "-c", "touch /mnt/foo/file && echo ok",
+			},
+			wantOutput: "ok",
+		},
+		// Under a bind mount, --dir works on the host as bubblewrap's mkdir
+		// does through the bind.
+		{
+			name: "MissingInWritableBind",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--bind", hostDir, "/mnt",
+				"--dir", "/mnt/new",
+				"--",
+				"/bin/sh", "-c", "echo data > /mnt/new/file && echo ok",
+			},
+			wantOutput:   "ok",
+			wantHostMode: 0755,
+			wantHostFile: "new/file",
+		},
+		{
+			name: "MissingInWritableBindWithPerms",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--bind", hostDir, "/mnt",
+				"--perms", "0700", "--dir", "/mnt/new",
+				"--",
+				"/bin/sh", "-c", "stat -c %a /mnt/new",
+			},
+			wantOutput:   "700",
+			wantHostMode: 0700,
+		},
+		{
+			name: "MissingParentsInWritableBind",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--bind", hostDir, "/mnt",
+				"--dir", "/mnt/new/a/b",
+				"--",
+				"/bin/sh", "-c", "touch /mnt/new/a/b/file && echo ok",
+			},
+			wantOutput:   "ok",
+			wantHostMode: 0755,
+			wantHostFile: "new/a/b/file",
+		},
+		{
+			// An existing directory keeps its mode and contents rather than
+			// being hidden behind an empty mount. 0751 differs from the 0755
+			// a new directory would get, and still lets a sandbox user that
+			// does not own it, as under sudo, reach the marker.
+			name: "ExistingInWritableBind",
+			setup: func(t *testing.T, hostDir string) {
+				newDir := filepath.Join(hostDir, "new")
+				if err := os.Mkdir(newDir, 0751); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(newDir, 0751); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(newDir, "marker"), nil, 0644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--bind", hostDir, "/mnt",
+				"--dir", "/mnt/new",
+				"--",
+				"/bin/sh", "-c", "test -f /mnt/new/marker && echo ok",
+			},
+			wantOutput:   "ok",
+			wantHostMode: 0751,
+			wantHostFile: "new/marker",
+		},
+		{
+			name: "ExistingInReadOnlyBind",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--dir", "/usr",
+				"--",
+				"/bin/sh", "-c", "test -d /usr/bin && echo ok",
+			},
+			wantOutput: "ok",
+		},
+		{
+			// bubblewrap's mkdir fails with EROFS inside a read-only bind, and
+			// so does runsc, without touching the host.
+			name: "MissingInReadOnlyBind",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", hostDir, "/mnt",
+				"--dir", "/mnt/new",
+				"--",
+				"/bin/sh", "-c", "echo unreachable",
+			},
+			wantErr: "Can't mkdir /mnt/new: read-only file system",
+		},
+		// A directory that an earlier mount provides already exists, so --dir
+		// leaves the mount alone rather than hiding it.
+		{
+			name: "ExistingTmpfs",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--perms", "0700", "--tmpfs", "/mnt",
+				"--dir", "/mnt",
+				"--",
+				"/bin/sh", "-c", "stat -c %a /mnt",
+			},
+			wantOutput: "700",
+		},
+		{
+			name: "ExistingProc",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--proc", "/proc",
+				"--dir", "/proc",
+				"--",
+				"/bin/sh", "-c", "test -e /proc/self/status && echo ok",
+			},
+			wantOutput: "ok",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runRootDir := newRunRootDir(t)
+			// Under sudo, the sandbox user that SUDO_UID maps to must be able
+			// to enter the directory, whatever the umask of the test.
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if tc.setup != nil {
+				tc.setup(t, dir)
+			}
+
+			args := []string{"--root", runRootDir, "bwrap"}
+			for _, arg := range tc.bwrapArgs {
+				if arg == hostDir {
+					arg = dir
+				}
+				args = append(args, arg)
+			}
+			cmd := exec.Command(specutils.ExePath, args...)
+
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			// bubblewrap clears its umask while it sets up the sandbox, so a
+			// restrictive one inherited by runsc must not change the host modes
+			// below. Only runsc gets it: under sudo, a 0700 dir from t.TempDir()
+			// would shut out the sandbox user that SUDO_UID maps to.
+			oldMask := unix.Umask(077)
+			err := testutil.RunCmd(cmd)
+			unix.Umask(oldMask)
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("runsc bwrap succeeded, want failure with %q\nStdout: %s", tc.wantErr, stdout.String())
+				}
+				if !strings.Contains(stderr.String(), tc.wantErr) {
+					t.Errorf("stderr = %q, want it to contain %q", stderr.String(), tc.wantErr)
+				}
+			} else if err != nil {
+				t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+			}
+
+			output := strings.TrimSpace(stdout.String())
+			if tc.wantOutput != "" && !strings.Contains(output, tc.wantOutput) {
+				t.Errorf("output = %q, want it to contain %q", output, tc.wantOutput)
+			}
+
+			newDir := filepath.Join(dir, "new")
+			info, err := os.Stat(newDir)
+			if tc.wantHostMode == 0 {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("os.Stat(%q) = %v, want %v", newDir, err, os.ErrNotExist)
+				}
+			} else if err != nil {
+				t.Errorf("os.Stat(%q) = %v, want a directory", newDir, err)
+			} else if !info.IsDir() || info.Mode().Perm() != tc.wantHostMode {
+				t.Errorf("%q is %v, want a directory with mode %v", newDir, info.Mode(), tc.wantHostMode)
+			}
+			if tc.wantHostFile != "" {
+				if _, err := os.Stat(filepath.Join(dir, tc.wantHostFile)); err != nil {
+					t.Errorf("host file missing after the run: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestAsPID1(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+
+	stop := testutil.StartReaper()
+	defer stop()
+
+	tests := []struct {
+		name      string
+		bwrapArgs []string
+		wantPID1  bool
+	}{
+		{
+			name: "AsPID1",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--as-pid-1",
+				"--",
+				"/bin/sh", "-c", "echo $$",
+			},
+			wantPID1: true,
+		},
+		{
+			// Without --as-pid-1 the /bin/sleep placeholder is PID 1.
+			name: "NotPID1ByDefault",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--",
+				"/bin/sh", "-c", "echo $$",
+			},
+			wantPID1: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runRootDir := newRunRootDir(t)
+
+			args := append([]string{
+				"--root", runRootDir,
+				"bwrap",
+			}, tc.bwrapArgs...)
+
+			cmd := exec.Command(specutils.ExePath, args...)
+
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := testutil.RunCmd(cmd); err != nil {
+				t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+			}
+
+			pid := strings.TrimSpace(stdout.String())
+			if gotPID1 := pid == "1"; gotPID1 != tc.wantPID1 {
+				t.Errorf("COMMAND ran as PID %q, want PID 1: %t", pid, tc.wantPID1)
+			}
+		})
+	}
+}
+
+// TestAsPID1ExitStatus checks that runsc bwrap exits with COMMAND's exit status
+// when COMMAND runs as PID 1.
+func TestAsPID1ExitStatus(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+
+	stop := testutil.StartReaper()
+	defer stop()
+
+	cmd := exec.Command(specutils.ExePath, "--root", newRunRootDir(t), "bwrap",
+		"--unshare-user",
+		"--ro-bind", "/", "/",
+		"--as-pid-1",
+		"--",
+		"/bin/sh", "-c", "exit 7",
+	)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := testutil.RunCmd(cmd)
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 7 {
+		t.Errorf("runsc bwrap = %v, want exit status 7\nStderr: %s", err, stderr.String())
+	}
+}
+
+// TestAsPID1Argv0 checks --as-pid-1 and --argv0 alone and together. --as-pid-1
+// decides whether COMMAND is PID 1, and --argv0 decides its argv[0]. Neither
+// flag changes what the other does.
+func TestAsPID1Argv0(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+
+	stop := testutil.StartReaper()
+	defer stop()
+
+	tests := []struct {
+		name      string
+		bwrapArgs []string
+		wantArgv0 string
+		wantPID1  bool
+	}{
+		{
+			name: "Default",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--",
+				"/bin/sh", "-c", "echo $0 $$",
+			},
+			wantArgv0: "/bin/sh",
+			wantPID1:  false,
+		},
+		{
+			name: "Argv0",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--argv0", "custom-sh",
+				"--",
+				"/bin/sh", "-c", "echo $0 $$",
+			},
+			wantArgv0: "custom-sh",
+			wantPID1:  false,
+		},
+		{
+			name: "AsPID1",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--as-pid-1",
+				"--",
+				"/bin/sh", "-c", "echo $0 $$",
+			},
+			wantArgv0: "/bin/sh",
+			wantPID1:  true,
+		},
+		{
+			name: "AsPID1AndArgv0",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--as-pid-1",
+				"--argv0", "custom-sh",
+				"--",
+				"/bin/sh", "-c", "echo $0 $$",
+			},
+			wantArgv0: "custom-sh",
+			wantPID1:  true,
+		},
+		{
+			// COMMAND has no slash, so the Sentry looks it up in PATH by its
+			// name, sh, not by argv[0].
+			name: "AsPID1AndArgv0PathLookup",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--as-pid-1",
+				"--argv0", "custom-sh",
+				"--",
+				"sh", "-c", "echo $0 $$",
+			},
+			wantArgv0: "custom-sh",
+			wantPID1:  true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runRootDir := newRunRootDir(t)
+
+			args := append([]string{
+				"--root", runRootDir,
+				"bwrap",
+			}, tc.bwrapArgs...)
+
+			cmd := exec.Command(specutils.ExePath, args...)
+
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := testutil.RunCmd(cmd); err != nil {
+				t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+			}
+
+			argv0, pid, ok := strings.Cut(strings.TrimSpace(stdout.String()), " ")
+			if !ok {
+				t.Fatalf(`output = %q, want "<argv0> <pid>"`, stdout.String())
+			}
+			if argv0 != tc.wantArgv0 {
+				t.Errorf("COMMAND ran with argv[0] %q, want %q", argv0, tc.wantArgv0)
+			}
+			if gotPID1 := pid == "1"; gotPID1 != tc.wantPID1 {
+				t.Errorf("COMMAND ran as PID %q, want PID 1: %t", pid, tc.wantPID1)
+			}
+		})
+	}
+}
+
+func TestDev(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+
+	stop := testutil.StartReaper()
+	defer stop()
+
+	// check succeeds if DIR holds working device nodes, the standard symlinks
+	// and a devpts at DIR/pts.
+	check := func(dir string) string {
+		return fmt.Sprintf("test -c %[1]s/null && echo x > %[1]s/null && "+
+			"test -c %[1]s/urandom && test -L %[1]s/stdin && "+
+			"test -c %[1]s/pts/ptmx && echo ok", dir)
+	}
+
+	tests := []struct {
+		name      string
+		bwrapArgs []string
+	}{
+		{
+			name: "NewDest",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--tmpfs", "/mnt",
+				"--dev", "/mnt/dev",
+				"--",
+				"/bin/sh", "-c", check("/mnt/dev"),
+			},
+		},
+		{
+			name: "ReplaceDev",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--dev", "/dev",
+				"--",
+				"/bin/sh", "-c", check("/dev"),
+			},
+		},
+		{
+			// runsc always serves /dev from its dev filesystem, so a tmpfs
+			// at /dev still holds the device nodes.
+			name: "TmpfsAtDev",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--tmpfs", "/dev",
+				"--",
+				"/bin/sh", "-c", check("/dev"),
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runRootDir := newRunRootDir(t)
+
+			args := append([]string{
+				"--root", runRootDir,
+				"bwrap",
+			}, tc.bwrapArgs...)
+
+			cmd := exec.Command(specutils.ExePath, args...)
+
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := testutil.RunCmd(cmd); err != nil {
+				t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+			}
+
+			if got := strings.TrimSpace(stdout.String()); got != "ok" {
+				t.Errorf("output = %q, want %q", got, "ok")
+			}
+		})
+	}
+}
+
+// TestArgsAfterSubcommand checks that the bwrap arguments start after the
+// subcommand name, also when an earlier argument is "bwrap".
+func TestArgsAfterSubcommand(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+
+	stop := testutil.StartReaper()
+	defer stop()
+
+	bwrapArgs := []string{"--ro-bind", "/", "/", "--", "/bin/echo", "ok"}
+	tests := []struct {
+		name string
+		cmd  func(t *testing.T) *exec.Cmd
+	}{
+		{
+			// Tools find bwrap through PATH, so argv[0] is the bare name.
+			// runsc then gets no global flags, so XDG_RUNTIME_DIR sets the
+			// runtime root directory.
+			name: "Alias",
+			cmd: func(t *testing.T) *exec.Cmd {
+				link := filepath.Join(t.TempDir(), "bwrap")
+				if err := os.Symlink(specutils.ExePath, link); err != nil {
+					t.Fatalf("failed to create symlink: %v", err)
+				}
+				xdgDir := t.TempDir()
+				t.Cleanup(func() { specutils.UnmountNullNetNS(filepath.Join(xdgDir, "runsc")) })
+				cmd := exec.Command(link, bwrapArgs...)
+				cmd.Args[0] = "bwrap"
+				cmd.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+xdgDir)
+				return cmd
+			},
+		},
+		{
+			name: "GlobalFlagValue",
+			cmd: func(t *testing.T) *exec.Cmd {
+				args := append([]string{"--root", newRunRootDir(t), "--debug-command", "bwrap", "bwrap"}, bwrapArgs...)
+				return exec.Command(specutils.ExePath, args...)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := tc.cmd(t)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := testutil.RunCmd(cmd); err != nil {
+				t.Fatalf("bwrap failed: %v\nStderr: %s", err, stderr.String())
+			}
+			if got, want := stdout.String(), "ok\n"; got != want {
+				t.Errorf("stdout = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// runscVersion returns the version that `runsc --version` prints.
+func runscVersion(t *testing.T) string {
+	t.Helper()
+	var stdout bytes.Buffer
+	cmd := exec.Command(specutils.ExePath, "--version")
+	cmd.Stdout = &stdout
+	if err := testutil.RunCmd(cmd); err != nil {
+		t.Fatalf("runsc --version failed: %v", err)
+	}
+	out := stdout.String()
+	v, ok := strings.CutPrefix(strings.SplitN(out, "\n", 2)[0], "runsc version ")
+	if !ok {
+		t.Fatalf("runsc --version printed %q", out)
+	}
+	return v
+}
+
+// checkVersion runs cmd and checks that it prints only wantVersion.
+func checkVersion(t *testing.T, cmd *exec.Cmd, wantVersion string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := testutil.RunCmd(cmd); err != nil {
+		t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+	}
+	if got := stdout.String(); got != wantVersion {
+		t.Errorf("stdout = %q, want %q", got, wantVersion)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("stderr = %q, want it empty", stderr.String())
+	}
+}
+
+// TestVersion checks that --version prints the bubblewrap version and exits
+// without running a command or creating a sandbox.
+func TestVersion(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+
+	stop := testutil.StartReaper()
+	defer stop()
+
+	wantVersion := "bubblewrap 0.11.0 (runsc " + runscVersion(t) + ")\n"
+
+	// hostDir stands in for a fresh host directory.
+	const hostDir = "HOST_DIR"
+	tests := []struct {
+		name      string
+		bwrapArgs []string
+	}{
+		{
+			name:      "Version",
+			bwrapArgs: []string{"--version"},
+		},
+		{
+			name:      "AfterPerms",
+			bwrapArgs: []string{"--perms", "0700", "--version"},
+		},
+		{
+			name:      "BeforeCommand",
+			bwrapArgs: []string{"--setenv", "FOO", "bar", "--version", "--", "/bin/false"},
+		},
+		{
+			// The --dir is not created on the host.
+			name:      "AfterDir",
+			bwrapArgs: []string{"--bind", hostDir, "/mnt", "--dir", "/mnt/new", "--version"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runRootDir := newRunRootDir(t)
+			dir := t.TempDir()
+
+			args := []string{"--root", runRootDir, "bwrap"}
+			for _, arg := range tc.bwrapArgs {
+				if arg == hostDir {
+					arg = dir
+				}
+				args = append(args, arg)
+			}
+			checkVersion(t, exec.Command(specutils.ExePath, args...), wantVersion)
+
+			for _, d := range []string{runRootDir, dir} {
+				if entries, err := os.ReadDir(d); err != nil || len(entries) != 0 {
+					t.Errorf("%s has %v (err: %v), want it empty", d, entries, err)
+				}
+			}
+		})
+	}
+
+	// Tools probe the version as an unprivileged user.
+	t.Run("Unprivileged", func(t *testing.T) {
+		uid, err := strconv.ParseUint(os.Getenv("SUDO_UID"), 10, 32)
+		if err != nil {
+			t.Skipf("SUDO_UID is not set: %v", err)
+		}
+		gid, err := strconv.ParseUint(os.Getenv("SUDO_GID"), 10, 32)
+		if err != nil {
+			t.Skipf("SUDO_GID is not set: %v", err)
+		}
+		cmd := exec.Command(specutils.ExePath, "bwrap", "--version")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}}
+		checkVersion(t, cmd, wantVersion)
+	})
+
+	// Tools find bwrap through PATH, so argv[0] is the bare name.
+	t.Run("Alias", func(t *testing.T) {
+		link := filepath.Join(t.TempDir(), "bwrap")
+		if err := os.Symlink(specutils.ExePath, link); err != nil {
+			t.Fatalf("failed to create symlink: %v", err)
+		}
+		cmd := exec.Command(link, "--version")
+		cmd.Args[0] = "bwrap"
+		checkVersion(t, cmd, wantVersion)
+	})
+
+	// runsc's own flag parser takes --version as a flag here, but to bwrap it
+	// is the value of FOO, so the command runs. --setenv comes first because
+	// runsc's parser stops at the first argument that is not an option, the
+	// second "/" of --ro-bind.
+	t.Run("AsSetenvValue", func(t *testing.T) {
+		cmd := exec.Command(specutils.ExePath, "--root", newRunRootDir(t), "bwrap",
+			"--setenv", "FOO", "--version", "--ro-bind", "/", "/", "/bin/sh", "-c", "echo $FOO")
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := testutil.RunCmd(cmd); err != nil {
+			t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+		}
+		if got, want := stdout.String(), "--version\n"; got != want {
+			t.Errorf("stdout = %q, want %q", got, want)
+		}
+	})
 }

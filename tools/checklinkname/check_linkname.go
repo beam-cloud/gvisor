@@ -16,10 +16,13 @@
 package checklinkname
 
 import (
+	"bytes"
+	"encoding/gob"
 	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
+	"sort"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -87,6 +90,85 @@ func (s *symbolMap) mergeOrResolve(pass *analysis.Pass, other symbolMap, merge b
 
 // ResolvedSymbols is a fact containing known symbols and their simplified type.
 type ResolvedSymbols symbolMap
+
+type wireSymbolEntry struct {
+	Symbol    string
+	Signature string
+}
+
+type wirePackageSymbols struct {
+	Package string
+	Symbols []wireSymbolEntry
+}
+
+func (s symbolMap) encode() ([]byte, error) {
+	pkgs := make([]string, 0, len(s))
+	for pkg := range s {
+		pkgs = append(pkgs, pkg)
+	}
+	sort.Strings(pkgs)
+	wire := make([]wirePackageSymbols, len(pkgs))
+	for i, pkg := range pkgs {
+		syms := s[pkg]
+		symNames := make([]string, 0, len(syms))
+		for sym := range syms {
+			symNames = append(symNames, sym)
+		}
+		sort.Strings(symNames)
+		entries := make([]wireSymbolEntry, len(symNames))
+		for j, sym := range symNames {
+			entries[j] = wireSymbolEntry{
+				Symbol:    sym,
+				Signature: syms[sym],
+			}
+		}
+		wire[i] = wirePackageSymbols{
+			Package: pkg,
+			Symbols: entries,
+		}
+	}
+	var buf bytes.Buffer
+	if err := gob.NewEncoder(&buf).Encode(wire); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func (s *symbolMap) decode(data []byte) error {
+	var wire []wirePackageSymbols
+	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&wire); err != nil {
+		return err
+	}
+	*s = make(symbolMap, len(wire))
+	for _, wp := range wire {
+		m := make(map[string]string, len(wp.Symbols))
+		for _, ws := range wp.Symbols {
+			m[ws.Symbol] = ws.Signature
+		}
+		(*s)[wp.Package] = m
+	}
+	return nil
+}
+
+// GobEncode implements gob.GobEncoder to serialize symbols in deterministic order.
+func (r *ResolvedSymbols) GobEncode() ([]byte, error) {
+	return (*symbolMap)(r).encode()
+}
+
+// GobDecode implements gob.GobDecoder to deserialize symbols from deterministic wire format.
+func (r *ResolvedSymbols) GobDecode(data []byte) error {
+	return (*symbolMap)(r).decode(data)
+}
+
+// GobEncode implements gob.GobEncoder to serialize symbols in deterministic order.
+func (u *UnresolvedLinknames) GobEncode() ([]byte, error) {
+	return (*symbolMap)(u).encode()
+}
+
+// GobDecode implements gob.GobDecoder to deserialize symbols from deterministic wire format.
+func (u *UnresolvedLinknames) GobDecode(data []byte) error {
+	return (*symbolMap)(u).decode(data)
+}
 
 // AFact implements analysis.Fact.AFact.
 func (*ResolvedSymbols) AFact() {}
@@ -357,8 +439,8 @@ func simplifyType(t types.Type, maxDepth int) (string, int) {
 func makeStructSignature(str *types.Struct, maxDepth int) (string, int) {
 	parts := make([]string, 0, str.NumFields())
 	minDepth := maxDepth
-	for i := 0; i < len(parts); i++ {
-		s, localMinDepth := simplifyType(str.Field(i).Type(), maxDepth)
+	for field := range str.Fields() {
+		s, localMinDepth := simplifyType(field.Type(), maxDepth)
 		parts = append(parts, s)
 		minDepth = min(localMinDepth, minDepth)
 	}
@@ -369,8 +451,8 @@ func makeStructSignature(str *types.Struct, maxDepth int) (string, int) {
 func makeInterfaceSignature(iface *types.Interface, maxDepth int) (string, int) {
 	parts := make([]string, 0, iface.NumMethods())
 	minDepth := maxDepth
-	for i := 0; i < len(parts); i++ {
-		s, localMinDepth := makeSignature(iface.Method(i).Type().(*types.Signature), maxDepth)
+	for method := range iface.Methods() {
+		s, localMinDepth := makeSignature(method.Signature(), maxDepth)
 		parts = append(parts, s)
 		minDepth = min(localMinDepth, minDepth)
 	}
@@ -384,11 +466,6 @@ func makeSignature(sig *types.Signature, maxDepth int) (string, int) {
 	params := make([]string, 0)
 	results := make([]string, 0)
 	minDepth := maxDepth
-	if r := sig.Recv(); r != nil {
-		s, localMinDepth := simplifyType(r.Type(), maxDepth)
-		params = append(params, s)
-		minDepth = min(localMinDepth, minDepth)
-	}
 	if p := sig.Params(); p != nil {
 		for i := 0; i < p.Len(); i++ {
 			s, localMinDepth := simplifyType(p.At(i).Type(), maxDepth)

@@ -82,6 +82,8 @@ func (s *Server) SetHandlers(handlers []RPCHandler) {
 
 // withRenameReadLock invokes fn with the server's rename mutex locked for
 // reading. This ensures that no rename operations occur concurrently.
+//
+// +checklocksexclude:s.renameMu
 func (s *Server) withRenameReadLock(fn func() error) error {
 	s.renameMu.RLock()
 	defer s.renameMu.RUnlock()
@@ -98,6 +100,9 @@ func (s *Server) StartConnection(c *Connection) {
 }
 
 // Wait waits for all connections started via StartConnection() to terminate.
+// Connections may acquire renameMu while handling requests or during cleanup.
+//
+// +checklocksexclude:s.renameMu
 func (s *Server) Wait() {
 	s.connWg.Wait()
 }
@@ -110,7 +115,8 @@ func (s *Server) Destroy() {
 // ConnectionImpl contains the implementation details for a Connection.
 type ConnectionImpl interface {
 	// Mount is called when a Mount RPC is made. It mounts the connection on
-	// mountNode. Mount may optionally donate a host FD to the mount point.
+	// mountNode and transfers a reference on the returned ControlFD to the caller.
+	// Mount may optionally donate a host FD to the mount point.
 	//
 	// Mount has a read concurrency guarantee on mountNode.
 	Mount(c *Connection, mountNode *Node) (*ControlFD, Statx, int, error)

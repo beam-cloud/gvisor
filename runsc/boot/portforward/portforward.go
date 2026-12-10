@@ -17,6 +17,7 @@ package portforward
 
 import (
 	"fmt"
+	"io"
 	"sync"
 
 	"gvisor.dev/gvisor/pkg/cleanup"
@@ -82,7 +83,7 @@ func (pf *Proxy) readFrom(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// writeTo writes to the application's vfs.FileDescription and reads from the shim.
+// readTo writes to the application's vfs.FileDescription and reads from the shim.
 func (pf *Proxy) readTo(ctx context.Context) error {
 	buf := make([]byte, 16384 /* 16kb buffer size */)
 	for ctx.Err() == nil {
@@ -100,9 +101,18 @@ func doCopy(ctx context.Context, dst, src proxyConn, buf []byte, cancel chan str
 		return fmt.Errorf("failed to read from %q: err %v", src.Name(), err)
 	}
 
-	_, err = dst.Write(ctx, buf[0:n], cancel)
-	if err != nil {
-		return fmt.Errorf("failed to write to %q: err %v", src.Name(), err)
+	// Write may accept fewer bytes than requested (e.g. when the destination's
+	// send buffer is nearly full), so keep writing until the whole chunk has
+	// been sent. Otherwise the remainder would be silently dropped.
+	for written := 0; written < n; {
+		m, err := dst.Write(ctx, buf[written:n], cancel)
+		if err != nil {
+			return fmt.Errorf("failed to write to %q: err %v", dst.Name(), err)
+		}
+		if m == 0 {
+			return fmt.Errorf("failed to write to %q: err %v", dst.Name(), io.ErrShortWrite)
+		}
+		written += m
 	}
 	return nil
 }
@@ -142,11 +152,11 @@ func (pf *Proxy) AddCleanup(cu func()) {
 // and their goroutines exit.
 func (pf *Proxy) Close() {
 	pf.once.Do(func() {
-		pf.cu.Clean()
 		pf.cancelFrom <- struct{}{}
-		defer close(pf.cancelFrom)
+		close(pf.cancelFrom)
 		pf.cancelTo <- struct{}{}
-		defer close(pf.cancelTo)
+		close(pf.cancelTo)
+		pf.wg.Wait()
+		pf.cu.Clean()
 	})
-	pf.wg.Wait()
 }

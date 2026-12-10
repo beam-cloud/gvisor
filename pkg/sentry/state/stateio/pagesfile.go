@@ -19,12 +19,18 @@ import (
 )
 
 const (
-	pagesFileFDDefaultMaxIOBytes  = 256 << 10
-	pagesFileFDDefaultMaxParallel = 128
-	// Keep 32 MiB in flight with fewer threads faulting restored shmem pages.
-	pagesFileFDDefaultMaxReadBytes    = 4 << 20
-	pagesFileFDDefaultMaxReadParallel = 8
+	pagesFileFDDefaultMaxReadBytes = 4 << 20
+	// pagesFileFDMaxReads is lower than upstream's 12: 8 readers of 4 MiB
+	// keep 32 MiB in flight with fewer threads contending to fault restored
+	// pages into the memory file.
+	pagesFileFDMaxReads             = 8
+	pagesFileFDMinReads             = 4
+	pagesFileFDDefaultMaxWriteBytes = 256 << 10
 )
+
+// PagesFileFDDefaultMaxWrites is the `maxParallel` of
+// `NewPagesFileFDWriterDefault`.
+const PagesFileFDDefaultMaxWrites = 128
 
 // NewPagesFileFDReader returns a FDReader that reads a pages file from the
 // given host file descriptor. It takes ownership of the file descriptor.
@@ -35,31 +41,45 @@ const (
 func NewPagesFileFDReader(fd int32, maxReadBytes uint64, maxParallel int) *FDReader {
 	// Provision one range per page of maxReadBytes, since this is the maximum
 	// number of ranges that async page loading will use.
-	return NewFDReader(fd, maxReadBytes, int(maxReadBytes/hostarch.PageSize), maxParallel)
+	return NewFDReader(fd, maxReadBytes, int(maxReadBytes>>hostarch.PageShift), maxParallel)
+}
+
+// pagesFileFDReads returns the default number of concurrent reads of a
+// pages file by a sandbox that can use the given number of CPUs.
+// Concurrent reads into the sandbox's memory contend in the host kernel,
+// so going beyond the number of CPUs mostly just wastes CPU time.
+// But reads also wait for I/O, so good to have a few of them keep the
+// file busy even with fewer CPUs, especially for long-latency filesystem
+// (e.g. remote filesystems).
+func pagesFileFDReads(cpus int) int {
+	return min(pagesFileFDMaxReads, max(pagesFileFDMinReads, cpus))
 }
 
 // NewPagesFileFDReaderDefault returns a FDReader that reads a pages file from
 // the given host file descriptor, using defaults for MaxReadBytes and
-// MaxParallel. It takes ownership of the file descriptor.
-func NewPagesFileFDReaderDefault(fd int32) *FDReader {
-	return NewPagesFileFDReader(fd, pagesFileFDDefaultMaxReadBytes, pagesFileFDDefaultMaxReadParallel)
+// MaxParallel for a sandbox that can use the given number of CPUs. It takes
+// ownership of the file descriptor.
+func NewPagesFileFDReaderDefault(fd int32, cpus int) *FDReader {
+	return NewPagesFileFDReader(fd, pagesFileFDDefaultMaxReadBytes, pagesFileFDReads(cpus))
 }
 
 // NewPagesFileFDWriter returns a FDWriter that writes a pages file to the
-// given host file descriptor. It takes ownership of the file descriptor.
+// given host file descriptor. It takes ownership of the file descriptor, even
+// if it returns an error. See `NewFDWriter`.
 //
 // Preconditions:
 // - hostarch.PageSize <= maxWriteBytes <= linux.MAX_RW_COUNT.
 // - maxParallel > 0.
-func NewPagesFileFDWriter(fd int32, maxWriteBytes uint64, maxParallel int) *FDWriter {
+func NewPagesFileFDWriter(fd int32, maxWriteBytes uint64, maxParallel int) (*FDWriter, error) {
 	// Provision one range per page of maxWriteBytes, since this is the maximum
 	// number of ranges that async page saving will use.
-	return NewFDWriter(fd, maxWriteBytes, int(maxWriteBytes/hostarch.PageSize), maxParallel)
+	return NewFDWriter(fd, maxWriteBytes, int(maxWriteBytes>>hostarch.PageShift), maxParallel)
 }
 
 // NewPagesFileFDWriterDefault returns a FDWriter that writes to the given host
 // file descriptor, using defaults for MaxWriteBytes and MaxParallel. It takes
-// ownership of the file descriptor.
-func NewPagesFileFDWriterDefault(fd int32) *FDWriter {
-	return NewPagesFileFDWriter(fd, pagesFileFDDefaultMaxIOBytes, pagesFileFDDefaultMaxParallel)
+// ownership of the file descriptor, even if it returns an error. See
+// `NewFDWriter`.
+func NewPagesFileFDWriterDefault(fd int32) (*FDWriter, error) {
+	return NewPagesFileFDWriter(fd, pagesFileFDDefaultMaxWriteBytes, PagesFileFDDefaultMaxWrites)
 }

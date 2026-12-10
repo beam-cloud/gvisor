@@ -12,9 +12,11 @@ go_library(
         "audit_arm64.go",
         "seccomp.go",
     ],
+    importpath = "gvisor.dev/gvisor/runsc/specutils/seccomp",
     visibility = ["//:sandbox"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/abi/sentry",
         "//pkg/bpf",
         "//pkg/log",
         "//pkg/seccomp",
@@ -29,9 +31,10 @@ go_test(
     name = "seccomp_test",
     size = "small",
     srcs = ["seccomp_test.go"],
-    library = ":seccomp",
+    embed = [":seccomp"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/abi/sentry",
         "//pkg/bpf",
         "//pkg/seccomp",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",

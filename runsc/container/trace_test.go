@@ -24,13 +24,14 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
-	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/seccheck/scsdk"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck/sinks/remote/test"
 	"gvisor.dev/gvisor/pkg/test/testutil"
-	"gvisor.dev/gvisor/runsc/boot"
+	"gvisor.dev/gvisor/runsc/boot/procfs"
+	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 )
 
 func remoteSinkConfig(endpoint string) seccheck.SinkConfig {
@@ -61,7 +62,7 @@ func TestTraceStartup(t *testing.T) {
 			}
 			defer podInitConfig.Close()
 
-			initConfig := boot.InitConfig{
+			initConfig := sentryapi.InitConfig{
 				TraceSession: seccheck.SessionConfig{
 					Name: seccheck.DefaultSessionName,
 					Points: []seccheck.PointConfig{
@@ -294,6 +295,64 @@ func TestTraceForceCreate(t *testing.T) {
 	}
 }
 
+// Test that a trace session can have sinks that do not have an endpoint.
+func TestTraceSinkWithoutEndpoint(t *testing.T) {
+	spec, conf := sleepSpecConf(t)
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	// Create and start the container.
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	}
+	cont, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+
+	server, err := test.NewServer()
+	if err != nil {
+		t.Fatalf("newServer(): %v", err)
+	}
+	defer server.Close()
+
+	// The null sink does not have an endpoint. It is the first sink, so the
+	// index of the remote sink endpoint in the request is not the same as the
+	// index of the remote sink.
+	session := seccheck.SessionConfig{
+		Name: seccheck.DefaultSessionName,
+		Points: []seccheck.PointConfig{
+			{Name: "sentry/task_exit"},
+		},
+		Sinks: []seccheck.SinkConfig{
+			{Name: "null"},
+			remoteSinkConfig(server.Endpoint),
+		},
+	}
+	if err := cont.Sandbox.CreateTraceSession(&session, false); err != nil {
+		t.Fatalf("CreateTraceSession(): %v", err)
+	}
+
+	// Trigger the configured point and check that the remote sink sends it.
+	if ws, err := execute(conf, cont, "/bin/true"); err != nil || ws != 0 {
+		t.Fatalf("exec: true, ws: %v, err: %v", ws, err)
+	}
+	server.WaitForCount(1)
+	pt := server.GetPoints()[0]
+	if want := pb.MessageType_MESSAGE_SENTRY_TASK_EXIT; pt.MsgType != want {
+		t.Errorf("wrong message type, want: %v, got: %v", want, pt.MsgType)
+	}
+}
+
 func TestProcfsDump(t *testing.T) {
 	spec, conf := sleepSpecConf(t)
 	testEnv := "GVISOR_IS_GREAT=true"
@@ -411,7 +470,7 @@ func TestProcfsDump(t *testing.T) {
 		t.Errorf("expected FD limit to be %+v, but got %+v", fdLimit, got)
 	}
 
-	wantCgroup := []kernel.TaskCgroupEntry{
+	wantCgroup := []procfs.CgroupEntry{
 		{HierarchyID: 7, Controllers: "pids", Path: "/"},
 		{HierarchyID: 6, Controllers: "memory", Path: "/"},
 		{HierarchyID: 5, Controllers: "job", Path: "/"},
@@ -460,5 +519,46 @@ func TestProcfsDump(t *testing.T) {
 		if maps[i].Address.Overlaps(maps[i+1].Address) {
 			t.Errorf("overlapped addresses for pid:%v", procfsDump[0].Status.PID)
 		}
+	}
+}
+
+func TestSeccheckRead(t *testing.T) {
+	spec, conf := sleepSpecConf(t)
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	}
+	cont, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+
+	path := cont.Sandbox.GetControlSocketPath()
+	if path == "" {
+		t.Fatalf("control socket path is empty")
+	}
+
+	got, err := scsdk.ReadFile(path, scsdk.ReadOptions{
+		ContainerID: cont.ID,
+		Path:        "/proc/version",
+		Offset:      1,
+		Size:        4,
+	})
+	if err != nil {
+		t.Fatalf("scsdk.ReadFile failed: %v", err)
+	}
+	if want := "inux"; string(got) != want {
+		t.Errorf("scsdk.ReadFile got %q, want %q", string(got), want)
 	}
 }

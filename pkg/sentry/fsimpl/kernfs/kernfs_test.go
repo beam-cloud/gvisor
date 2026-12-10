@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -30,6 +31,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -569,4 +571,196 @@ func TestRmdirInotifyWithOpenFDDefersDeleteSelf(t *testing.T) {
 	if diff := cmp.Diff(wantTail, got[len(got)-2:]); diff != "" {
 		t.Fatalf("unexpected trailing inotify events after close (-want +got):\n%s\nall events: %+v", diff, got)
 	}
+}
+
+func TestProcessDeferredDecRefsClearsSliceForSave(t *testing.T) {
+	sys := newTestSystem(t, func(ctx context.Context, creds *auth.Credentials, fs *filesystem) kernfs.Inode {
+		return fs.newReadonlyDir(ctx, creds, 0755, nil)
+	})
+	defer sys.Destroy()
+
+	var fs filesystem
+	var d kernfs.Dentry
+	d.Init(&fs.Filesystem, fs.newFile(sys.Ctx, sys.Creds, staticFileContent))
+
+	// Enqueue d onto fs.deferredDecRefs, then drain fs.deferredDecRefs via
+	// Invalidate so that d is DecRef'd and destroyed while the backing array of
+	// fs.deferredDecRefs remains allocated (len=0, cap>0).
+	mnt := sys.Root.Mount()
+	mnt.IncRef()
+	fs.SafeDecRef(sys.Ctx, vfs.MakeVirtualDentry(mnt, d.VFSDentry()))
+	d.Invalidate(sys.Ctx)
+
+	// stateify encodes slice backing arrays up to cap(slice). Verify that
+	// state.Save clears the unused slice capacity (cap-len) so it does not
+	// traverse the destroyed dentry (whose test inode is not stateify-savable).
+	var buf bytes.Buffer
+	if _, err := state.Save(sys.Ctx, &buf, &fs.Filesystem); err != nil {
+		t.Fatalf("state.Save(&fs.Filesystem) failed: %v", err)
+	}
+}
+
+func TestEvictCachedDentries(t *testing.T) {
+	var testFS *filesystem
+	sys := newTestSystem(t, func(ctx context.Context, creds *auth.Credentials, fs *filesystem) kernfs.Inode {
+		testFS = fs
+		fs.MaxCachedDentries = 100
+		return fs.newReadonlyDir(ctx, creds, 0755, map[string]kernfs.Inode{
+			"dir1": fs.newReadonlyDir(ctx, creds, 0755, map[string]kernfs.Inode{
+				"file1": fs.newFile(ctx, creds, staticFileContent),
+			}),
+			"dir2": fs.newReadonlyDir(ctx, creds, 0755, nil),
+		})
+	})
+	defer sys.Destroy()
+
+	getDentry := func(path string) vfs.VirtualDentry {
+		return sys.GetDentryOrDie(sys.PathOpAtRoot(path))
+	}
+
+	// After the lookups below, dir1/file1 is only referenced by the dentry
+	// cache and keeps dir1 alive, while dir2 is still in use.
+	file1 := getDentry("dir1/file1")
+	file1.DecRef(sys.Ctx)
+	dir1 := getDentry("dir1")
+	dir1.DecRef(sys.Ctx)
+	dir2 := getDentry("dir2")
+	defer dir2.DecRef(sys.Ctx)
+
+	testFS.EvictCachedDentries(sys.Ctx)
+
+	if !file1.Dentry().IsDead() {
+		t.Errorf("dir1/file1 dentry is alive after EvictCachedDentries")
+	}
+	if dir2.Dentry().IsDead() {
+		t.Errorf("in-use dir2 dentry is dead after EvictCachedDentries")
+	}
+	// dir1 was only kept alive by its child, so evicting the child must evict
+	// it too.
+	if !dir1.Dentry().IsDead() {
+		t.Errorf("dir1 dentry is alive after EvictCachedDentries")
+	}
+	// Evicted files can be looked up again.
+	newFile1 := getDentry("dir1/file1")
+	defer newFile1.DecRef(sys.Ctx)
+	if newFile1.Dentry() == file1.Dentry() {
+		t.Errorf("dir1/file1 lookup returned the evicted dentry")
+	}
+}
+
+// lookupDir is a directory that creates a new file for every name on lookup,
+// so that only the file's dentry keeps it alive.
+type lookupDir struct {
+	readonlyDir
+	fs    *filesystem
+	creds *auth.Credentials
+}
+
+func (fs *filesystem) newLookupDir(ctx context.Context, creds *auth.Credentials) kernfs.Inode {
+	dir := &lookupDir{fs: fs, creds: creds}
+	dir.attrs.Init(ctx, creds, 0 /* devMajor */, 0 /* devMinor */, fs.NextIno(), linux.ModeDirectory|0755)
+	dir.OrderedChildren.Init(kernfs.OrderedChildrenOptions{})
+	dir.InitRefs()
+	return dir
+}
+
+// Lookup implements kernfs.Inode.Lookup.
+func (d *lookupDir) Lookup(ctx context.Context, name string) (kernfs.Inode, error) {
+	return d.fs.newFile(ctx, d.creds, staticFileContent), nil
+}
+
+func TestEvictCachedDentriesPreservesWatched(t *testing.T) {
+	var testFS *filesystem
+	sys := newTestSystem(t, func(ctx context.Context, creds *auth.Credentials, fs *filesystem) kernfs.Inode {
+		testFS = fs
+		fs.MaxCachedDentries = 100
+		return fs.newReadonlyDir(ctx, creds, 0755, map[string]kernfs.Inode{
+			"dyn":       fs.newLookupDir(ctx, creds),
+			"unwatched": fs.newFile(ctx, creds, staticFileContent),
+		})
+	})
+	defer sys.Destroy()
+	ctx := vfs.WithMountNamespace(sys.Ctx, sys.MntNs)
+
+	inotifyFD, err := vfs.NewInotifyFD(ctx, sys.VFS, linux.O_NONBLOCK)
+	if err != nil {
+		t.Fatalf("NewInotifyFD failed: %v", err)
+	}
+	defer inotifyFD.DecRef(ctx)
+	ino := inotifyFD.Impl().(*vfs.Inotify)
+
+	// Inotify watches don't hold a reference on their target, so both
+	// dentries are only kept alive by the dentry cache after this.
+	watched := sys.GetDentryOrDie(sys.PathOpAtRoot("dyn/watched"))
+	wd := ino.AddWatch(watched.Dentry(), linux.IN_OPEN)
+	watched.DecRef(sys.Ctx)
+	unwatched := sys.GetDentryOrDie(sys.PathOpAtRoot("unwatched"))
+	unwatched.DecRef(sys.Ctx)
+
+	testFS.EvictCachedDentries(sys.Ctx)
+
+	if !unwatched.Dentry().IsDead() {
+		t.Errorf("unwatched dentry is alive after EvictCachedDentries")
+	}
+	if watched.Dentry().IsDead() {
+		t.Errorf("watched dentry is dead after EvictCachedDentries")
+	}
+
+	fd, err := sys.VFS.OpenAt(ctx, sys.Creds, sys.PathOpAtRoot("dyn/watched"), &vfs.OpenOptions{Flags: linux.O_RDONLY})
+	if err != nil {
+		t.Fatalf("OpenAt(dyn/watched) failed: %v", err)
+	}
+	defer fd.DecRef(ctx)
+
+	got := readInotifyEvents(t, ctx, inotifyFD)
+	want := []inotifyEvent{{WD: wd, Mask: linux.IN_OPEN}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("unexpected inotify events after EvictCachedDentries (-want +got):\n%s", diff)
+	}
+}
+
+// TestRenameConcurrentWithPathAndInotify races RenameAt against ancestryMu readers.
+func TestRenameConcurrentWithPathAndInotify(t *testing.T) {
+	sys := newTestSystem(t, func(ctx context.Context, creds *auth.Credentials, fs *filesystem) kernfs.Inode {
+		return fs.newDir(ctx, creds, 0777 /* mode */, nil /* contents */)
+	})
+	defer sys.Destroy()
+	ctx := vfs.WithMountNamespace(sys.Ctx, sys.MntNs)
+
+	// Toggle between different length names.
+	const nameA, nameB = "a", "bbbbbbbbbbbbbbbb"
+	if err := sys.VFS.MkdirAt(ctx, sys.Creds, sys.PathOpAtRoot(nameA), &vfs.MkdirOptions{Mode: 0755}); err != nil {
+		t.Fatalf("MkdirAt(%q) failed: %v", nameA, err)
+	}
+	childVD := sys.GetDentryOrDie(sys.PathOpAtRoot(nameA))
+	defer childVD.DecRef(ctx)
+
+	// Concurrently read d.name.
+	done, exited := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(exited)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			childVD.Dentry().InotifyWithParent(ctx, linux.IN_ACCESS, 0 /* cookie */, vfs.PathEvent)
+			if p, err := sys.VFS.PathnameWithDeleted(ctx, sys.Root, childVD); err != nil || (p != "/"+nameA && p != "/"+nameB) {
+				t.Errorf("PathnameWithDeleted = (%q, %v), want /%s or /%s", p, err, nameA, nameB)
+				return
+			}
+		}
+	}()
+
+	// Repeatedly rename the child directory to race RenameAt against the reader.
+	for cur, next, i := nameA, nameB, 0; i < 200; cur, next, i = next, cur, i+1 {
+		if err := sys.VFS.RenameAt(ctx, sys.Creds, sys.PathOpAtRoot(cur), sys.PathOpAtRoot(next), &vfs.RenameOptions{}); err != nil {
+			close(done)
+			<-exited
+			t.Fatalf("RenameAt(%q -> %q) failed: %v", cur, next, err)
+		}
+	}
+	close(done)
+	<-exited
 }

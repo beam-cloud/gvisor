@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <signal.h>
@@ -22,17 +23,23 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/signalfd.h>
+#include <sys/socket.h>
+#include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <ios>
+#include <vector>
+
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/synchronization/mutex.h"
 #include "test/util/epoll_util.h"
 #include "test/util/eventfd_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/signal_util.h"
-#include "test/util/socket_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -71,6 +78,22 @@ TEST(EpollTest, AllWritable) {
   }
 }
 
+// A restored open device must also accept watches created after restore.
+TEST(EpollTest, WatchOpenRandomDevice) {
+  const FileDescriptor device =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/random", O_RDONLY | O_NONBLOCK));
+  MaybeSave();
+
+  const FileDescriptor epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  ASSERT_NO_ERRNO(
+      RegisterEpollFD(epollfd.get(), device.get(), EPOLLIN, kMagicConstant));
+  struct epoll_event event;
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), &event, 1, 0),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(event.events, EPOLLIN);
+  EXPECT_EQ(event.data.u64, kMagicConstant);
+}
+
 TEST(EpollTest, LastReadable) {
   auto epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
   std::vector<FileDescriptor> eventfds;
@@ -88,12 +111,13 @@ TEST(EpollTest, LastReadable) {
   ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll, -1),
               SyscallSucceedsWithValue(kFDsPerEpoll));
 
-  int i;
-  for (i = 0; i < kFDsPerEpoll - 1; i++) {
-    EXPECT_EQ(result[i].events, EPOLLOUT);
+  for (int i = 0; i < kFDsPerEpoll; i++) {
+    if (result[i].data.u64 == kMagicConstant + kFDsPerEpoll - 1) {
+      EXPECT_EQ(result[i].events, EPOLLOUT | EPOLLIN);
+    } else {
+      EXPECT_EQ(result[i].events, EPOLLOUT);
+    }
   }
-  EXPECT_EQ(result[i].events, EPOLLOUT | EPOLLIN);
-  EXPECT_EQ(result[i].data.u64, kMagicConstant + i);
 }
 
 TEST(EpollTest, LastNonWritable) {
@@ -115,17 +139,19 @@ TEST(EpollTest, LastNonWritable) {
   ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll, -1),
               SyscallSucceedsWithValue(kFDsPerEpoll));
 
-  int i;
-  for (i = 0; i < kFDsPerEpoll - 1; i++) {
-    EXPECT_EQ(result[i].events, EPOLLOUT);
+  for (int i = 0; i < kFDsPerEpoll; i++) {
+    if (result[i].data.u64 == kMagicConstant + kFDsPerEpoll - 1) {
+      EXPECT_EQ(result[i].events, EPOLLIN);
+    } else {
+      EXPECT_EQ(result[i].events, EPOLLOUT);
+    }
   }
-  EXPECT_EQ(result[i].events, EPOLLIN);
   EXPECT_THAT(ReadFd(eventfds[kFDsPerEpoll - 1].get(), &tmp, sizeof(tmp)),
               sizeof(tmp));
   EXPECT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll, -1),
               SyscallSucceedsWithValue(kFDsPerEpoll));
 
-  for (i = 0; i < kFDsPerEpoll; i++) {
+  for (int i = 0; i < kFDsPerEpoll; i++) {
     EXPECT_EQ(result[i].events, EPOLLOUT);
   }
 }
@@ -670,6 +696,56 @@ TEST(EpollTest, RegularFiles) {
   auto fd = ASSERT_NO_ERRNO_AND_VALUE(Open(path.path(), O_RDONLY));
   EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_ADD, fd.get(), &event),
               SyscallFailsWithErrno(EPERM));
+
+  // EPERM takes precedence over ENOENT for MOD and DEL, and over EINVAL for an
+  // invalid op.
+  EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_MOD, fd.get(), &event),
+              SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_DEL, fd.get(), nullptr),
+              SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(epoll_ctl(epollfd.get(), -1, fd.get(), &event),
+              SyscallFailsWithErrno(EPERM));
+}
+
+TEST(EpollTest, BadEventPointerCheckedFirst) {
+  auto epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  auto path = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  auto fd = ASSERT_NO_ERRNO_AND_VALUE(Open(path.path(), O_RDONLY));
+
+  // Every op except EPOLL_CTL_DEL reads the event before checking either fd,
+  // so EFAULT takes precedence over EPERM and EBADF.
+  EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_ADD, fd.get(), nullptr),
+              SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_MOD, fd.get(), nullptr),
+              SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(epoll_ctl(epollfd.get(), -1, fd.get(), nullptr),
+              SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(epoll_ctl(-1, EPOLL_CTL_ADD, -1, nullptr),
+              SyscallFailsWithErrno(EFAULT));
+
+  // EPOLL_CTL_DEL does not read the event.
+  EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_DEL, fd.get(), nullptr),
+              SyscallFailsWithErrno(EPERM));
+}
+
+TEST(EpollTest, TargetCheckedBeforeEpollType) {
+  auto notepollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEventFD());
+  auto path = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  auto fd = ASSERT_NO_ERRNO_AND_VALUE(Open(path.path(), O_RDONLY));
+
+  struct epoll_event event;
+  event.events = EPOLLIN;
+  event.data.u64 = kMagicConstant;
+
+  // EBADF for the target fd and EPERM for a target without poll support take
+  // precedence over EINVAL for an epfd that is not an epoll instance.
+  EXPECT_THAT(epoll_ctl(notepollfd.get(), EPOLL_CTL_ADD, -1, &event),
+              SyscallFailsWithErrno(EBADF));
+  EXPECT_THAT(epoll_ctl(notepollfd.get(), EPOLL_CTL_ADD, fd.get(), &event),
+              SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(
+      epoll_ctl(notepollfd.get(), EPOLL_CTL_ADD, notepollfd.get(), &event),
+      SyscallFailsWithErrno(EINVAL));
 }
 
 // Regression test for b/222369818.
@@ -718,6 +794,221 @@ TEST(EpollTest, ReadyMutexCircularity) {
   // non-blocking) one more time to potentially dequeue the signal before
   // unmasking it in cleanup_sigmask's destructor.
   read(sigfd.get(), &info, sizeof(info));
+}
+
+// EPOLL_CTL_ADD of a target that does not support poll fails with EPERM
+// before the EPOLLEXCLUSIVE bit check.
+TEST(EpollTest, ExclusiveRegularFileEPERM) {
+  auto epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  auto path = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  auto fd = ASSERT_NO_ERRNO_AND_VALUE(Open(path.path(), O_RDONLY));
+
+  struct epoll_event event = {};
+  event.events = EPOLLIN | EPOLLEXCLUSIVE | EPOLLONESHOT;
+  EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_ADD, fd.get(), &event),
+              SyscallFailsWithErrno(EPERM));
+}
+
+// epoll_ctl(EPOLL_CTL_MOD) with EPOLLEXCLUSIVE in the new event fails with
+// EINVAL, even for an interest that was added without it.
+TEST(EpollTest, ExclusiveModEINVAL) {
+  auto epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  auto efd = ASSERT_NO_ERRNO_AND_VALUE(NewEventFD());
+  ASSERT_NO_ERRNO(RegisterEpollFD(epollfd.get(), efd.get(), EPOLLIN, 0));
+
+  struct epoll_event event = {};
+  event.events = EPOLLIN | EPOLLEXCLUSIVE;
+  EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_MOD, efd.get(), &event),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+// EPOLLEXCLUSIVE in EPOLL_CTL_MOD is rejected before the interest is looked
+// up, so it yields EINVAL rather than ENOENT.
+TEST(EpollTest, ExclusiveModNotRegisteredEINVAL) {
+  auto epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  auto efd = ASSERT_NO_ERRNO_AND_VALUE(NewEventFD());
+
+  struct epoll_event event = {};
+  event.events = EPOLLIN | EPOLLEXCLUSIVE;
+  EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_MOD, efd.get(), &event),
+              SyscallFailsWithErrno(EINVAL));
+
+  // Without EPOLLEXCLUSIVE, the same MOD is ENOENT.
+  event.events = EPOLLIN;
+  EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_MOD, efd.get(), &event),
+              SyscallFailsWithErrno(ENOENT));
+}
+
+// EPOLLEXCLUSIVE cannot be used when the target is an epoll instance.
+TEST(EpollTest, ExclusiveAddEpollTargetEINVAL) {
+  auto epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  auto target = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+
+  struct epoll_event event = {};
+  event.events = EPOLLIN | EPOLLEXCLUSIVE;
+  EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_ADD, target.get(), &event),
+              SyscallFailsWithErrno(EINVAL));
+
+  // Without EPOLLEXCLUSIVE, the same ADD succeeds.
+  event.events = EPOLLIN;
+  EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_ADD, target.get(), &event),
+              SyscallSucceeds());
+}
+
+// The EPOLLEXCLUSIVE check on an epoll target precedes the cycle check.
+TEST(EpollTest, ExclusiveAddEpollTargetCycleEINVAL) {
+  auto epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  auto epollfd1 = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  ASSERT_NO_ERRNO(
+      RegisterEpollFD(epollfd.get(), epollfd1.get(), EPOLLIN, kMagicConstant));
+
+  // Adding epollfd to epollfd1 would be a cycle (ELOOP) without
+  // EPOLLEXCLUSIVE.
+  struct epoll_event event = {};
+  event.events = EPOLLIN;
+  EXPECT_THAT(epoll_ctl(epollfd1.get(), EPOLL_CTL_ADD, epollfd.get(), &event),
+              SyscallFailsWithErrno(ELOOP));
+  event.events = EPOLLIN | EPOLLEXCLUSIVE;
+  EXPECT_THAT(epoll_ctl(epollfd1.get(), EPOLL_CTL_ADD, epollfd.get(), &event),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+// Only EPOLLIN, EPOLLOUT, EPOLLERR, EPOLLHUP, EPOLLWAKEUP and EPOLLET may be
+// combined with EPOLLEXCLUSIVE in EPOLL_CTL_ADD; any other bit, defined or
+// not, fails with EINVAL.
+TEST(EpollTest, ExclusiveAddInvalidBitsEINVAL) {
+  auto epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+
+  const uint32_t kBadBits[] = {
+      EPOLLONESHOT, EPOLLPRI,    EPOLLRDHUP, EPOLLRDNORM, EPOLLRDBAND,
+      EPOLLWRNORM,  EPOLLWRBAND, EPOLLMSG,   1u << 20,
+  };
+  for (uint32_t bad : kBadBits) {
+    SCOPED_TRACE(::testing::Message() << std::hex << std::showbase << bad);
+    auto efd = ASSERT_NO_ERRNO_AND_VALUE(NewEventFD());
+    struct epoll_event event = {};
+    event.events = EPOLLIN | EPOLLEXCLUSIVE | bad;
+    EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_ADD, efd.get(), &event),
+                SyscallFailsWithErrno(EINVAL));
+
+    // The failed add did not register anything.
+    event.events = EPOLLIN;
+    EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_ADD, efd.get(), &event),
+                SyscallSucceeds());
+  }
+}
+
+// The EPOLLEXCLUSIVE bit check precedes the check for an existing interest.
+TEST(EpollTest, ExclusiveAddInvalidBitsExistingEINVAL) {
+  auto epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  auto efd = ASSERT_NO_ERRNO_AND_VALUE(NewEventFD());
+  ASSERT_NO_ERRNO(RegisterEpollFD(epollfd.get(), efd.get(), EPOLLIN, 0));
+
+  struct epoll_event event = {};
+  event.events = EPOLLIN | EPOLLEXCLUSIVE | EPOLLONESHOT;
+  EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_ADD, efd.get(), &event),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+// EPOLLEXCLUSIVE may be used alone or combined with EPOLLIN, EPOLLOUT,
+// EPOLLERR, EPOLLHUP, EPOLLWAKEUP and EPOLLET. EPOLLWAKEUP is accepted even
+// without CAP_BLOCK_SUSPEND, which only causes it to be ignored.
+TEST(EpollTest, ExclusiveAddValidBits) {
+  auto epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+
+  const uint32_t kGoodEvents[] = {
+      EPOLLEXCLUSIVE,
+      EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLET | EPOLLEXCLUSIVE,
+      EPOLLIN | EPOLLWAKEUP | EPOLLEXCLUSIVE,
+  };
+  for (uint32_t events : kGoodEvents) {
+    SCOPED_TRACE(::testing::Message() << std::hex << std::showbase << events);
+    auto efd = ASSERT_NO_ERRNO_AND_VALUE(NewEventFD());
+    struct epoll_event event = {};
+    event.events = events;
+    EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_ADD, efd.get(), &event),
+                SyscallSucceeds());
+  }
+}
+
+// An interest added with EPOLLEXCLUSIVE cannot be modified, whatever the new
+// event is.
+TEST(EpollTest, ExclusiveInterestModEINVAL) {
+  auto epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  auto efd = ASSERT_NO_ERRNO_AND_VALUE(NewEventFD());
+
+  struct epoll_event event = {};
+  event.events = EPOLLIN | EPOLLEXCLUSIVE;
+  event.data.u64 = kMagicConstant;
+  ASSERT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_ADD, efd.get(), &event),
+              SyscallSucceeds());
+
+  event.events = EPOLLIN;
+  EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_MOD, efd.get(), &event),
+              SyscallFailsWithErrno(EINVAL));
+  event.events = EPOLLOUT;
+  EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_MOD, efd.get(), &event),
+              SyscallFailsWithErrno(EINVAL));
+
+  // The interest is unchanged: it does not report EPOLLOUT, although the
+  // eventfd is writable.
+  struct epoll_event result = {};
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), &result, 1, 0),
+              SyscallSucceedsWithValue(0));
+}
+
+// Adding the same exclusive interest twice fails with EEXIST.
+TEST(EpollTest, ExclusiveAddTwiceEEXIST) {
+  auto epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  auto efd = ASSERT_NO_ERRNO_AND_VALUE(NewEventFD());
+
+  struct epoll_event event = {};
+  event.events = EPOLLIN | EPOLLEXCLUSIVE;
+  ASSERT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_ADD, efd.get(), &event),
+              SyscallSucceeds());
+  EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_ADD, efd.get(), &event),
+              SyscallFailsWithErrno(EEXIST));
+}
+
+// An exclusive interest can be deleted, and then added again.
+TEST(EpollTest, ExclusiveInterestDelete) {
+  auto epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  auto efd = ASSERT_NO_ERRNO_AND_VALUE(NewEventFD());
+
+  struct epoll_event event = {};
+  event.events = EPOLLIN | EPOLLEXCLUSIVE;
+  ASSERT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_ADD, efd.get(), &event),
+              SyscallSucceeds());
+  EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_DEL, efd.get(), nullptr),
+              SyscallSucceeds());
+  EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_DEL, efd.get(), nullptr),
+              SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_ADD, efd.get(), &event),
+              SyscallSucceeds());
+}
+
+// An exclusive interest reports EPOLLIN when the file becomes readable.
+TEST(EpollTest, ExclusiveInterestReportsEPOLLIN) {
+  auto epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  auto efd = ASSERT_NO_ERRNO_AND_VALUE(NewEventFD());
+
+  struct epoll_event event = {};
+  event.events = EPOLLIN | EPOLLEXCLUSIVE;
+  event.data.u64 = kMagicConstant;
+  ASSERT_THAT(epoll_ctl(epollfd.get(), EPOLL_CTL_ADD, efd.get(), &event),
+              SyscallSucceeds());
+
+  struct epoll_event result = {};
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), &result, 1, 0),
+              SyscallSucceedsWithValue(0));
+
+  uint64_t one = 1;
+  ASSERT_THAT(write(efd.get(), &one, sizeof(one)),
+              SyscallSucceedsWithValue(sizeof(one)));
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), &result, 1, 5000),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(result.events, static_cast<uint32_t>(EPOLLIN));
+  EXPECT_EQ(result.data.u64, kMagicConstant);
 }
 
 }  // namespace

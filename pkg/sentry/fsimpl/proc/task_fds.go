@@ -29,19 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
-func getTaskFD(t *kernel.Task, fd int32) (*vfs.FileDescription, kernel.FDFlags) {
-	var (
-		file  *vfs.FileDescription
-		flags kernel.FDFlags
-	)
-	t.WithMuLocked(func(t *kernel.Task) {
-		if fdt := t.FDTable(); fdt != nil {
-			file, flags = fdt.Get(fd)
-		}
-	})
-	return file, flags
-}
-
+// +checklocksexclude:t.mu
 func taskFDExists(ctx context.Context, fs *filesystem, t *kernel.Task, fd int32) bool {
 	var exists bool
 	t.WithMuLocked(func(task *kernel.Task) {
@@ -65,6 +53,8 @@ type fdDir struct {
 }
 
 // IterDirents implements kernfs.inodeDirectory.IterDirents.
+//
+// +checklocksexclude:i.task.mu
 func (i *fdDir) IterDirents(ctx context.Context, mnt *vfs.Mount, cb vfs.IterDirentsCallback, offset, relOffset int64) (int64, error) {
 	var fds []int32
 	i.task.WithMuLocked(func(t *kernel.Task) {
@@ -131,25 +121,25 @@ func (fs *filesystem) newFDDirInode(ctx context.Context, task *kernel.Task) kern
 			produceSymlink: true,
 		},
 	}
-	inode.InodeAttrs.Init(ctx, task.Credentials(), linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), linux.ModeDirectory|0500)
+	inode.InodeAttrs.Init(ctx, taskOwnerCreds(task), linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), linux.ModeDirectory|0500)
 	inode.InitRefs()
 	inode.OrderedChildren.Init(kernfs.OrderedChildrenOptions{})
 	return inode
 }
 
 // IterDirents implements kernfs.inodeDirectory.IterDirents.
+//
+// +checklocksexclude:i.fdDir.task.mu
 func (i *fdDirInode) IterDirents(ctx context.Context, mnt *vfs.Mount, cb vfs.IterDirentsCallback, offset, relOffset int64) (int64, error) {
 	return i.fdDir.IterDirents(ctx, mnt, cb, offset, relOffset)
 }
 
 // Lookup implements kernfs.inodeDirectory.Lookup.
+//
+// +checklocksexclude:i.fdDir.task.mu
 func (i *fdDirInode) Lookup(ctx context.Context, name string) (kernfs.Inode, error) {
-	fdInt, err := strconv.ParseInt(name, 10, 32)
-	if err != nil {
-		return nil, linuxerr.ENOENT
-	}
-	fd := int32(fdInt)
-	if !taskFDExists(ctx, i.fs, i.task, fd) {
+	fd, ok := parseIDName(name)
+	if !ok || !taskFDExists(ctx, i.fs, i.task, fd) {
 		return nil, linuxerr.ENOENT
 	}
 	return i.fs.newFDSymlink(ctx, i.task, fd, i.fs.NextIno()), nil
@@ -218,15 +208,16 @@ func (fs *filesystem) newFDSymlink(ctx context.Context, task *kernel.Task, fd in
 		task: task,
 		fd:   fd,
 	}
-	inode.Init(ctx, task.Credentials(), linux.UNNAMED_MAJOR, fs.devMinor, ino, linux.ModeSymlink|0777)
+	inode.Init(ctx, taskOwnerCreds(task), linux.UNNAMED_MAJOR, fs.devMinor, ino, linux.ModeSymlink|0777)
 	return inode
 }
 
+// +checklocksexclude:s.task.mu
 func (s *fdSymlink) Readlink(ctx context.Context, _ *vfs.Mount) (string, error) {
 	if !kernel.ContextCanTrace(ctx, s.task, false) {
 		return "", linuxerr.EACCES
 	}
-	file, _ := getTaskFD(s.task, s.fd)
+	file, _ := s.task.GetFileAndFlags(s.fd)
 	if file == nil {
 		return "", linuxerr.ENOENT
 	}
@@ -238,21 +229,25 @@ func (s *fdSymlink) Readlink(ctx context.Context, _ *vfs.Mount) (string, error) 
 	return s.task.Kernel().VFS().PathnameWithDeleted(ctx, root, file.VirtualDentry())
 }
 
+// +checklocksexclude:s.task.mu
 func (s *fdSymlink) Getlink(ctx context.Context, mnt *vfs.Mount) (vfs.VirtualDentry, string, error) {
 	if !kernel.ContextCanTrace(ctx, s.task, false) {
 		return vfs.VirtualDentry{}, "", linuxerr.EACCES
 	}
-	file, _ := getTaskFD(s.task, s.fd)
+	file, _ := s.task.GetFileAndFlags(s.fd)
 	if file == nil {
 		return vfs.VirtualDentry{}, "", linuxerr.ENOENT
 	}
-	defer s.fs.SafeDecRefFD(ctx, file)
+	// kernfs calls Getlink with Filesystem.mu locked.
+	defer s.fs.DeferDecRefFD(file)
 	vd := file.VirtualDentry()
 	vd.IncRef()
 	return vd, "", nil
 }
 
 // Valid implements kernfs.Inode.Valid.
+//
+// +checklocksexclude:s.task.mu
 func (s *fdSymlink) Valid(ctx context.Context, parent *kernfs.Dentry, name string) bool {
 	return taskFDExists(ctx, s.fs, s.task, s.fd)
 }
@@ -284,20 +279,18 @@ func (fs *filesystem) newFDInfoDirInode(ctx context.Context, task *kernel.Task) 
 			task: task,
 		},
 	}
-	inode.InodeAttrs.Init(ctx, task.Credentials(), linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), linux.ModeDirectory|0555)
+	inode.InodeAttrs.Init(ctx, taskOwnerCreds(task), linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), linux.ModeDirectory|0555)
 	inode.InitRefs()
 	inode.OrderedChildren.Init(kernfs.OrderedChildrenOptions{})
 	return inode
 }
 
 // Lookup implements kernfs.inodeDirectory.Lookup.
+//
+// +checklocksexclude:i.fdDir.task.mu
 func (i *fdInfoDirInode) Lookup(ctx context.Context, name string) (kernfs.Inode, error) {
-	fdInt, err := strconv.ParseInt(name, 10, 32)
-	if err != nil {
-		return nil, linuxerr.ENOENT
-	}
-	fd := int32(fdInt)
-	if !taskFDExists(ctx, i.fs, i.task, fd) {
+	fd, ok := parseIDName(name)
+	if !ok || !taskFDExists(ctx, i.fs, i.task, fd) {
 		return nil, linuxerr.ENOENT
 	}
 	data := &fdInfoData{
@@ -305,10 +298,12 @@ func (i *fdInfoDirInode) Lookup(ctx context.Context, name string) (kernfs.Inode,
 		task: i.task,
 		fd:   fd,
 	}
-	return i.fs.newTaskOwnedInode(ctx, i.task, i.fs.NextIno(), 0444, data), nil
+	return i.fs.newFDInfoInode(ctx, i.task, data), nil
 }
 
 // IterDirents implements Inode.IterDirents.
+//
+// +checklocksexclude:i.fdDir.task.mu
 func (i *fdInfoDirInode) IterDirents(ctx context.Context, mnt *vfs.Mount, cb vfs.IterDirentsCallback, offset, relOffset int64) (newOffset int64, err error) {
 	return i.fdDir.IterDirents(ctx, mnt, cb, offset, relOffset)
 }
@@ -324,9 +319,49 @@ func (i *fdInfoDirInode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *ker
 	return fd.VFSFileDescription(), nil
 }
 
+// CheckPermissions implements kernfs.Inode.CheckPermissions.
+//
+// ptrace read access is required, then the mode check applies.
+// See fs/proc/fd.c:proc_fdinfo_permission.
+//
+// +checklocksexclude:i.fdDir.task.mu
+func (i *fdInfoDirInode) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if !kernel.ContextCanTrace(ctx, i.task, false /* attach */) {
+		return linuxerr.EACCES
+	}
+	return i.InodeAttrs.CheckPermissions(ctx, creds, ats)
+}
+
 // DecRef implements kernfs.Inode.DecRef.
 func (i *fdInfoDirInode) DecRef(ctx context.Context) {
 	i.fdInfoDirInodeRefs.DecRef(func() { i.Destroy(ctx) })
+}
+
+// fdInfoInode is the inode for a file in /proc/[pid]/fdinfo.
+//
+// +stateify savable
+type fdInfoInode struct {
+	taskOwnedInode
+}
+
+var _ kernfs.Inode = (*fdInfoInode)(nil)
+
+func (fs *filesystem) newFDInfoInode(ctx context.Context, task *kernel.Task, data *fdInfoData) kernfs.Inode {
+	owned := fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, data).(*taskOwnedInode)
+	return &fdInfoInode{taskOwnedInode: *owned}
+}
+
+// CheckPermissions implements kernfs.Inode.CheckPermissions.
+//
+// ptrace read access is required, then the mode check applies.
+// See fs/proc/fd.c:proc_fdinfo_permission.
+//
+// +checklocksexclude:i.owner.mu
+func (i *fdInfoInode) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if !kernel.ContextCanTrace(ctx, i.owner, false /* attach */) {
+		return linuxerr.EACCES
+	}
+	return i.taskOwnedInode.CheckPermissions(ctx, creds, ats)
 }
 
 // fdInfoData implements vfs.DynamicBytesSource for /proc/[pid]/fdinfo/[fd].
@@ -343,8 +378,10 @@ type fdInfoData struct {
 var _ dynamicInode = (*fdInfoData)(nil)
 
 // Generate implements vfs.DynamicBytesSource.Generate.
+//
+// +checklocksexclude:d.task.mu
 func (d *fdInfoData) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	file, descriptorFlags := getTaskFD(d.task, d.fd)
+	file, descriptorFlags := d.task.GetFileAndFlags(d.fd)
 	if file == nil {
 		return linuxerr.ENOENT
 	}
@@ -376,6 +413,8 @@ func (d *fdInfoData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 }
 
 // Valid implements kernfs.Inode.Valid.
+//
+// +checklocksexclude:d.task.mu
 func (d *fdInfoData) Valid(ctx context.Context, parent *kernfs.Dentry, name string) bool {
 	return taskFDExists(ctx, d.fs, d.task, d.fd)
 }

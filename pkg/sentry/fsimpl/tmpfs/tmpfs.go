@@ -30,8 +30,6 @@
 package tmpfs
 
 import (
-	"archive/tar"
-	"bytes"
 	"fmt"
 	"io"
 	"math"
@@ -66,6 +64,7 @@ const (
 	optUID      = "uid"
 	optGID      = "gid"
 	optNoSwap   = "noswap"
+	optHuge     = "huge"
 )
 
 // FilesystemType implements vfs.FilesystemType.
@@ -96,6 +95,10 @@ type filesystem struct {
 	// usage is the memory accounting category under which pages backing
 	// files in this filesystem are accounted.
 	usage usage.MemoryKind
+
+	// huge is true if regular files in this filesystem may be hugepage-backed,
+	// as the files backing shared anonymous mappings are. Immutable.
+	huge bool
 
 	// mu serializes changes to the Dentry tree.
 	mu filesystemRWMutex `state:"nosave"`
@@ -128,6 +131,10 @@ type filesystem struct {
 	// allowXattrPrefix is a set of xattr namespace prefixes that this
 	// tmpfs mount will allow. It is immutable.
 	allowXattrPrefix map[string]struct{}
+
+	// tarNanosecondTimestamps is FilesystemOpts.TarNanosecondTimestamps. It is
+	// immutable.
+	tarNanosecondTimestamps bool
 
 	// ovlWhiteout is the shared overlay whiteout device. It is protected by mu.
 	ovlWhiteout *deviceFile
@@ -177,6 +184,10 @@ type FilesystemOpts struct {
 	// tmpfs mount will allow.
 	AllowXattrPrefix []string
 
+	// TarNanosecondTimestamps makes tar archives of this filesystem keep
+	// nanosecond modification times. Otherwise they are rounded to seconds.
+	TarNanosecondTimestamps bool
+
 	// SourceTar is the source tar file to be untarred into the tmpfs.
 	// Ownership is transferred to GetFilesystem, whether or not it returns an
 	// error. If SourceTarFSCheckpoint is true, SourceTar was produced by a
@@ -219,7 +230,7 @@ func getDefaultInodeLimit(disable bool) uint64 {
 		return 0
 	}
 
-	return totalHostMem / hostarch.PageSize / 2
+	return (totalHostMem >> hostarch.PageShift) / 2
 }
 
 // GetFilesystem implements vfs.FilesystemType.GetFilesystem.
@@ -232,14 +243,16 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	disableDefaultSizeLimit := false
 	newFSType := vfs.FilesystemType(&fstype)
 
-	// By default we support only "trusted" and "user" namespaces. Linux
-	// also supports "security" and (if configured) POSIX ACL namespaces
-	// "system.posix_acl_access" and "system.posix_acl_default".
+	// By default we support only "trusted", "user", and "system" namespaces.
+	// Linux also supports "security".
 	allowXattrPrefix := map[string]struct{}{
 		linux.XATTR_TRUSTED_PREFIX: {},
 		linux.XATTR_USER_PREFIX:    {},
 		// Only the "security.capability" xattr is supported.
 		linux.XATTR_SECURITY_PREFIX: {},
+		// Only the system.posix_acl_access and system.posix_acl_default
+		// xattrs are supported.
+		linux.XATTR_SYSTEM_PREFIX: {},
 	}
 
 	tmpfsOpts, tmpfsOptsOk := opts.InternalData.(FilesystemOpts)
@@ -267,10 +280,11 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		rootMode = 01777
 	}
 
-	maxSizeInPages := getDefaultSizeLimit(disableDefaultSizeLimit) / hostarch.PageSize
+	maxSizeInPages := getDefaultSizeLimit(disableDefaultSizeLimit) >> hostarch.PageShift
 	maxInodes := getDefaultInodeLimit(disableDefaultSizeLimit)
-	rootKUID := creds.EffectiveKUID
-	rootKGID := creds.EffectiveKGID
+	rootKUID := creds.FilesystemKUID
+	rootKGID := creds.FilesystemKGID
+	huge := false
 
 	printedOptsMap := make(map[string]string)
 
@@ -293,7 +307,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 					ctx.Warningf("tmpfs.FilesystemType.GetFilesystem: Pages RoundUp Overflow error")
 					return nil, nil, linuxerr.EINVAL
 				}
-				printedSize = (maxSizeInPages*hostarch.PageSize + 1023) / 1024
+				printedSize = (maxSizeInPages*uint64(hostarch.PageSize) + 1023) / 1024
 			} else {
 				maxSizeInPages = math.MaxInt64
 				printedSize = 0
@@ -311,7 +325,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 				return nil, nil, linuxerr.EINVAL
 			}
 			maxSizeInPages = maxBlocks
-			printedSize := (maxSizeInPages*hostarch.PageSize + 1023) / 1024
+			printedSize := (maxSizeInPages*uint64(hostarch.PageSize) + 1023) / 1024
 			printedOptsMap[optSize] = fmt.Sprintf("size=%vk", printedSize)
 
 		case optNrInodes:
@@ -368,6 +382,24 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		case optNoSwap:
 			// Accept, but ignore, noswap.
 
+		case optHuge:
+			switch value {
+			case "always", "within_size":
+				// Fills allocate huge pages only for hugepage-aligned ranges
+				// within a file's size, so these behave the same.
+				huge = true
+			case "never", "advise":
+				// Hugepage advice on mappings isn't tracked, so advise can't
+				// enable huge pages.
+				huge = false
+			default:
+				ctx.Warningf("tmpfs.FilesystemType.GetFilesystem: invalid huge: %q", value)
+				return nil, nil, linuxerr.EINVAL
+			}
+			if value != "never" {
+				printedOptsMap[optHuge] = fmt.Sprintf("huge=%s", value)
+			}
+
 		default:
 			ctx.Warningf("tmpfs.FilesystemType.GetFilesystem: unknown option: %s", key)
 			return nil, nil, linuxerr.EINVAL
@@ -375,7 +407,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 
 	var printedOpts []string
-	for _, key := range []string{optSize, optNrInodes, optMode, optUID, optGID} {
+	for _, key := range []string{optSize, optNrInodes, optMode, optUID, optGID, optHuge} {
 		if val, ok := printedOptsMap[key]; ok {
 			printedOpts = append(printedOpts, val)
 		}
@@ -396,11 +428,13 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		devMinor:         devMinor,
 		mopts:            strings.Join(printedOpts, ","),
 		usage:            memUsage,
+		huge:             huge,
 		maxFilenameLen:   linux.NAME_MAX,
 		maxSizeInPages:   maxSizeInPages,
 		maxInodes:        maxInodes,
 		allowXattrPrefix: allowXattrPrefix,
 	}
+	fs.tarNanosecondTimestamps = tmpfsOpts.TarNanosecondTimestamps
 	fs.vfsfs.Init(vfsObj, newFSType, &fs)
 	if tmpfsOptsOk && tmpfsOpts.MaxFilenameLen > 0 {
 		fs.maxFilenameLen = tmpfsOpts.MaxFilenameLen
@@ -435,14 +469,9 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	if tmpfsOptsOk && tmpfsOpts.SourceTar != nil {
 		var cb tarReaderCallbacks
 		if tmpfsOpts.SourceTarFSCheckpoint {
-			cb = &fsckptTarReaderCallbacks{
-				fs:           &fs,
-				regularFiles: make(map[*tar.Header]*fsckptRegularFile),
-			}
+			cb = &fsckptTarReaderCallbacks{fs: &fs}
 		} else {
-			cb = &tarDefaultReaderCallbacks{
-				headerToContent: make(map[*tar.Header]*bytes.Buffer),
-			}
+			cb = tarDefaultReaderCallbacks{}
 		}
 		timeUntarStart := time.Now()
 		if err := fs.tarRead(ctx, tmpfsOpts.SourceTar, cb); err != nil {
@@ -502,8 +531,8 @@ func (d *dentry) releaseChildrenLocked(ctx context.Context) {
 func (fs *filesystem) statFS() linux.Statfs {
 	st := linux.Statfs{
 		Type:         linux.TMPFS_MAGIC,
-		BlockSize:    hostarch.PageSize,
-		FragmentSize: hostarch.PageSize,
+		BlockSize:    int64(hostarch.PageSize),
+		FragmentSize: int64(hostarch.PageSize),
 		NameLength:   linux.NAME_MAX,
 	}
 
@@ -556,6 +585,11 @@ type dentry struct {
 	inode *inode
 }
 
+// WriteCount implements vfs.WriteCounter.WriteCount.
+func (d *dentry) WriteCount() *vfs.WriteCount {
+	return &d.inode.writeCount
+}
+
 func (fs *filesystem) newDentry(inode *inode) *dentry {
 	d := &dentry{
 		inode: inode,
@@ -604,6 +638,11 @@ func (d *dentry) Watches() *vfs.Watches {
 	return &d.inode.watches
 }
 
+// LandlockSlot implements vfs.DentryImpl.LandlockSlot.
+func (d *dentry) LandlockSlot() vfs.LandlockSlot {
+	return &d.inode.landlock
+}
+
 // OnZeroWatches implements vfs.Dentry.OnZeroWatches.
 func (d *dentry) OnZeroWatches(context.Context) {}
 
@@ -631,12 +670,14 @@ type inode struct {
 
 	// Inode metadata. Writing multiple fields atomically requires holding
 	// mu, otherwise atomic operations can be used.
-	mu    inodeMutex          `state:"nosave"`
-	mode  atomicbitops.Uint32 // file type and mode
-	nlink atomicbitops.Uint32 // protected by filesystem.mu instead of inode.mu
-	uid   atomicbitops.Uint32 // auth.KUID, but stored as raw uint32 for sync/atomic
-	gid   atomicbitops.Uint32 // auth.KGID, but ...
-	ino   uint64              // immutable
+	mu         inodeMutex                   `state:"nosave"`
+	mode       atomicbitops.Uint32          // file type and mode
+	accessACL  atomic.Pointer[vfs.PosixACL] `state:".(*vfs.PosixACL)"`
+	defaultACL atomic.Pointer[vfs.PosixACL] `state:".(*vfs.PosixACL)"`
+	nlink      atomicbitops.Uint32          // protected by filesystem.mu instead of inode.mu
+	uid        atomicbitops.Uint32          // auth.KUID, but stored as raw uint32 for sync/atomic
+	gid        atomicbitops.Uint32          // auth.KGID, but ...
+	ino        uint64                       // immutable
 
 	atime atomicbitops.Int64 // nanoseconds
 	btime atomicbitops.Int64 // nanoseconds
@@ -645,8 +686,16 @@ type inode struct {
 
 	locks vfs.FileLocks
 
+	// writeCount tracks write access to this inode's contents, and is used to
+	// prevent a file from being written while it is being executed. See
+	// vfs.WriteCount.
+	writeCount vfs.WriteCount
+
 	// Inotify watches for this inode.
 	watches vfs.Watches
+
+	// landlock holds the Landlock object of this inode.
+	landlock vfs.LandlockFileSlot
 
 	impl any // immutable
 }
@@ -655,6 +704,8 @@ const maxLinks = math.MaxUint32
 
 // init creates an inode and increments the total inode count associated with the filesystem.
 // Returns ENOSPC if the maximum inode count has been exhausted and no more inodes can be allocated.
+//
+// If parentDir is not nil, the setgid bit and default ACL will be inherited from parentDir.
 func (i *inode) init(impl any, fs *filesystem, kuid auth.KUID, kgid auth.KGID, mode linux.FileMode, parentDir *directory) error {
 	if mode.FileType() == 0 {
 		panic("file type is required in FileMode")
@@ -673,8 +724,35 @@ func (i *inode) init(impl any, fs *filesystem, kuid auth.KUID, kgid auth.KGID, m
 		}
 	}
 
-	i.fs = fs
+	// Inherit the parent's default mode and ACL as appropriate
 	i.mode = atomicbitops.FromUint32(uint32(mode))
+	if parentDir != nil && mode.FileType() != linux.ModeSymlink {
+		parentDefaultACL := parentDir.inode.defaultACL.Load()
+
+		if parentDefaultACL != nil {
+			// TODO(gvisor.dev/issues/13688): Linux only masks in the process's umask when creating
+			// in a directory with no default ACL. In gVisor, the umask is masked in by the syscall
+			// layer and not passed along to VFS and the filesystems, so skipping the umask in this
+			// case will require some refactoring.
+			//
+			// This will never lead to overly-permissive file permissions, only too-strict.
+
+			newACL := parentDefaultACL.MaskNewFileMode(uint16(mode))
+			equivMode, equiv := newACL.Mode()
+			if !equiv {
+				i.accessACL.Store(&newACL)
+			}
+			newMode := (uint16(equivMode) & linux.PermissionsMask) | (uint16(mode) &^ linux.PermissionsMask)
+			i.mode = atomicbitops.FromUint32(uint32(newMode))
+
+			if mode.IsDir() {
+				i.defaultACL.Store(parentDefaultACL)
+			}
+
+		}
+	}
+
+	i.fs = fs
 	i.uid = atomicbitops.FromUint32(uint32(kuid))
 	i.gid = atomicbitops.FromUint32(uint32(kgid))
 	i.ino = fs.nextInoMinusOne.Add(1)
@@ -759,7 +837,8 @@ func (i *inode) decRef(ctx context.Context) {
 
 func (i *inode) checkPermissions(creds *auth.Credentials, ats vfs.AccessTypes) error {
 	mode := linux.FileMode(i.mode.Load())
-	return vfs.GenericCheckPermissions(creds, ats, mode, auth.KUID(i.uid.Load()), auth.KGID(i.gid.Load()))
+	acl := i.accessACL.Load()
+	return vfs.GenericCheckPermissions(creds, ats, mode, acl, auth.KUID(i.uid.Load()), auth.KGID(i.gid.Load()))
 }
 
 // Go won't inline this function, and returning linux.Statx (which is quite
@@ -773,7 +852,7 @@ func (i *inode) statTo(stat *linux.Statx) {
 		linux.STATX_UID | linux.STATX_GID | linux.STATX_INO | linux.STATX_SIZE |
 		linux.STATX_BLOCKS | linux.STATX_ATIME | linux.STATX_BTIME |
 		linux.STATX_CTIME | linux.STATX_MTIME
-	stat.Blksize = hostarch.PageSize
+	stat.Blksize = uint32(hostarch.PageSize)
 	stat.Nlink = i.nlink.Load()
 	stat.UID = i.uid.Load()
 	stat.GID = i.gid.Load()
@@ -817,8 +896,16 @@ func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.
 		return linuxerr.EPERM
 	}
 	mode := linux.FileMode(i.mode.Load())
-	if err := vfs.CheckSetStat(ctx, creds, opts, mode, auth.KUID(i.uid.Load()), auth.KGID(i.gid.Load())); err != nil {
+	if err := vfs.CheckSetStat(ctx, creds, opts, mode, i.accessACL.Load(), auth.KUID(i.uid.Load()), auth.KGID(i.gid.Load())); err != nil {
 		return err
+	}
+	if opts.NeedWritePerm {
+		// truncate(2), unlike ftruncate(2), acquires write access to the file
+		// and so fails with ETXTBSY if it is being executed. See
+		// fs/open.c:do_sys_truncate().
+		if err := i.writeCount.CheckWrite(); err != nil {
+			return err
+		}
 	}
 
 	i.mu.Lock()
@@ -853,18 +940,34 @@ func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.
 
 	clearSID := opts.ClearPrivs
 	if mask&linux.STATX_MODE != 0 {
+		// Compute a new ACL (and equivalent mode) from the specified stat.Mode.
+		acl := i.accessACL.Load()
+		newPerm := stat.Mode & linux.PermissionsMask
+		if acl != nil {
+			newACL := acl.Chmod(uint16(stat.Mode & linux.PermissionsMask))
+			var equiv bool
+			newPerm, equiv = newACL.Mode()
+
+			if !equiv {
+				i.accessACL.Store(&newACL)
+			} else {
+				i.accessACL.Store(nil)
+			}
+		}
+
+		// Swap in the new (or equivalent, if updating an ACL) mode.
 		for {
-			old := i.mode.Load()
-			ft := old & linux.S_IFMT
-			newMode := ft | uint32(stat.Mode & ^uint16(linux.S_IFMT))
+			oldMode := i.mode.Load()
+			newMode := uint32(oldMode&linux.FileTypeMask) | uint32(stat.Mode&^(linux.FileTypeMask|linux.PermissionsMask)) | uint32(newPerm&linux.PermissionsMask)
 			if clearSID {
 				newMode = vfs.ClearSUIDAndSGID(newMode)
 			}
-			if swapped := i.mode.CompareAndSwap(old, newMode); swapped {
+			if swapped := i.mode.CompareAndSwap(oldMode, newMode); swapped {
 				clearSID = false
 				break
 			}
 		}
+
 		needsCtimeBump = true
 	}
 	now := i.fs.clock.Now().Nanoseconds()
@@ -1012,19 +1115,45 @@ func (i *inode) checkXattrPrefix(name string) error {
 }
 
 func (i *inode) listXattr(creds *auth.Credentials, size uint64) ([]string, error) {
-	return i.xattrs.ListXattr(creds, size)
+	xattrs, err := i.xattrs.ListXattr(creds, size)
+	if err != nil {
+		return nil, err
+	}
+
+	if i.accessACL.Load() != nil {
+		xattrs = append(xattrs, linux.XATTR_NAME_POSIX_ACL_ACCESS)
+	}
+	if i.defaultACL.Load() != nil {
+		xattrs = append(xattrs, linux.XATTR_NAME_POSIX_ACL_DEFAULT)
+	}
+
+	return xattrs, nil
 }
 
 func (i *inode) getXattr(creds *auth.Credentials, opts *vfs.GetXattrOptions) (string, error) {
-	if err := i.checkXattrPrefix(opts.Name); err != nil {
-		return "", err
-	}
 	mode := linux.FileMode(i.mode.Load())
 	kuid := auth.KUID(i.uid.Load())
 	kgid := auth.KGID(i.gid.Load())
-	if err := vfs.GenericCheckPermissions(creds, vfs.MayRead, mode, kuid, kgid); err != nil {
+
+	// Linux requires read permission for xattr reads outside the security.*,
+	// system.*, and trusted.* namespaces, and applies the check before any
+	// handler-specific rejection; see fs/xattr.c:xattr_permission().
+	if vfs.XattrReadNeedsFilePermission(opts.Name) {
+		acl := i.accessACL.Load()
+		if err := vfs.GenericCheckPermissions(creds, vfs.MayRead, mode, acl, kuid, kgid); err != nil {
+			return "", err
+		}
+	}
+	if err := i.checkXattrPrefix(opts.Name); err != nil {
 		return "", err
 	}
+
+	if strings.HasPrefix(opts.Name, linux.XATTR_SYSTEM_PREFIX) {
+		// Handle POSIX ACL xattrs
+		xattr, err := vfs.ACLGetXattr(creds, opts, mode, i.accessACL.Load(), i.defaultACL.Load())
+		return xattr, err
+	}
+
 	return i.xattrs.GetXattr(creds, mode, kuid, opts)
 }
 
@@ -1035,7 +1164,22 @@ func (i *inode) setXattr(creds *auth.Credentials, opts *vfs.SetXattrOptions) err
 	mode := linux.FileMode(i.mode.Load())
 	kuid := auth.KUID(i.uid.Load())
 	kgid := auth.KGID(i.gid.Load())
-	if err := vfs.GenericCheckPermissions(creds, vfs.MayWrite, mode, kuid, kgid); err != nil {
+
+	if strings.HasPrefix(opts.Name, linux.XATTR_SYSTEM_PREFIX) {
+		// Handle POSIX ACLs
+
+		acl, aclType, err := vfs.ACLSetXattr(creds, opts, mode, kuid)
+		if err != nil {
+			return err
+		}
+
+		// Set the ACL
+		_, _, err = i.setPosixACL(creds, aclType, acl, true /* clearSGID */)
+		return err
+	}
+
+	acl := i.accessACL.Load()
+	if err := vfs.GenericCheckPermissions(creds, vfs.MayWrite, mode, acl, kuid, kgid); err != nil {
 		return err
 	}
 	return i.xattrs.SetXattr(creds, mode, kuid, kgid, opts)
@@ -1046,12 +1190,79 @@ func (i *inode) removeXattr(creds *auth.Credentials, name string) error {
 		return err
 	}
 	mode := linux.FileMode(i.mode.Load())
+	acl := i.accessACL.Load()
 	kuid := auth.KUID(i.uid.Load())
 	kgid := auth.KGID(i.gid.Load())
-	if err := vfs.GenericCheckPermissions(creds, vfs.MayWrite, mode, kuid, kgid); err != nil {
+
+	if strings.HasPrefix(name, linux.XATTR_SYSTEM_PREFIX) {
+		aclType, err := vfs.ACLRemoveXattr(creds, name, mode, kuid)
+		if err != nil {
+			return err
+		}
+
+		// Clear the ACL
+		_, _, err = i.setPosixACL(creds, aclType, nil /* acl */, true /* clearSGID */)
 		return err
 	}
+
+	if err := vfs.GenericCheckPermissions(creds, vfs.MayWrite, mode, acl, kuid, kgid); err != nil {
+		return err
+	}
+
 	return i.xattrs.RemoveXattr(creds, mode, kuid, name)
+}
+
+func (i *inode) setPosixACL(creds *auth.Credentials, t vfs.ACLType, acl *vfs.PosixACL, clearSGID bool) (*vfs.PosixACL, linux.FileMode, error) {
+	kuid := auth.KUID(i.uid.Load())
+	kgid := auth.KGID(i.gid.Load())
+	mode := linux.FileMode(i.mode.Load())
+
+	// Update ctime
+	if t != vfs.DefaultACL || mode.IsDir() {
+		// Skip ctime update for clearing default ACLs on non-directories,
+		// since this does not change anything
+		now := i.fs.clock.Now().Nanoseconds()
+		i.ctime.Store(now)
+	}
+
+	switch t {
+	case vfs.AccessACL:
+		i.mu.Lock()
+		defer i.mu.Unlock()
+
+		// If acl == nil, use the current mode. We still need to enter the loop to
+		// potentially clear the SGID bit.
+		mode, equiv := uint16(i.mode.Load()), true
+		if acl != nil {
+			// Otherwise if an ACL is provided, compute the equivalent mode from it.
+			mode, equiv = acl.Mode()
+		}
+		var newMode uint32
+		for {
+			old := i.mode.Load()
+			newMode = (old &^ linux.PermissionsMask) | uint32(mode)
+			if clearSGID && vfs.ShouldClearSGID(creds, linux.FileMode(newMode), kuid, kgid) {
+				newMode &^= linux.S_ISGID
+			}
+			if swapped := i.mode.CompareAndSwap(old, newMode); swapped {
+				break
+			}
+		}
+
+		if equiv {
+			// If the ACL can be represented simply as a mode, no need for the ACL.
+			i.accessACL.Store(nil)
+			return nil, linux.FileMode(newMode), nil
+		}
+		// Otherwise, store the ACL too for permission checking.
+		i.accessACL.Store(acl)
+		return acl, linux.FileMode(newMode), nil
+	case vfs.DefaultACL:
+		i.defaultACL.Store(acl)
+		return acl, linux.FileMode(i.mode.Load()), nil
+	}
+
+	return nil, 0, linuxerr.EOPNOTSUPP
 }
 
 // fileDescription is embedded by tmpfs implementations of
@@ -1113,9 +1324,26 @@ func (fd *fileDescription) RemoveXattr(ctx context.Context, name string) error {
 	return fd.dentry().inode.removeXattr(auth.CredentialsFromContext(ctx), name)
 }
 
+// GetPosixACL implements vfs.FileDescriptionImpl.GetPosixACL.
+func (fd *fileDescription) GetPosixACL(ctx context.Context, t vfs.ACLType) (*vfs.PosixACL, error) {
+	switch t {
+	case vfs.AccessACL:
+		return fd.dentry().inode.accessACL.Load(), nil
+	case vfs.DefaultACL:
+		return fd.dentry().inode.defaultACL.Load(), nil
+	default:
+		return nil, linuxerr.EOPNOTSUPP
+	}
+}
+
+// SetPosixACL implements vfs.FileDescriptionImpl.SetPosixACL.
+func (fd *fileDescription) SetPosixACL(ctx context.Context, t vfs.ACLType, acl *vfs.PosixACL, clearSGID bool) (*vfs.PosixACL, linux.FileMode, error) {
+	return fd.dentry().inode.setPosixACL(auth.CredentialsFromContext(ctx), t, acl, clearSGID)
+}
+
 // Sync implements vfs.FileDescriptionImpl.Sync. It does nothing because all
 // filesystem state is in-memory.
-func (*fileDescription) Sync(context.Context) error {
+func (*fileDescription) Sync(context.Context, vfs.SyncOptions) error {
 	return nil
 }
 

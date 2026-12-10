@@ -21,7 +21,9 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	"net/netip"
 	"os"
+	"sync"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -323,6 +325,54 @@ func TestV4ReadOnV4(t *testing.T) {
 
 	// Test acceptance.
 	testRead(c, context.UnicastV4)
+
+	// Leave Resume and packet delivery unordered so race builds check thaw.
+	payload := []byte("resume")
+	packet := context.BuildUDPPacket(payload, context.UnicastV4, context.Incoming, testTOS, testTTL, false)
+	resumable := c.EP.(stack.ResumableEndpoint)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		<-start
+		resumable.Resume()
+	})
+	wg.Go(func() {
+		<-start
+		c.InjectPacket(ipv4.ProtocolNumber, packet)
+	})
+	close(start)
+	wg.Wait()
+	c.ReadFromEndpointExpectSuccess(payload, context.UnicastV4)
+}
+
+// TestV4ReadOnV4WithTrailingPadding tests that IP payload padding is trimmed
+// from UDP packets.
+func TestV4ReadOnV4WithTrailingPadding(t *testing.T) {
+	c := context.New(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4})
+	defer c.Cleanup()
+
+	c.CreateEndpointForFlow(context.UnicastV4, udp.ProtocolNumber)
+
+	// Bind to wildcard.
+	if err := c.EP.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+		c.T.Fatalf("Bind failed: %s", err)
+	}
+
+	payload := newRandomPayload(arbitraryPayloadSize)
+	pkt := context.BuildUDPPacket(payload, context.UnicastV4, context.Incoming, testTOS, testTTL, false)
+
+	// Append extra padding bytes to the packet.
+	padding := make([]byte, 10)
+	pktWithPadding := append(pkt, padding...)
+
+	// Update IPv4 TotalLength and Checksum so the IP layer doesn't trim the padding.
+	ip := header.IPv4(pktWithPadding)
+	ip.SetTotalLength(uint16(len(pktWithPadding)))
+	ip.SetChecksum(0)
+	ip.SetChecksum(^ip.CalculateChecksum())
+
+	c.InjectPacket(header.IPv4ProtocolNumber, pktWithPadding)
+	c.ReadFromEndpointExpectSuccess(payload, context.UnicastV4)
 }
 
 // TestReadOnBoundToMulticast checks that an endpoint can bind to a multicast
@@ -1975,43 +2025,35 @@ func TestShutdownWrite(t *testing.T) {
 func TestOutgoingSubnetBroadcast(t *testing.T) {
 	const nicID1 = 1
 
-	ipv4Addr := tcpip.AddressWithPrefix{
-		Address:   tcpip.AddrFromSlice([]byte("\xc0\xa8\x01\x3a")),
-		PrefixLen: 24,
-	}
-	ipv4Subnet := ipv4Addr.Subnet()
-	ipv4SubnetBcast := ipv4Subnet.Broadcast()
+	ipv4Addr := netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 1, 58}), 24)
+
+	ipv4Subnet := ipv4Addr.Masked()
+	ipv4SubnetBcast := header.IPv4SubnetBroadcast(ipv4Subnet)
 	ipv4Gateway := testutil.MustParse4("192.168.1.1")
-	ipv4AddrPrefix31 := tcpip.AddressWithPrefix{
-		Address:   tcpip.AddrFromSlice([]byte("\xc0\xa8\x01\x3a")),
-		PrefixLen: 31,
-	}
-	ipv4Subnet31 := ipv4AddrPrefix31.Subnet()
-	ipv4Subnet31Bcast := ipv4Subnet31.Broadcast()
-	ipv4AddrPrefix32 := tcpip.AddressWithPrefix{
-		Address:   tcpip.AddrFromSlice([]byte("\xc0\xa8\x01\x3a")),
-		PrefixLen: 32,
-	}
-	ipv4Subnet32 := ipv4AddrPrefix32.Subnet()
-	ipv4Subnet32Bcast := ipv4Subnet32.Broadcast()
-	ipv6Addr := tcpip.AddressWithPrefix{
-		Address:   tcpip.AddrFromSlice([]byte("\x20\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01")),
-		PrefixLen: 64,
-	}
-	ipv6Subnet := ipv6Addr.Subnet()
-	ipv6SubnetBcast := ipv6Subnet.Broadcast()
-	remNetAddr := tcpip.AddressWithPrefix{
-		Address:   tcpip.AddrFromSlice([]byte("\x64\x0a\x7b\x18")),
-		PrefixLen: 24,
-	}
-	remNetSubnet := remNetAddr.Subnet()
-	remNetSubnetBcast := remNetSubnet.Broadcast()
+	ipv4AddrPrefix31 := netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 1, 58}), 31)
+
+	ipv4Subnet31 := ipv4AddrPrefix31.Masked()
+	ipv4Subnet31Bcast := header.IPv4SubnetBroadcast(ipv4Subnet31)
+	ipv4AddrPrefix32 := netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 1, 58}), 32)
+
+	ipv4Subnet32 := ipv4AddrPrefix32.Masked()
+	ipv4Subnet32Bcast := header.IPv4SubnetBroadcast(ipv4Subnet32)
+	ipv6Addr := netip.PrefixFrom(
+		netip.MustParseAddr("200a::1"),
+		64)
+
+	ipv6Subnet := ipv6Addr.Masked()
+	ipv6SubnetBcast := netip.MustParseAddr("200a::ffff:ffff:ffff:ffff")
+	remNetAddr := netip.PrefixFrom(netip.AddrFrom4([4]byte{100, 10, 123, 24}), 24)
+
+	remNetSubnet := remNetAddr.Masked()
+	remNetSubnetBcast := header.IPv4SubnetBroadcast(remNetSubnet)
 
 	tests := []struct {
 		name                 string
 		nicAddr              tcpip.ProtocolAddress
 		routes               []tcpip.Route
-		remoteAddr           tcpip.Address
+		remoteAddr           netip.Addr
 		requiresBroadcastOpt bool
 	}{
 		{
@@ -2115,7 +2157,7 @@ func TestOutgoingSubnetBroadcast(t *testing.T) {
 			s.SetRouteTable(test.routes)
 
 			var netProto tcpip.NetworkProtocolNumber
-			switch l := test.remoteAddr.Len(); l {
+			switch l := test.remoteAddr.BitLen() / 8; l {
 			case header.IPv4AddressSize:
 				netProto = header.IPv4ProtocolNumber
 			case header.IPv6AddressSize:
@@ -2370,6 +2412,41 @@ func TestSetExperimentOptionIPv6(t *testing.T) {
 	v := stack.PayloadSince(pkt.LinkHeader())
 	defer v.Release()
 	checker.IPv6WithExtHdr(t, v, checker.IPv6ExtHdr(checker.IPv6ExperimentHeader(expval)))
+}
+
+func TestForwarder(t *testing.T) {
+	c := context.New(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4})
+	defer c.Cleanup()
+
+	var handledEP tcpip.Endpoint
+	shouldHandle := true
+	fwd := udp.NewForwarder(c.Stack, func(r *udp.ForwarderRequest) bool {
+		if !shouldHandle {
+			return false
+		}
+		ep, err := r.CreateEndpoint(&c.WQ)
+		if err != nil {
+			t.Fatalf("r.CreateEndpoint(&c.WQ) failed: %s", err)
+		}
+		handledEP = ep
+		return true
+	})
+	c.Stack.SetTransportProtocolHandler(udp.ProtocolNumber, fwd.HandlePacket)
+
+	flow := context.UnicastV4
+	payload := newRandomPayload(arbitraryPayloadSize)
+	c.InjectPacket(flow.NetProto(), context.BuildUDPPacket(payload, flow, context.Incoming, testTOS, testTTL, false))
+	if handledEP == nil {
+		t.Fatal("Forwarder did not create endpoint")
+	}
+	c.EP = handledEP
+	c.ReadFromEndpointExpectSuccess(payload, flow)
+	handledEP.Close()
+	c.EP = nil
+
+	// Also test unhandled forwarder request (returning false) to ensure no PacketBuffer leak.
+	shouldHandle = false
+	c.InjectPacket(flow.NetProto(), context.BuildUDPPacket(payload, flow, context.Incoming, testTOS, testTTL, false))
 }
 
 func TestMain(m *testing.M) {

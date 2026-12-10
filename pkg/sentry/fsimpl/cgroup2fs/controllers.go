@@ -19,8 +19,8 @@ import (
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
-
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
@@ -61,6 +61,11 @@ type interfaceFile struct {
 	onEventCreated func(inode *eventFile)
 	showAtRoot     bool
 	ctrl           controller
+
+	// nsDelegatable marks files that remain writable on a cgroup namespace
+	// root from inside the namespace when the "nsdelegate" mount option is
+	// set.
+	nsDelegatable bool
 }
 
 type attachCtx struct {
@@ -101,7 +106,7 @@ type controller interface {
 func (c *cgroup) newController(cType kernel.Cgroup2Ctrl) controller {
 	var parent controller
 	if c.parent != nil {
-		parent = c.parent.ctrls[cType] // +checklocksforce: c.fs.treeMu is locked
+		parent = c.parent.ctrls[cType]
 		if parent == nil {
 			panic("unified cgroups inconsistency: parent controller is nil")
 		}
@@ -113,11 +118,15 @@ func (c *cgroup) newController(cType kernel.Cgroup2Ctrl) controller {
 		if parent != nil {
 			cpuParent = parent.(*cpu)
 		}
-		cpuCtrl := &cpu{c: c, parent: cpuParent}
-		cpuCtrl.weight.Store(100)
-		cpuCtrl.maxUSec.Store(math.MaxInt64)
-		cpuCtrl.periodUSec.Store(100000)
-		return cpuCtrl
+		cc := &cpu{
+			c:               c,
+			parent:          cpuParent,
+			baselineCharges: make(map[*kernel.Task]usage.CPUStats),
+		}
+		cc.weight.Store(100)
+		cc.maxUSec.Store(math.MaxInt64)
+		cc.periodUSec.Store(100000)
+		return cc
 	case kernel.Cgroup2Memory:
 		var memParent *memory
 		if parent != nil {

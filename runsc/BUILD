@@ -1,8 +1,19 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tools:defs.bzl", "go_binary", "go_cov")
+load("//tools:deps.bzl", "deps_test")
 
 package(
     default_applicable_licenses = ["//:license"],
     licenses = ["notice"],
+)
+
+filegroup(
+    name = "go_export_sources",
+    srcs = glob(
+        ["*.go"],
+        exclude = ["*_test.go"],
+    ),
+    visibility = ["//:__pkg__"],
 )
 
 go_binary(
@@ -11,12 +22,14 @@ go_binary(
     noasan = True,
     pure = True,
     tags = ["staging"],
-    visibility = [
-        "//visibility:public",
-    ],
+    # Do NOT add new visibility entries here.
+    # Users should depend on the gVisor release fileset,
+    # not on this target directly.
+    visibility = ["//:__subpackages__"],
     x_defs = {"gvisor.dev/gvisor/runsc/version.version": "{STABLE_VERSION}"},
     deps = [
         "//runsc/cli/maincli",
+        "//runsc/coretagprime",
         "//runsc/version",
     ],
 )
@@ -34,8 +47,10 @@ go_binary(
     ],
     x_defs = {"gvisor.dev/gvisor/runsc/version.version": "{STABLE_VERSION}"},
     deps = [
-        "//pkg/sentry/socket/plugin/stack",
+        "//pkg/sentry/socket/plugin/cgo",
         "//runsc/cli/maincli",
+        "//runsc/coretagprime",
+        "//runsc/sandbox",
         "//runsc/version",
     ],
 )
@@ -57,6 +72,7 @@ go_binary(
     name = "runsc-race",
     srcs = ["main.go"],
     gotags = ["lockdep"],
+    race = "on",
     static = True,
     visibility = [
         "//visibility:public",
@@ -64,7 +80,80 @@ go_binary(
     x_defs = {"gvisor.dev/gvisor/runsc/version.version": "{STABLE_VERSION}"},
     deps = [
         "//runsc/cli/maincli",
+        "//runsc/coretagprime",
         "//runsc/version",
+    ],
+)
+
+deps_test(
+    name = "runsc_deps_test",
+    allowed = [
+        # Sentry packages that runsc also uses. Keep them small.
+        "//pkg/sentry/checkpoint",
+        "//pkg/sentry/devices/nvproxy/nvconf",
+        "//pkg/sentry/fscheckpoint",
+        "//pkg/sentry/fscheckpoint:fscheckpoint_proto_go_proto",
+        "//pkg/sentry/hostmm",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/limits",
+        "//pkg/sentry/platform/platformdesc",
+        "//pkg/sentry/seccheck",
+        "//pkg/sentry/seccheck/points:points_go_proto",
+        "//pkg/sentry/seccheck/sinks/null",
+        "//pkg/sentry/seccheck/sinks/remote",
+        "//pkg/sentry/seccheck/sinks/remote/wire",
+        "//pkg/sentry/state/checkpointfiles",
+        "//pkg/sentry/usage",
+
+        # Types that runsc and the Sentry exchange.
+        "//pkg/sentry/control/controlapi",
+        "//runsc/boot/sentryapi",
+        "//runsc/boot/procfs",
+
+        # Coverage support, linked through //pkg/coverage.
+        "@io_bazel_rules_go//go/tools/coverdata",
+    ],
+    allowed_prefixes = [
+        "@com_github_cenkalti_backoff//",
+        "@com_github_cilium_ebpf//",
+        "@com_github_coreos_go_systemd_v22//",
+        "@com_github_creack_pty//",
+        "@com_github_godbus_dbus_v5//",
+        "@com_github_gofrs_flock//",
+        "@com_github_google_subcommands//",
+        "@com_github_moby_sys_capability//",
+        "@com_github_mohae_deepcopy//",
+        "@com_github_opencontainers_runtime_spec//",
+        "@com_github_vishvananda_netlink//",
+        "@com_github_vishvananda_netns//",
+        "@in_gopkg_yaml_v2//",
+        "@org_golang_google_protobuf//",
+        "@org_golang_x_exp//",
+        "@org_golang_x_mod//",
+        "@org_golang_x_sync//",
+        "@org_golang_x_sys//",
+        "@org_golang_x_time//",
+        "//",
+    ],
+    denied_prefixes = [
+        # The Sentry and its network stack.
+        "//pkg/ring0",
+        "//pkg/sentry",
+        "//pkg/sigframe",
+        "//pkg/tcpip/link",
+        "//pkg/tcpip/network",
+        "//pkg/tcpip/nftables",
+        "//pkg/tcpip/stack",
+        "//pkg/tcpip/transport",
+        "//runsc/boot",
+        "//runsc/cmd/sentry/sentrycmd",
+
+        # xdp_loader, which links the network stack.
+        "//tools/xdp/cmd",
+    ],
+    targets = [
+        ":runsc",
+        ":runsc-race",
     ],
 )
 
@@ -84,7 +173,7 @@ go_cov(
         "//:go.sum",
         "//:gopath",
         "//tools:build_cover.sh",
-        "//tools:go-allow-internal.patch",
+        "//tools:go_cover_toolchain",
     ],
     outs = ["runsc_cov"],
     cmd =
@@ -94,8 +183,10 @@ go_cov(
         "\"$(location //:go.mod)\" " +
         "\"$(location //:go.sum)\" " +
         "\"$(location main.go)\" " +
-        "\"$(location //tools:go-allow-internal.patch)\" " +
+        "\"$(location //tools:go_cover_toolchain)\" " +
         "\"false\" ",
+    tags = ["manual"],
+    visibility = ["//debian:__pkg__"],
 )
 
 go_cov(
@@ -106,7 +197,7 @@ go_cov(
         "//:go.sum",
         "//:gopath",
         "//tools:build_cover.sh",
-        "//tools:go-allow-internal.patch",
+        "//tools:go_cover_toolchain",
     ],
     outs = ["runsc_race_cov"],
     cmd =
@@ -116,6 +207,8 @@ go_cov(
         "\"$(location //:go.mod)\" " +
         "\"$(location //:go.sum)\" " +
         "\"$(location main.go)\" " +
-        "\"$(location //tools:go-allow-internal.patch)\" " +
+        "\"$(location //tools:go_cover_toolchain)\" " +
         "\"true\" ",
+    tags = ["manual"],
+    visibility = ["//debian:__pkg__"],
 )

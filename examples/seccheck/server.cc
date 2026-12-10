@@ -19,11 +19,19 @@
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #include <array>
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <functional>
 #include <string>
+#include <thread>  // NOLINT(build/c++11)
 #include <vector>
 
 #include "absl/cleanup/cleanup.h"
@@ -35,21 +43,27 @@
 #include "pkg/sentry/seccheck/points/syscall.pb.h"
 #include "google/protobuf/text_format.h"
 
+namespace {
+
 typedef std::function<void(absl::string_view buf)> Callback;
 
-constexpr size_t maxEventSize = 300 * 1024;
+constexpr size_t kMaxEventSize = 300 * 1024;
+
+// kHandshakeTimeoutSeconds is how long a new client has to send the
+// handshake before the connection is dropped.
+constexpr time_t kHandshakeTimeoutSeconds = 5;
 
 bool quiet = false;
 
 #pragma pack(push, 1)
-struct header {
+struct Header {
   uint16_t header_size;
   uint16_t message_type;
   uint32_t dropped_count;
 };
 #pragma pack(pop)
 
-void log(const char* fmt, ...) {
+void Log(const char* fmt, ...) {
   if (!quiet) {
     va_list ap;
     va_start(ap, fmt);
@@ -59,7 +73,7 @@ void log(const char* fmt, ...) {
 }
 
 template <class T>
-std::string shortfmt(T msg) {
+std::string ShortFmt(T msg) {
   std::string short_text_msg;
   google::protobuf::TextFormat::PrintToString(msg, &short_text_msg);
   return absl::StrReplaceAll(short_text_msg,
@@ -67,70 +81,113 @@ std::string shortfmt(T msg) {
 }
 
 template <class T>
-void unpackSyscall(absl::string_view buf) {
+void UnpackSyscall(absl::string_view buf) {
   T evt;
-  if (!evt.ParseFromArray(buf.data(), buf.size())) {
+  if (!evt.ParseFromString(buf)) {
     err(1, "ParseFromString(): %.*s", static_cast<int>(buf.size()), buf.data());
   }
   absl::string_view name = evt.GetDescriptor()->name();
-  log("%s %.*s %s\n", evt.has_exit() ? "X" : "E", static_cast<int>(name.size()),
-      name.data(), shortfmt(evt).c_str());
+  Log("%s %.*s %s\n", evt.has_exit() ? "X" : "E", static_cast<int>(name.size()),
+      name.data(), ShortFmt(evt).c_str());
 }
 
 template <class T>
-void unpack(absl::string_view buf) {
+void Unpack(absl::string_view buf) {
   T evt;
-  if (!evt.ParseFromArray(buf.data(), buf.size())) {
+  if (!evt.ParseFromString(buf)) {
     err(1, "ParseFromString(): %.*s", static_cast<int>(buf.size()), buf.data());
   }
   absl::string_view name = evt.GetDescriptor()->name();
-  log("%.*s => %s\n", static_cast<int>(name.size()), name.data(),
-      shortfmt(evt).c_str());
+  Log("%.*s => %s\n", static_cast<int>(name.size()), name.data(),
+      ShortFmt(evt).c_str());
 }
 
 // List of dispatchers indexed based on MessageType enum values.
-std::vector<Callback> dispatchers = {
-    nullptr,
-    unpack<::gvisor::container::Start>,
-    unpack<::gvisor::sentry::CloneInfo>,
-    unpack<::gvisor::sentry::ExecveInfo>,
-    unpack<::gvisor::sentry::ExitNotifyParentInfo>,
-    unpack<::gvisor::sentry::TaskExit>,
-    unpackSyscall<::gvisor::syscall::Syscall>,
-    unpackSyscall<::gvisor::syscall::Open>,
-    unpackSyscall<::gvisor::syscall::Close>,
-    unpackSyscall<::gvisor::syscall::Read>,
-    unpackSyscall<::gvisor::syscall::Connect>,
-    unpackSyscall<::gvisor::syscall::Execve>,
-    unpackSyscall<::gvisor::syscall::Socket>,
-    unpackSyscall<::gvisor::syscall::Chdir>,
-    unpackSyscall<::gvisor::syscall::Setid>,
-    unpackSyscall<::gvisor::syscall::Setresid>,
-    unpackSyscall<::gvisor::syscall::Dup>,
-    unpackSyscall<::gvisor::syscall::Prlimit>,
-    unpackSyscall<::gvisor::syscall::Pipe>,
-    unpackSyscall<::gvisor::syscall::Fcntl>,
-    unpackSyscall<::gvisor::syscall::Signalfd>,
-    unpackSyscall<::gvisor::syscall::Eventfd>,
-    unpackSyscall<::gvisor::syscall::Chroot>,
-    unpackSyscall<::gvisor::syscall::Clone>,
-    unpackSyscall<::gvisor::syscall::Bind>,
-    unpackSyscall<::gvisor::syscall::Accept>,
-    unpackSyscall<::gvisor::syscall::TimerfdCreate>,
-    unpackSyscall<::gvisor::syscall::TimerfdSetTime>,
-    unpackSyscall<::gvisor::syscall::TimerfdGetTime>,
-    unpackSyscall<::gvisor::syscall::Fork>,
-    unpackSyscall<::gvisor::syscall::InotifyInit>,
-    unpackSyscall<::gvisor::syscall::InotifyAddWatch>,
-    unpackSyscall<::gvisor::syscall::InotifyRmWatch>,
-    unpackSyscall<::gvisor::syscall::SocketPair>,
-    unpackSyscall<::gvisor::syscall::Write>,
-    unpack<::gvisor::sentry::MmapInfo>,
-    unpackSyscall<::gvisor::syscall::Mmap>,
-};
+// LINT.IfChange
+const std::vector<Callback> dispatchers = [] {
+  std::vector<Callback> result(::gvisor::common::MessageType_MAX + 1, nullptr);
+  result[::gvisor::common::MESSAGE_CONTAINER_START] =
+      Unpack<::gvisor::container::Start>;
+  result[::gvisor::common::MESSAGE_SENTRY_CLONE] =
+      Unpack<::gvisor::sentry::CloneInfo>;
+  result[::gvisor::common::MESSAGE_SENTRY_EXEC] =
+      Unpack<::gvisor::sentry::ExecveInfo>;
+  result[::gvisor::common::MESSAGE_SENTRY_EXIT_NOTIFY_PARENT] =
+      Unpack<::gvisor::sentry::ExitNotifyParentInfo>;
+  result[::gvisor::common::MESSAGE_SENTRY_TASK_EXIT] =
+      Unpack<::gvisor::sentry::TaskExit>;
+  result[::gvisor::common::MESSAGE_SYSCALL_RAW] =
+      UnpackSyscall<::gvisor::syscall::Syscall>;
+  result[::gvisor::common::MESSAGE_SYSCALL_OPEN] =
+      UnpackSyscall<::gvisor::syscall::Open>;
+  result[::gvisor::common::MESSAGE_SYSCALL_CLOSE] =
+      UnpackSyscall<::gvisor::syscall::Close>;
+  result[::gvisor::common::MESSAGE_SYSCALL_READ] =
+      UnpackSyscall<::gvisor::syscall::Read>;
+  result[::gvisor::common::MESSAGE_SYSCALL_CONNECT] =
+      UnpackSyscall<::gvisor::syscall::Connect>;
+  result[::gvisor::common::MESSAGE_SYSCALL_EXECVE] =
+      UnpackSyscall<::gvisor::syscall::Execve>;
+  result[::gvisor::common::MESSAGE_SYSCALL_SOCKET] =
+      UnpackSyscall<::gvisor::syscall::Socket>;
+  result[::gvisor::common::MESSAGE_SYSCALL_CHDIR] =
+      UnpackSyscall<::gvisor::syscall::Chdir>;
+  result[::gvisor::common::MESSAGE_SYSCALL_SETID] =
+      UnpackSyscall<::gvisor::syscall::Setid>;
+  result[::gvisor::common::MESSAGE_SYSCALL_SETRESID] =
+      UnpackSyscall<::gvisor::syscall::Setresid>;
+  result[::gvisor::common::MESSAGE_SYSCALL_DUP] =
+      UnpackSyscall<::gvisor::syscall::Dup>;
+  result[::gvisor::common::MESSAGE_SYSCALL_PRLIMIT64] =
+      UnpackSyscall<::gvisor::syscall::Prlimit>;
+  result[::gvisor::common::MESSAGE_SYSCALL_PIPE] =
+      UnpackSyscall<::gvisor::syscall::Pipe>;
+  result[::gvisor::common::MESSAGE_SYSCALL_FCNTL] =
+      UnpackSyscall<::gvisor::syscall::Fcntl>;
+  result[::gvisor::common::MESSAGE_SYSCALL_SIGNALFD] =
+      UnpackSyscall<::gvisor::syscall::Signalfd>;
+  result[::gvisor::common::MESSAGE_SYSCALL_EVENTFD] =
+      UnpackSyscall<::gvisor::syscall::Eventfd>;
+  result[::gvisor::common::MESSAGE_SYSCALL_CHROOT] =
+      UnpackSyscall<::gvisor::syscall::Chroot>;
+  result[::gvisor::common::MESSAGE_SYSCALL_CLONE] =
+      UnpackSyscall<::gvisor::syscall::Clone>;
+  result[::gvisor::common::MESSAGE_SYSCALL_BIND] =
+      UnpackSyscall<::gvisor::syscall::Bind>;
+  result[::gvisor::common::MESSAGE_SYSCALL_ACCEPT] =
+      UnpackSyscall<::gvisor::syscall::Accept>;
+  result[::gvisor::common::MESSAGE_SYSCALL_TIMERFD_CREATE] =
+      UnpackSyscall<::gvisor::syscall::TimerfdCreate>;
+  result[::gvisor::common::MESSAGE_SYSCALL_TIMERFD_SETTIME] =
+      UnpackSyscall<::gvisor::syscall::TimerfdSetTime>;
+  result[::gvisor::common::MESSAGE_SYSCALL_TIMERFD_GETTIME] =
+      UnpackSyscall<::gvisor::syscall::TimerfdGetTime>;
+  result[::gvisor::common::MESSAGE_SYSCALL_FORK] =
+      UnpackSyscall<::gvisor::syscall::Fork>;
+  result[::gvisor::common::MESSAGE_SYSCALL_INOTIFY_INIT] =
+      UnpackSyscall<::gvisor::syscall::InotifyInit>;
+  result[::gvisor::common::MESSAGE_SYSCALL_INOTIFY_ADD_WATCH] =
+      UnpackSyscall<::gvisor::syscall::InotifyAddWatch>;
+  result[::gvisor::common::MESSAGE_SYSCALL_INOTIFY_RM_WATCH] =
+      UnpackSyscall<::gvisor::syscall::InotifyRmWatch>;
+  result[::gvisor::common::MESSAGE_SYSCALL_SOCKETPAIR] =
+      UnpackSyscall<::gvisor::syscall::SocketPair>;
+  result[::gvisor::common::MESSAGE_SYSCALL_WRITE] =
+      UnpackSyscall<::gvisor::syscall::Write>;
+  result[::gvisor::common::MESSAGE_SENTRY_MMAP] =
+      Unpack<::gvisor::sentry::MmapInfo>;
+  result[::gvisor::common::MESSAGE_SYSCALL_MMAP] =
+      UnpackSyscall<::gvisor::syscall::Mmap>;
+  result[::gvisor::common::MESSAGE_SYSCALL_LISTEN] =
+      UnpackSyscall<::gvisor::syscall::Listen>;
+  result[::gvisor::common::MESSAGE_SYSCALL_PTRACE] =
+      UnpackSyscall<::gvisor::syscall::Ptrace>;
+  return result;
+}();
+// LINT.ThenChange(../../pkg/sentry/seccheck/points/common.proto)
 
-void unpack(absl::string_view buf) {
-  const header* hdr = reinterpret_cast<const header*>(&buf[0]);
+void DispatchMessage(absl::string_view buf) {
+  const Header* hdr = reinterpret_cast<const Header*>(&buf[0]);
 
   // Payload size can be zero when proto object contains only defaults values.
   size_t payload_size = buf.size() - hdr->header_size;
@@ -152,11 +209,16 @@ void unpack(absl::string_view buf) {
     return;
   }
   Callback cb = dispatchers[hdr->message_type];
-  cb(proto);
+  if (cb) {
+    cb(proto);
+  } else {
+    printf("No dispatcher configured for message type: %u\n",
+           hdr->message_type);
+  }
 }
 
-bool readAndUnpack(int client) {
-  std::array<char, maxEventSize> buf;
+bool ReadAndUnpack(int client) {
+  std::array<char, kMaxEventSize> buf;
   int bytes = read(client, buf.data(), buf.size());
   if (bytes < 0) {
     err(1, "read");
@@ -164,12 +226,12 @@ bool readAndUnpack(int client) {
   if (bytes == 0) {
     return false;
   }
-  unpack(absl::string_view(buf.data(), bytes));
+  DispatchMessage(absl::string_view(buf.data(), bytes));
   return true;
 }
 
-void* pollLoop(void* ptr) {
-  const int poll_fd = *reinterpret_cast<int*>(&ptr);
+void* PollLoop(void* ptr) {
+  const int poll_fd = static_cast<int>(reinterpret_cast<intptr_t>(ptr));
   for (;;) {
     epoll_event evts[64];
     int nfds = epoll_wait(poll_fd, evts, 64, -1);
@@ -183,12 +245,12 @@ void* pollLoop(void* ptr) {
     for (int i = 0; i < nfds; ++i) {
       if (evts[i].events & EPOLLIN) {
         int client = evts[i].data.fd;
-        readAndUnpack(client);
+        ReadAndUnpack(client);
       }
       if ((evts[i].events & (EPOLLRDHUP | EPOLLHUP)) != 0) {
         int client = evts[i].data.fd;
         // Drain any remaining messages before closing the socket.
-        while (readAndUnpack(client)) {
+        while (ReadAndUnpack(client)) {
         }
         close(client);
         printf("Connection closed\n");
@@ -200,32 +262,32 @@ void* pollLoop(void* ptr) {
   }
 }
 
-void startPollThread(int poll_fd) {
+void StartPollThread(int poll_fd) {
   pthread_t thread;
-  if (pthread_create(&thread, nullptr, pollLoop,
+  if (pthread_create(&thread, nullptr, PollLoop,
                      reinterpret_cast<void*>(poll_fd)) != 0) {
     err(1, "pthread_create");
   }
   pthread_detach(thread);
 }
 
-// handshake performs version exchange with client. See common.proto for details
+// Handshake performs version exchange with client. See common.proto for details
 // about the protocol.
-bool handshake(int client_fd) {
+bool Handshake(int client_fd) {
   std::vector<char> buf(10240);
   int bytes = read(client_fd, buf.data(), buf.size());
   if (bytes < 0) {
-    printf("Error receiving handshake message: %d\n", errno);
+    printf("Error receiving Handshake message: %d\n", errno);
     return false;
   } else if (bytes == (int)buf.size()) {
-    // Protect against the handshake becoming larger than the buffer allocated
+    // Protect against the Handshake becoming larger than the buffer allocated
     // for it.
-    printf("handshake message too big\n");
+    printf("Handshake message too big\n");
     return false;
   }
   ::gvisor::common::Handshake in = {};
   if (!in.ParseFromString(absl::string_view(buf.data(), bytes))) {
-    printf("Error parsing handshake message\n");
+    printf("Error parsing Handshake message\n");
     return false;
   }
 
@@ -238,11 +300,42 @@ bool handshake(int client_fd) {
   ::gvisor::common::Handshake out;
   out.set_version(1);
   if (!out.SerializeToFileDescriptor(client_fd)) {
-    printf("Error sending handshake message: %d\n", errno);
+    printf("Error sending Handshake message: %d\n", errno);
     return false;
   }
   return true;
 }
+
+// SetRecvTimeout sets the receive timeout on fd. A zero timeout blocks
+// indefinitely.
+bool SetRecvTimeout(int fd, time_t seconds) {
+  struct timeval tv = {};
+  tv.tv_sec = seconds;
+  if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
+    printf("Error setting SO_RCVTIMEO: %d\n", errno);
+    return false;
+  }
+  return true;
+}
+
+// HandleNewClient performs the handshake and adds the client to epoll_fd. It
+// runs on its own thread so that a client that never sends the handshake can't
+// block the accept loop, and it gives up after kHandshakeTimeoutSeconds.
+void HandleNewClient(int epoll_fd, int client) {
+  if (!SetRecvTimeout(client, kHandshakeTimeoutSeconds) || !Handshake(client) ||
+      !SetRecvTimeout(client, 0)) {
+    close(client);
+    return;
+  }
+
+  struct epoll_event evt;
+  evt.data.fd = client;
+  evt.events = EPOLLIN;
+  if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, client, &evt) < 0) {
+    err(1, "epoll_ctl(ADD)");
+  }
+}
+}  // namespace
 
 int main(int argc, char** argv) {
   for (int c = 0; (c = getopt(argc, argv, "q")) != -1;) {
@@ -290,7 +383,7 @@ int main(int argc, char** argv) {
     err(1, "epoll_create");
   }
   auto epoll_closer = absl::MakeCleanup([epoll_fd] { close(epoll_fd); });
-  startPollThread(epoll_fd);
+  StartPollThread(epoll_fd);
 
   for (;;) {
     int client = accept(sock, nullptr, nullptr);
@@ -301,17 +394,6 @@ int main(int argc, char** argv) {
       err(1, "accept");
     }
     printf("Connection accepted\n");
-
-    if (!handshake(client)) {
-      close(client);
-      continue;
-    }
-
-    struct epoll_event evt;
-    evt.data.fd = client;
-    evt.events = EPOLLIN;
-    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, client, &evt) < 0) {
-      err(1, "epoll_ctl(ADD)");
-    }
+    std::thread(HandleNewClient, epoll_fd, client).detach();
   }
 }

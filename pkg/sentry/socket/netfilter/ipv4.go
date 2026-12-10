@@ -16,6 +16,7 @@ package netfilter
 
 import (
 	"fmt"
+	"net/netip"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/syserr"
@@ -27,10 +28,10 @@ import (
 // emptyIPv4Filter is for comparison with a rule's filters to determine whether
 // it is also empty. It is immutable.
 var emptyIPv4Filter = stack.IPHeaderFilter{
-	Dst:     tcpip.AddrFrom4([4]byte{0x00, 0x00, 0x00, 0x00}),
-	DstMask: tcpip.AddrFrom4([4]byte{0x00, 0x00, 0x00, 0x00}),
-	Src:     tcpip.AddrFrom4([4]byte{0x00, 0x00, 0x00, 0x00}),
-	SrcMask: tcpip.AddrFrom4([4]byte{0x00, 0x00, 0x00, 0x00}),
+	Dst:     netip.AddrFrom4([4]byte{0x00, 0x00, 0x00, 0x00}),
+	DstMask: netip.AddrFrom4([4]byte{0x00, 0x00, 0x00, 0x00}),
+	Src:     netip.AddrFrom4([4]byte{0x00, 0x00, 0x00, 0x00}),
+	SrcMask: netip.AddrFrom4([4]byte{0x00, 0x00, 0x00, 0x00}),
 }
 
 // convertNetstackToBinary4 converts the iptables as stored in netstack to the
@@ -45,7 +46,7 @@ func convertNetstackToBinary4(stk *stack.Stack, tablename linux.TableName) (linu
 
 	id, ok := nameToID[tablename.String()]
 	if !ok {
-		return linux.KernelIPTGetEntries{}, linux.IPTGetinfo{}, fmt.Errorf("couldn't find table %q", tablename)
+		return linux.KernelIPTGetEntries{}, linux.IPTGetinfo{}, fmt.Errorf("couldn't find table %q: %w", tablename, errTableNotFound)
 	}
 
 	// Setup the info struct.
@@ -125,20 +126,21 @@ func getEntries4(table stack.Table, tablename linux.TableName) (linux.KernelIPTG
 	return entries, info
 }
 
-func modifyEntries4(mapper IDMapper, stk *stack.Stack, optVal []byte, replace *linux.IPTReplace, table *stack.Table) (map[uint32]int, *syserr.Error) {
+func modifyEntries4(mapper IDMapper, stk *stack.Stack, optVal []byte, replace *linux.IPTReplace, table *stack.Table) (map[uint32]int, map[int][]byte, *syserr.Error) {
 	nflog("set entries: setting entries in table %q", replace.Name.String())
 
 	// Convert input into a list of rules and their offsets.
 	var offset uint32
 	// offsets maps rule byte offsets to their position in table.Rules.
 	offsets := map[uint32]int{}
+	targets := map[int][]byte{}
 	for entryIdx := uint32(0); entryIdx < replace.NumEntries; entryIdx++ {
 		nflog("set entries: processing entry at offset %d", offset)
 
 		// Get the struct ipt_entry.
 		if len(optVal) < linux.SizeOfIPTEntry {
 			nflog("optVal has insufficient size for entry %d", len(optVal))
-			return nil, syserr.ErrInvalidArgument
+			return nil, nil, syserr.ErrInvalidArgument
 		}
 		initialOptValLen := len(optVal)
 		var entry linux.IPTEntry
@@ -146,25 +148,25 @@ func modifyEntries4(mapper IDMapper, stk *stack.Stack, optVal []byte, replace *l
 
 		if entry.TargetOffset < linux.SizeOfIPTEntry {
 			nflog("entry has too-small target offset %d", entry.TargetOffset)
-			return nil, syserr.ErrInvalidArgument
+			return nil, nil, syserr.ErrInvalidArgument
 		}
 
 		filter, err := filterFromIPTIP(entry.IP)
 		if err != nil {
 			nflog("bad iptip: %v", err)
-			return nil, syserr.ErrInvalidArgument
+			return nil, nil, syserr.ErrInvalidArgument
 		}
 
 		// Get matchers.
 		matchersSize := entry.TargetOffset - linux.SizeOfIPTEntry
 		if len(optVal) < int(matchersSize) {
 			nflog("entry doesn't have enough room for its matchers (only %d bytes remain)", len(optVal))
-			return nil, syserr.ErrInvalidArgument
+			return nil, nil, syserr.ErrInvalidArgument
 		}
-		matchers, err := parseMatchers(mapper, filter, optVal[:matchersSize])
+		matchers, err := parseMatchers(mapper, stk, filter, optVal[:matchersSize])
 		if err != nil {
 			nflog("failed to parse matchers: %v", err)
-			return nil, syserr.ErrInvalidArgument
+			return nil, nil, syserr.ErrInvalidArgument
 		}
 		optVal = optVal[matchersSize:]
 
@@ -172,7 +174,7 @@ func modifyEntries4(mapper IDMapper, stk *stack.Stack, optVal []byte, replace *l
 		targetSize := entry.NextOffset - entry.TargetOffset
 		if len(optVal) < int(targetSize) {
 			nflog("entry doesn't have enough room for its target (only %d bytes remain)", len(optVal))
-			return nil, syserr.ErrInvalidArgument
+			return nil, nil, syserr.ErrInvalidArgument
 		}
 
 		rule := stack.Rule{
@@ -180,27 +182,16 @@ func modifyEntries4(mapper IDMapper, stk *stack.Stack, optVal []byte, replace *l
 			Matchers: matchers,
 		}
 
-		{
-			target, err := parseTarget(filter, optVal[:targetSize], false /* ipv6 */)
+		switch targetName(optVal[:targetSize]) {
+		case "", ErrorTargetName:
+			target, err := parseTarget(filter, optVal[:targetSize], false /* ipv6 */, replace.Name.String())
 			if err != nil {
 				nflog("failed to parse target: %v", err)
-				return nil, err
-			}
-			// Set the handler for REJECT targets.
-			if rejectTarget, ok := target.(*rejectIPv4Target); ok {
-				if replace.Name.String() != filterTable {
-					nflog("REJECT target is only supported in the filter table")
-					return nil, syserr.ErrInvalidArgument
-				}
-				netProto := stk.NetworkProtocolInstance(header.IPv4ProtocolNumber)
-				handler, ok := netProto.(stack.RejectIPv4WithHandler)
-				if !ok {
-					nflog("modifyEntries4: expected %T to implement stack.RejectIPv4WithHandler", netProto)
-					return nil, syserr.ErrInvalidArgument
-				}
-				rejectTarget.Handler = handler
+				return nil, nil, err
 			}
 			rule.Target = target
+		default:
+			targets[int(entryIdx)] = optVal[:targetSize]
 		}
 		optVal = optVal[targetSize:]
 
@@ -210,10 +201,10 @@ func modifyEntries4(mapper IDMapper, stk *stack.Stack, optVal []byte, replace *l
 
 		if initialOptValLen-len(optVal) != int(entry.NextOffset) {
 			nflog("entry NextOffset is %d, but entry took up %d bytes", entry.NextOffset, initialOptValLen-len(optVal))
-			return nil, syserr.ErrInvalidArgument
+			return nil, nil, syserr.ErrInvalidArgument
 		}
 	}
-	return offsets, nil
+	return offsets, targets, nil
 }
 
 func filterFromIPTIP(iptip linux.IPTIP) (stack.IPHeaderFilter, error) {
@@ -231,11 +222,11 @@ func filterFromIPTIP(iptip linux.IPTIP) (stack.IPHeaderFilter, error) {
 		Protocol: tcpip.TransportProtocolNumber(iptip.Protocol),
 		// A Protocol value of 0 indicates all protocols match.
 		CheckProtocol:         iptip.Protocol != 0,
-		Dst:                   tcpip.AddrFrom4(iptip.Dst),
-		DstMask:               tcpip.AddrFrom4(iptip.DstMask),
+		Dst:                   netip.AddrFrom4(iptip.Dst),
+		DstMask:               netip.AddrFrom4(iptip.DstMask),
 		DstInvert:             iptip.InverseFlags&linux.IPT_INV_DSTIP != 0,
-		Src:                   tcpip.AddrFrom4(iptip.Src),
-		SrcMask:               tcpip.AddrFrom4(iptip.SrcMask),
+		Src:                   netip.AddrFrom4(iptip.Src),
+		SrcMask:               netip.AddrFrom4(iptip.SrcMask),
 		SrcInvert:             iptip.InverseFlags&linux.IPT_INV_SRCIP != 0,
 		InputInterface:        string(trimNullBytes(iptip.InputInterface[:])),
 		InputInterfaceMask:    string(trimNullBytes(iptip.InputInterfaceMask[:])),

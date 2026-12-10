@@ -17,6 +17,7 @@ package stack
 import (
 	"fmt"
 	"math"
+	"net/netip"
 
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -52,7 +53,7 @@ func (*DropTarget) Action(*PacketBuffer, Hook, *Route, AddressableEndpoint) (Rul
 // RejectIPv4WithHandler handles rejecting a packet.
 type RejectIPv4WithHandler interface {
 	// SendRejectionError sends an error packet in response to the packet.
-	SendRejectionError(pkt *PacketBuffer, rejectWith RejectIPv4WithICMPType, inputHook bool) tcpip.Error
+	SendRejectionError(pkt *PacketBuffer, rejectWith RejectIPv4WithICMPType, hook Hook) tcpip.Error
 }
 
 // RejectIPv4WithICMPType indicates the type of ICMP error that should be sent.
@@ -87,10 +88,11 @@ func (rt *RejectIPv4Target) Action(pkt *PacketBuffer, hook Hook, _ *Route, _ Add
 	case Input, Forward, Output:
 		// There is nothing reasonable for us to do in response to an error here;
 		// we already drop the packet.
-		_ = rt.Handler.SendRejectionError(pkt, rt.RejectWith, hook == Input)
+		_ = rt.Handler.SendRejectionError(pkt, rt.RejectWith, hook)
 		return RuleDrop, 0
 	case Prerouting, Postrouting:
-		panic(fmt.Sprintf("%s hook not supported for REDIRECT", hook))
+		log.BugTracebackOnce(fmt.Errorf("%s not supported for REJECT", hook))
+		return RuleDrop, 0
 	default:
 		panic(fmt.Sprintf("unhandled hook = %s", hook))
 	}
@@ -99,7 +101,7 @@ func (rt *RejectIPv4Target) Action(pkt *PacketBuffer, hook Hook, _ *Route, _ Add
 // RejectIPv6WithHandler handles rejecting a packet.
 type RejectIPv6WithHandler interface {
 	// SendRejectionError sends an error packet in response to the packet.
-	SendRejectionError(pkt *PacketBuffer, rejectWith RejectIPv6WithICMPType, forwardingHook bool) tcpip.Error
+	SendRejectionError(pkt *PacketBuffer, rejectWith RejectIPv6WithICMPType, hook Hook) tcpip.Error
 }
 
 // RejectIPv6WithICMPType indicates the type of ICMP error that should be sent.
@@ -134,10 +136,11 @@ func (rt *RejectIPv6Target) Action(pkt *PacketBuffer, hook Hook, _ *Route, _ Add
 	case Input, Forward, Output:
 		// There is nothing reasonable for us to do in response to an error here;
 		// we already drop the packet.
-		_ = rt.Handler.SendRejectionError(pkt, rt.RejectWith, hook == Input)
+		_ = rt.Handler.SendRejectionError(pkt, rt.RejectWith, hook)
 		return RuleDrop, 0
 	case Prerouting, Postrouting:
-		panic(fmt.Sprintf("%s hook not supported for REDIRECT", hook))
+		log.BugTracebackOnce(fmt.Errorf("%s not supported for REJECT", hook))
+		return RuleDrop, 0
 	default:
 		panic(fmt.Sprintf("unhandled hook = %s", hook))
 	}
@@ -171,7 +174,8 @@ type UserChainTarget struct {
 
 // Action implements Target.Action.
 func (*UserChainTarget) Action(*PacketBuffer, Hook, *Route, AddressableEndpoint) (RuleVerdict, int) {
-	panic("UserChainTarget should never be called.")
+	log.BugTracebackOnce(fmt.Errorf("UserChainTarget should never be called"))
+	return RuleDrop, 0
 }
 
 // ReturnTarget returns from the current chain. If the chain is a built-in, the
@@ -195,7 +199,7 @@ type DNATTarget struct {
 	// The new destination address for packets.
 	//
 	// Immutable.
-	Addr tcpip.Address
+	Addr netip.Addr
 
 	// The new destination port for packets.
 	//
@@ -230,7 +234,8 @@ func (rt *DNATTarget) Action(pkt *PacketBuffer, hook Hook, r *Route, addressEP A
 	switch hook {
 	case Prerouting, Output:
 	case Input, Forward, Postrouting:
-		panic(fmt.Sprintf("%s not supported for DNAT", hook))
+		log.BugTracebackOnce(fmt.Errorf("%s not supported for DNAT", hook))
+		return RuleDrop, 0
 	default:
 		panic(fmt.Sprintf("%s unrecognized", hook))
 	}
@@ -265,19 +270,22 @@ func (rt *RedirectTarget) Action(pkt *PacketBuffer, hook Hook, r *Route, address
 
 	// Change the address to loopback (127.0.0.1 or ::1) in Output and to
 	// the primary address of the incoming interface in Prerouting.
-	var address tcpip.Address
+	var address netip.Addr
 	switch hook {
 	case Output:
 		if pkt.NetworkProtocolNumber == header.IPv4ProtocolNumber {
-			address = tcpip.AddrFrom4([4]byte{127, 0, 0, 1})
+			address = netip.AddrFrom4([4]byte{127, 0, 0, 1})
 		} else {
 			address = header.IPv6Loopback
 		}
 	case Prerouting:
 		// addressEP is expected to be set for the prerouting hook.
-		address = addressEP.MainAddress().Address
+		address = addressEP.MainAddress().Addr()
+	case Input, Forward, Postrouting:
+		log.BugTracebackOnce(fmt.Errorf("%s not supported for REDIRECT", hook))
+		return RuleDrop, 0
 	default:
-		panic("redirect target is supported only on output and prerouting hooks")
+		panic(fmt.Sprintf("%s unrecognized", hook))
 	}
 
 	return dnatAction(pkt, hook, r, rt.Port, address, true /* changePort */, true /* changeAddress */)
@@ -287,7 +295,7 @@ func (rt *RedirectTarget) Action(pkt *PacketBuffer, hook Hook, r *Route, address
 //
 // +stateify savable
 type SNATTarget struct {
-	Addr tcpip.Address
+	Addr netip.Addr
 	Port uint16
 
 	// NetworkProtocol is the network protocol the target is used with. It
@@ -305,7 +313,7 @@ type SNATTarget struct {
 	ChangePort bool
 }
 
-func dnatAction(pkt *PacketBuffer, hook Hook, r *Route, port uint16, address tcpip.Address, changePort, changeAddress bool) (RuleVerdict, int) {
+func dnatAction(pkt *PacketBuffer, hook Hook, r *Route, port uint16, address netip.Addr, changePort, changeAddress bool) (RuleVerdict, int) {
 	return natAction(pkt, hook, r, PortOrIdentRange{Start: port, Size: 1}, address, true /* dnat */, changePort, changeAddress)
 }
 
@@ -326,7 +334,7 @@ func targetPortRangeForTCPAndUDP(originalSrcPort uint16) PortOrIdentRange {
 	}
 }
 
-func snatAction(pkt *PacketBuffer, hook Hook, r *Route, port uint16, address tcpip.Address, changePort, changeAddress bool) (RuleVerdict, int) {
+func snatAction(pkt *PacketBuffer, hook Hook, r *Route, port uint16, address netip.Addr, changePort, changeAddress bool) (RuleVerdict, int) {
 	portsOrIdents := PortOrIdentRange{Start: port, Size: 1}
 
 	switch pkt.TransportProtocolNumber {
@@ -349,7 +357,7 @@ func snatAction(pkt *PacketBuffer, hook Hook, r *Route, port uint16, address tcp
 	return natAction(pkt, hook, r, portsOrIdents, address, false /* dnat */, changePort, changeAddress)
 }
 
-func natAction(pkt *PacketBuffer, hook Hook, r *Route, portsOrIdents PortOrIdentRange, address tcpip.Address, dnat, changePort, changeAddress bool) (RuleVerdict, int) {
+func natAction(pkt *PacketBuffer, hook Hook, r *Route, portsOrIdents PortOrIdentRange, address netip.Addr, dnat, changePort, changeAddress bool) (RuleVerdict, int) {
 	// Drop the packet if network and transport header are not set.
 	if len(pkt.NetworkHeader().Slice()) == 0 || len(pkt.TransportHeader().Slice()) == 0 {
 		return RuleDrop, 0
@@ -375,7 +383,8 @@ func (st *SNATTarget) Action(pkt *PacketBuffer, hook Hook, r *Route, _ Addressab
 	switch hook {
 	case Postrouting, Input:
 	case Prerouting, Output, Forward:
-		panic(fmt.Sprintf("%s not supported", hook))
+		log.BugTracebackOnce(fmt.Errorf("%s not supported for SNAT", hook))
+		return RuleDrop, 0
 	default:
 		panic(fmt.Sprintf("%s unrecognized", hook))
 	}
@@ -390,6 +399,10 @@ type MasqueradeTarget struct {
 	// NetworkProtocol is the network protocol the target is used with. It
 	// is immutable.
 	NetworkProtocol tcpip.NetworkProtocolNumber
+
+	// Ports is the range of source ports (or ICMP idents) to map to. A zero
+	// Size selects the default range for the original port. It is immutable.
+	Ports PortOrIdentRange
 }
 
 // Action implements Target.Action.
@@ -404,20 +417,24 @@ func (mt *MasqueradeTarget) Action(pkt *PacketBuffer, hook Hook, r *Route, addre
 	switch hook {
 	case Postrouting:
 	case Prerouting, Input, Forward, Output:
-		panic(fmt.Sprintf("masquerade target is supported only on postrouting hook; hook = %d", hook))
+		log.BugTracebackOnce(fmt.Errorf("%s not supported for MASQUERADE", hook))
+		return RuleDrop, 0
 	default:
 		panic(fmt.Sprintf("%s unrecognized", hook))
 	}
 
 	// addressEP is expected to be set for the postrouting hook.
-	ep := addressEP.AcquireOutgoingPrimaryAddress(pkt.Network().DestinationAddress(), tcpip.Address{} /* srcHint */, false /* allowExpired */)
+	ep := addressEP.AcquireOutgoingPrimaryAddress(pkt.Network().DestinationAddress(), netip.Addr{} /* srcHint */, false /* allowExpired */)
 	if ep == nil {
 		// No address exists that we can use as a source address.
 		return RuleDrop, 0
 	}
 
-	address := ep.AddressWithPrefix().Address
+	address := ep.AddressWithPrefix().Addr()
 	ep.DecRef()
+	if mt.Ports.Size != 0 {
+		return natAction(pkt, hook, r, mt.Ports, address, false /* dnat */, true /* changePort */, true /* changeAddress */)
+	}
 	return snatAction(pkt, hook, r, 0 /* port */, address, true /* changePort */, true /* changeAddress */)
 }
 

@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fdnotifier"
@@ -50,14 +51,15 @@ func (dev *uvmDevice) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry
 	if err != nil {
 		return nil, err
 	}
+	if err := fdnotifier.AddFD(fd.hostFD, &fd.queue); err != nil {
+		unix.Close(int(fd.hostFD))
+		return nil, err
+	}
 	if err := fd.vfsfd.Init(fd, opts.Flags, auth.CredentialsFromContext(ctx), mnt, vfsd, &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
 		SpecialFile:       true,
 	}); err != nil {
-		unix.Close(int(fd.hostFD))
-		return nil, err
-	}
-	if err := fdnotifier.AddFD(fd.hostFD, &fd.queue); err != nil {
+		fdnotifier.RemoveFD(fd.hostFD)
 		unix.Close(int(fd.hostFD))
 		return nil, err
 	}
@@ -75,6 +77,7 @@ type uvmFD struct {
 	vfs.DentryMetadataFileDescriptionImpl
 	vfs.NoLockFD
 	memmap.MappableNoTrackMappings
+	memmap.MappableNoHugepages
 
 	dev           *uvmDevice
 	containerName string
@@ -82,6 +85,12 @@ type uvmFD struct {
 	memmapFile    uvmFDMemmapFile
 
 	queue waiter.Queue
+
+	// multiProcessSharingAdded is true if the host VA space of this FD is in
+	// multi-process sharing mode only because uvmInitialize added
+	// UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE to the flags that the
+	// application passed to UVM_INITIALIZE.
+	multiProcessSharingAdded atomicbitops.Bool `state:"nosave"`
 }
 
 // Release implements vfs.FileDescriptionImpl.Release.
@@ -121,6 +130,10 @@ func (fd *uvmFD) Epollable() bool {
 
 // Ioctl implements vfs.FileDescriptionImpl.Ioctl.
 func (fd *uvmFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args arch.SyscallArguments) (uintptr, error) {
+	return uvmIoctl(ctx, fd.dev.nvp, fd.hostFD, fd, nil /* toolsFD */, args)
+}
+
+func uvmIoctl(ctx context.Context, nvp *nvproxy, hostFD int32, fd *uvmFD, toolsFD *uvmToolsFD, args arch.SyscallArguments) (uintptr, error) {
 	cmd := args[1].Uint()
 	argPtr := args[2].Pointer()
 
@@ -134,13 +147,16 @@ func (fd *uvmFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args 
 	}
 
 	ui := uvmIoctlState{
+		nvp:             nvp,
+		hostFD:          hostFD,
 		fd:              fd,
+		toolsFD:         toolsFD,
 		ctx:             ctx,
 		t:               t,
 		cmd:             cmd,
 		ioctlParamsAddr: argPtr,
 	}
-	result, err := fd.dev.nvp.abi.uvmIoctl[cmd].handle(&ui)
+	result, err := nvp.abi.uvmIoctl[cmd].handle(&ui)
 	if err != nil {
 		if handleErr, ok := err.(*errHandler); ok {
 			ctx.Warningf("nvproxy: %v for uvm ioctl %d = %#x", handleErr, cmd, cmd)
@@ -153,17 +169,24 @@ func (fd *uvmFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args 
 // IsNvidiaDeviceFD implements NvidiaDeviceFD.IsNvidiaDeviceFD.
 func (fd *uvmFD) IsNvidiaDeviceFD() {}
 
-// uvmIoctlState holds the state of a call to uvmFD.Ioctl().
+// uvmIoctlState holds the state of a call to uvmIoctl().
 type uvmIoctlState struct {
-	fd              *uvmFD
+	nvp    *nvproxy
+	hostFD int32
+	cmd    uint32
+	// fd is the /dev/nvidia-uvm FD the ioctl was issued on, or nil if it was
+	// issued on /dev/nvidia-uvm-tools.
+	fd *uvmFD
+	// toolsFD is the /dev/nvidia-uvm-tools FD the ioctl was issued on, or
+	// nil if it was issued on /dev/nvidia-uvm.
+	toolsFD         *uvmToolsFD
 	ctx             context.Context
 	t               *kernel.Task
-	cmd             uint32
 	ioctlParamsAddr hostarch.Addr
 }
 
 func uvmIoctlNoParams(ui *uvmIoctlState) (uintptr, error) {
-	n, _, errno := unix.RawSyscall(unix.SYS_IOCTL, uintptr(ui.fd.hostFD), uintptr(ui.cmd), 0 /* params */)
+	n, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(ui.hostFD), uintptr(ui.cmd), 0 /* params */)
 	if errno != 0 {
 		return n, errno
 	}
@@ -201,6 +224,9 @@ func uvmInitialize(ui *uvmIoctlState) (uintptr, error) {
 	if err != nil {
 		return n, err
 	}
+	if ioctlParams.RMStatus == nvgpu.NV_OK && ui.fd != nil {
+		ui.fd.multiProcessSharingAdded.Store(origFlags&nvgpu.UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE == 0)
+	}
 	if _, err := ioctlParams.CopyOut(ui.t, ui.ioctlParamsAddr); err != nil {
 		return n, err
 	}
@@ -229,6 +255,13 @@ func uvmMMInitialize(ui *uvmIoctlState) (uintptr, error) {
 	ioctlParams.UvmFD = origFD
 	if err != nil {
 		return n, err
+	}
+	// If the host VA space is in multi-process sharing mode only because
+	// uvmInitialize added the flag, the host driver returns
+	// NV_WARN_NOTHING_TO_DO. Return NV_OK instead, as the driver does by
+	// default for the first UVM_MM_INITIALIZE on a VA space without this mode.
+	if ioctlParams.RMStatus == nvgpu.NV_WARN_NOTHING_TO_DO && uvmFile.multiProcessSharingAdded.Load() {
+		ioctlParams.RMStatus = nvgpu.NV_OK
 	}
 	if _, err := ioctlParams.CopyOut(ui.t, ui.ioctlParamsAddr); err != nil {
 		return n, err

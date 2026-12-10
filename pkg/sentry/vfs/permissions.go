@@ -57,20 +57,31 @@ func (a AccessTypes) MayExec() bool {
 	return a&MayExec != 0
 }
 
+func (a AccessTypes) checkPerms(perms AccessTypes) bool {
+	return uint16(a)&uint16(perms) == uint16(a)
+}
+
 // GenericCheckPermissions checks that creds has the given access rights on a
 // file with the given permissions, UID, and GID, subject to the rules of
 // fs/namei.c:generic_permission().
-func GenericCheckPermissions(creds *auth.Credentials, ats AccessTypes, mode linux.FileMode, kuid auth.KUID, kgid auth.KGID) error {
-	// Check permission bits.
-	perms := uint16(mode.Permissions())
-	if creds.EffectiveKUID == kuid {
-		perms >>= 6
-	} else if creds.InGroup(kgid) {
-		perms >>= 3
-	}
-	if uint16(ats)&perms == uint16(ats) {
-		// All permission bits match, access granted.
-		return nil
+func GenericCheckPermissions(creds *auth.Credentials, ats AccessTypes, mode linux.FileMode, acl *PosixACL, kuid auth.KUID, kgid auth.KGID) error {
+	if acl != nil {
+		// Check against the ACL (if present)
+		if acl.checkPermissions(creds, ats, kuid, kgid) {
+			return nil
+		}
+	} else {
+		// Fallback: check permission bits.
+		perms := uint16(mode.Permissions())
+		if creds.FilesystemKUID == kuid {
+			perms >>= 6
+		} else if creds.InGroup(kgid) {
+			perms >>= 3
+		}
+		if uint16(ats)&perms == uint16(ats) {
+			// All permission bits match, access granted.
+			return nil
+		}
 	}
 
 	// CAP_DAC_READ_SEARCH allows the caller to read and search arbitrary
@@ -91,11 +102,28 @@ func GenericCheckPermissions(creds *auth.Credentials, ats AccessTypes, mode linu
 	return linuxerr.EACCES
 }
 
+// CheckMountAccess checks access restrictions imposed by the mount on which an
+// access check resolves, given the resolved file's mode. It denies execute
+// access to a regular file when the mount does not allow execution, and denies
+// write access when the mount is read-only.
+//
+// FilesystemImpl.AccessAt implementations should call CheckMountAccess after
+// checking the file's own permission bits.
+func CheckMountAccess(rp *ResolvingPath, ats AccessTypes, mode linux.FileMode) error {
+	if ats.MayExec() && mode.FileType() == linux.ModeRegular && rp.Mount().Options().Flags.NoExec {
+		return linuxerr.EACCES
+	}
+	if ats.MayWrite() && rp.Mount().ReadOnly() {
+		return linuxerr.EROFS
+	}
+	return nil
+}
+
 // MayLink determines whether creating a hard link to a file with the given
 // mode, kuid, and kgid is permitted.
 //
 // This corresponds to Linux's fs/namei.c:may_linkat.
-func MayLink(creds *auth.Credentials, mode linux.FileMode, kuid auth.KUID, kgid auth.KGID) error {
+func MayLink(creds *auth.Credentials, mode linux.FileMode, acl *PosixACL, kuid auth.KUID, kgid auth.KGID) error {
 	// Source inode owner can hardlink all they like; otherwise, it must be a
 	// safe source.
 	if CanActAsOwner(creds, kuid) {
@@ -116,7 +144,7 @@ func MayLink(creds *auth.Credentials, mode linux.FileMode, kuid auth.KUID, kgid 
 	// don't support S_IXGRP anyway.
 
 	// Hardlinking to unreadable or unwritable sources is dangerous.
-	if err := GenericCheckPermissions(creds, MayRead|MayWrite, mode, kuid, kgid); err != nil {
+	if err := GenericCheckPermissions(creds, MayRead|MayWrite, mode, acl, kuid, kgid); err != nil {
 		return linuxerr.EPERM
 	}
 	return nil
@@ -147,12 +175,71 @@ func AccessTypesForOpenFlags(opts *OpenOptions) AccessTypes {
 		if opts.Flags&linux.O_TRUNC != 0 {
 			return ats | MayRead | MayWrite
 		}
+		// Linux only requires execute permission for execve, see
+		// fs/exec.c:do_open_execat(). Tasks executing non-readable files
+		// are made non-dumpable by the loader.
+		if opts.FileExec {
+			return ats
+		}
 		return ats | MayRead
 	case linux.O_WRONLY:
 		return ats | MayWrite
 	default:
 		return ats | MayRead | MayWrite
 	}
+}
+
+// CheckOpenFileType returns the error that opening a file of type ftype with
+// opts reports because of the file's type, or nil if its type allows the open:
+//
+//   - ELOOP for a symlink, which is opened rather than followed only with
+//     O_NOFOLLOW. (O_PATH opens do not reach FilesystemImpls.)
+//
+//   - EISDIR for a directory opened with O_CREAT, or with an access mode or
+//     O_TRUNC that needs write access.
+func CheckOpenFileType(ftype linux.FileMode, opts *OpenOptions) error {
+	switch ftype.FileType() {
+	case linux.ModeSymlink:
+		return linuxerr.ELOOP
+	case linux.ModeDirectory:
+		if opts.Flags&linux.O_CREAT != 0 || AccessTypesForOpenFlags(opts).MayWrite() {
+			return linuxerr.EISDIR
+		}
+	}
+	return nil
+}
+
+// CheckMknodCapability returns EPERM if creds may not create a file with opts
+// for lack of capabilities, and nil otherwise. Creating a character or block
+// device needs CAP_MKNOD in the root user namespace, except for a character
+// device with device number 0:0, an overlay whiteout. This matches Linux's
+// fs/namei.c:vfs_mknod().
+func CheckMknodCapability(creds *auth.Credentials, opts *MknodOptions) error {
+	switch ft := opts.Mode.FileType(); ft {
+	case linux.ModeCharacterDevice, linux.ModeBlockDevice:
+		isWhiteout := ft == linux.ModeCharacterDevice && opts.DevMajor == 0 && opts.DevMinor == 0
+		if !isWhiteout && !creds.HasRootCapability(linux.CAP_MKNOD) {
+			return linuxerr.EPERM
+		}
+	}
+	return nil
+}
+
+// CheckRenameFlags returns EINVAL if flags is not a valid combination of
+// renameat2(2) flags, and nil otherwise. flags is invalid if it contains a
+// bit other than RENAME_NOREPLACE, RENAME_EXCHANGE and RENAME_WHITEOUT, or if
+// it contains RENAME_EXCHANGE together with RENAME_NOREPLACE or
+// RENAME_WHITEOUT. For example, RENAME_EXCHANGE|RENAME_WHITEOUT is invalid,
+// but RENAME_WHITEOUT alone is valid, even on a filesystem that does not
+// support it. This matches Linux's fs/namei.c:do_renameat2().
+func CheckRenameFlags(flags uint32) error {
+	if flags&^(linux.RENAME_NOREPLACE|linux.RENAME_EXCHANGE|linux.RENAME_WHITEOUT) != 0 {
+		return linuxerr.EINVAL
+	}
+	if flags&linux.RENAME_EXCHANGE != 0 && flags&(linux.RENAME_NOREPLACE|linux.RENAME_WHITEOUT) != 0 {
+		return linuxerr.EINVAL
+	}
+	return nil
 }
 
 // MayReadFileWithOpenFlags returns true if a file with the given open flags
@@ -177,10 +264,20 @@ func MayWriteFileWithOpenFlags(flags uint32) bool {
 	}
 }
 
+// ShouldClearSGID determines if a change to the file's mode by the given
+// creds, kuid, and kgid should trigger clearing of the file's setgid bit.
+func ShouldClearSGID(creds *auth.Credentials, mode linux.FileMode, kuid auth.KUID, kgid auth.KGID) bool {
+	// "If the calling process is not privileged (Linux: does not have the CAP_FSETID capability),
+	// and the group of the file does not match the effective group ID of the process or one of its
+	// supplementary group IDs, the S_ISGID bit will be turned off, but this will not cause an error
+	// to be returned." - chmod(2)
+	return mode&linux.S_ISGID != 0 && !creds.HasCapabilityOnFile(linux.CAP_FSETID, kuid, kgid) && !creds.InGroup(kgid)
+}
+
 // CheckSetStat checks that creds has permission to change the metadata of a
 // file with the given permissions, UID, and GID as specified by stat, subject
 // to the rules of Linux's fs/attr.c:setattr_prepare(). Might mutate `opts`.
-func CheckSetStat(ctx context.Context, creds *auth.Credentials, opts *SetStatOptions, mode linux.FileMode, kuid auth.KUID, kgid auth.KGID) error {
+func CheckSetStat(ctx context.Context, creds *auth.Credentials, opts *SetStatOptions, mode linux.FileMode, acl *PosixACL, kuid auth.KUID, kgid auth.KGID) error {
 	stat := &opts.Stat
 	if stat.Mask&linux.STATX_SIZE != 0 {
 		limit, err := CheckLimit(ctx, 0, int64(stat.Size))
@@ -195,28 +292,24 @@ func CheckSetStat(ctx context.Context, creds *auth.Credentials, opts *SetStatOpt
 		if !CanActAsOwner(creds, kuid) {
 			return linuxerr.EPERM
 		}
-		// "If the calling process is not privileged (Linux: does not have the CAP_FSETID capability),
-		// and the group of the file does not match the effective group ID of the process or one of its
-		// supplementary group IDs, the S_ISGID bit will be turned off, but this will not cause an error
-		// to be returned." - chmod(2)
-		if stat.Mode&linux.S_ISGID != 0 && !creds.HasCapabilityOnFile(linux.CAP_FSETID, kuid, kgid) && !creds.InGroup(kgid) {
+		if ShouldClearSGID(creds, linux.FileMode(stat.Mode), kuid, kgid) {
 			stat.Mode &^= linux.S_ISGID
 		}
 	}
 	if stat.Mask&linux.STATX_UID != 0 {
-		if !((creds.EffectiveKUID == kuid && auth.KUID(stat.UID) == kuid) ||
+		if !((creds.FilesystemKUID == kuid && auth.KUID(stat.UID) == kuid) ||
 			creds.HasCapabilityOnFile(linux.CAP_CHOWN, kuid, kgid)) {
 			return linuxerr.EPERM
 		}
 	}
 	if stat.Mask&linux.STATX_GID != 0 {
-		if !((creds.EffectiveKUID == kuid && creds.InGroup(auth.KGID(stat.GID))) ||
+		if !((creds.FilesystemKUID == kuid && creds.InGroup(auth.KGID(stat.GID))) ||
 			creds.HasCapabilityOnFile(linux.CAP_CHOWN, kuid, kgid)) {
 			return linuxerr.EPERM
 		}
 	}
 	if opts.NeedWritePerm {
-		if err := GenericCheckPermissions(creds, MayWrite, mode, kuid, kgid); err != nil {
+		if err := GenericCheckPermissions(creds, MayWrite, mode, acl, kuid, kgid); err != nil {
 			return err
 		}
 	}
@@ -227,7 +320,7 @@ func CheckSetStat(ctx context.Context, creds *auth.Credentials, opts *SetStatOpt
 				(stat.Mask&linux.STATX_CTIME != 0 && stat.Ctime.Nsec != linux.UTIME_NOW) {
 				return linuxerr.EPERM
 			}
-			if err := GenericCheckPermissions(creds, MayWrite, mode, kuid, kgid); err != nil {
+			if err := GenericCheckPermissions(creds, MayWrite, mode, acl, kuid, kgid); err != nil {
 				return err
 			}
 		}
@@ -243,8 +336,8 @@ func CheckDeleteSticky(creds *auth.Credentials, parentMode linux.FileMode, paren
 	if parentMode&linux.ModeSticky == 0 {
 		return nil
 	}
-	if creds.EffectiveKUID == childKUID ||
-		creds.EffectiveKUID == parentKUID ||
+	if creds.FilesystemKUID == childKUID ||
+		creds.FilesystemKUID == parentKUID ||
 		creds.HasCapabilityOnFile(linux.CAP_FOWNER, childKUID, childKGID) {
 		return nil
 	}
@@ -255,7 +348,7 @@ func CheckDeleteSticky(creds *auth.Credentials, parentMode linux.FileMode, paren
 // given owning UID, consistent with Linux's
 // fs/inode.c:inode_owner_or_capable().
 func CanActAsOwner(creds *auth.Credentials, kuid auth.KUID) bool {
-	if creds.EffectiveKUID == kuid {
+	if creds.FilesystemKUID == kuid {
 		return true
 	}
 	return creds.HasSelfCapability(linux.CAP_FOWNER) && creds.UserNamespace.MapFromKUID(kuid).Ok()
@@ -277,6 +370,18 @@ func CheckLimit(ctx context.Context, offset, size int64) (int64, error) {
 		return remaining, nil
 	}
 	return size, nil
+}
+
+// XattrReadNeedsFilePermission returns whether getxattr of name requires read
+// permission on the file, per Linux's fs/xattr.c:xattr_permission(): the
+// security.*, system.*, and trusted.* namespaces are exempt from the DAC
+// check; user.* and unrecognized prefixes are not. The namespace-specific
+// requirements that apply instead (e.g. CAP_SYS_ADMIN for trusted.*) are
+// enforced by CheckXattrPermissions.
+func XattrReadNeedsFilePermission(name string) bool {
+	return !strings.HasPrefix(name, linux.XATTR_SECURITY_PREFIX) &&
+		!strings.HasPrefix(name, linux.XATTR_SYSTEM_PREFIX) &&
+		!strings.HasPrefix(name, linux.XATTR_TRUSTED_PREFIX)
 }
 
 // CheckXattrPermissions checks permissions for extended attribute access.

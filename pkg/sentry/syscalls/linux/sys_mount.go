@@ -47,8 +47,9 @@ func Mount(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 
 	// Linux just allows passing any flags to mount(2) - it won't fail when
 	// unknown or unsupported flags are passed. Since we don't implement
-	// everything, we fail explicitly on flags that are unimplemented.
-	if flags&(unsupported) != 0 {
+	// everything, we fail explicitly on flags that are unimplemented. A task
+	// with a Landlock domain gets EPERM below instead, whatever its flags.
+	if flags&(unsupported) != 0 && t.LandlockDomain() == nil {
 		return 0, nil, linuxerr.EINVAL
 	}
 
@@ -58,7 +59,7 @@ func Mount(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 	if err != nil {
 		return 0, nil, err
 	}
-	target, err := getTaskPathOperation(t, linux.AT_FDCWD, targetPath, disallowEmptyPath, followFinalSymlink)
+	target, err := getTaskPathOperation(t, linux.AT_FDCWD, targetPath, disallowEmptyPath, followFinalSymlink, 0)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -85,12 +86,17 @@ func Mount(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 		// character placement, and the address is passed to each file system.
 		// Most file systems always treat this data as a string, though, and so
 		// do all of the ones we implement.
-		data, err = t.CopyInString(dataAddr, hostarch.PageSize)
+		data, err = t.CopyInString(dataAddr, int(hostarch.PageSize))
 		if err != nil {
 			return 0, nil, err
 		}
 	}
 	opts.GetFilesystemOptions.Data = data
+	// A task with a Landlock domain gets EPERM once the target resolves,
+	// before the source and the filesystem type are read.
+	if err := t.Kernel().VFS().CheckLandlockMountChangeAt(t, creds, &target.pop); err != nil {
+		return 0, nil, err
+	}
 	switch {
 	case flags&linux.MS_REMOUNT != 0:
 		// When MS_REMOUNT is specified, the flags and data should match the values used in the original mount() call,
@@ -104,7 +110,7 @@ func Mount(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 			return 0, nil, err
 		}
 		var sourceTpop taskPathOperation
-		sourceTpop, err = getTaskPathOperation(t, linux.AT_FDCWD, sourcePath, disallowEmptyPath, followFinalSymlink)
+		sourceTpop, err = getTaskPathOperation(t, linux.AT_FDCWD, sourcePath, disallowEmptyPath, followFinalSymlink, 0)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -118,7 +124,7 @@ func Mount(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 			return 0, nil, err
 		}
 		var sourceTpop taskPathOperation
-		sourceTpop, err = getTaskPathOperation(t, linux.AT_FDCWD, sourcePath, disallowEmptyPath, followFinalSymlink)
+		sourceTpop, err = getTaskPathOperation(t, linux.AT_FDCWD, sourcePath, disallowEmptyPath, followFinalSymlink, 0)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -129,12 +135,12 @@ func Mount(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 	// Only copy in source, fstype, and data if we are doing a normal mount.
 	var source string
 	if sourceAddr != 0 {
-		source, err = t.CopyInString(sourceAddr, hostarch.PageSize)
+		source, err = t.CopyInString(sourceAddr, int(hostarch.PageSize))
 		if err != nil {
 			return 0, nil, err
 		}
 	}
-	fsType, err := t.CopyInString(typeAddr, hostarch.PageSize)
+	fsType, err := t.CopyInString(typeAddr, int(hostarch.PageSize))
 	if err != nil {
 		return 0, nil, err
 	}
@@ -165,7 +171,7 @@ func Umount2(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 	if err != nil {
 		return 0, nil, err
 	}
-	tpop, err := getTaskPathOperation(t, linux.AT_FDCWD, path, disallowEmptyPath, shouldFollowFinalSymlink(flags&linux.UMOUNT_NOFOLLOW == 0))
+	tpop, err := getTaskPathOperation(t, linux.AT_FDCWD, path, disallowEmptyPath, shouldFollowFinalSymlink(flags&linux.UMOUNT_NOFOLLOW == 0), 0)
 	if err != nil {
 		return 0, nil, err
 	}

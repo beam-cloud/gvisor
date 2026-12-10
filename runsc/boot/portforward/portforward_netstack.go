@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"net/netip"
 	"sync"
 
 	"gvisor.dev/gvisor/pkg/context"
@@ -59,7 +60,7 @@ func NewNetstackConn(stack *stack.Stack, port uint16) (proxyConn, error) {
 	defer n.wq.EventUnregister(&waitEntry)
 
 	tcpErr = n.ep.Connect(tcpip.FullAddress{
-		Addr: tcpip.AddrFrom4([4]byte{0x7f, 0x00, 0x00, 0x01}), // 127.0.0.1
+		Addr: netip.AddrFrom4([4]byte{0x7f, 0x00, 0x00, 0x01}), // 127.0.0.1
 		Port: n.port,
 	})
 	if _, ok := tcpErr.(*tcpip.ErrConnectStarted); ok {
@@ -106,6 +107,8 @@ func (n *netstackConn) Read(ctx context.Context, buf []byte, cancel <-chan struc
 			e, ch = waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventIn | waiter.EventHUp | waiter.EventErr)
 			n.wq.EventRegister(&e)
 			defer n.wq.EventUnregister(&e)
+			res, tcpErr = n.ep.Read(b, tcpip.ReadOptions{})
+			continue
 		}
 		select {
 		case <-ch:
@@ -116,7 +119,7 @@ func (n *netstackConn) Read(ctx context.Context, buf []byte, cancel <-chan struc
 		}
 		res, tcpErr = n.ep.Read(b, tcpip.ReadOptions{})
 	}
-	if tcpErr != nil {
+	if tcpErr != nil || res.Total == 0 {
 		return 0, io.EOF
 	}
 	return res.Total, nil
@@ -134,6 +137,8 @@ func (n *netstackConn) Write(ctx context.Context, buf []byte, cancel <-chan stru
 			e, ch = waiter.NewChannelEntry(waiter.WritableEvents | waiter.EventIn | waiter.EventHUp | waiter.EventErr)
 			n.wq.EventRegister(&e)
 			defer n.wq.EventUnregister(&e)
+			res, tcpErr = n.ep.Write(&b, tcpip.WriteOptions{Atomic: true})
+			continue
 		}
 		select {
 		case <-ch:

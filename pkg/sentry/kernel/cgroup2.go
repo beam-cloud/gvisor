@@ -18,6 +18,7 @@ import (
 	"math"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/ebpf"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
@@ -41,11 +42,57 @@ const (
 	Cgroup2NumControllers
 )
 
+// Cgroup2BPFProgram represents a single cgroup2 eBPF program.
+//
+// +stateify savable
+type Cgroup2BPFProgram struct {
+	// Prog represents the program attached at this slot.
+	Prog *ebpf.Program
+
+	// Flags is the full set of per-program flags.
+	Flags uint32
+}
+
+// Cgroup2BPFAttachmentSlot stores a single slot where programs can be attached.
+// There is one slot per attachment type.
+//
+// +stateify savable
+type Cgroup2BPFAttachmentSlot struct {
+	// Progs represents the programs attached at this slot.
+	//
+	// Linux uses a linked list here, but since BPF_CGROUP_MAX_PROGS=64,
+	// the removal cost shouldn't be too bad.
+	Progs []*Cgroup2BPFProgram
+
+	// Flags stores the slot-wide attachment flags for this attachment slot.
+	Flags uint8
+
+	// Revision stores the current revision for this attachment slot.
+	//
+	// To match Linux, the revision reported to userspace is 1 larger than
+	// the revision stored here.
+	Revision uint64
+}
+
+// Cgroup2BPF stores eBPF programs associated with a cgroup2 node.
+//
+// +stateify savable
+type Cgroup2BPF struct {
+	// Slots stores the programs slot for each cgroup attachment type.
+	Slots [ebpf.MAX_CGROUP_BPF_ATTACH_TYPE]Cgroup2BPFAttachmentSlot
+}
+
 // Cgroup2 is an interface representing a cgroup v2 node.
 type Cgroup2 interface {
 	// Path returns the root-relative path of the cgroup.
 	// Used by procfs.
 	Path() string
+
+	// ReadControl implements background accessible reading for cgroup v2 control files.
+	ReadControl(ctx context.Context, name string) (string, error)
+
+	// WriteControl implements background accessible writing for cgroup v2 control files.
+	WriteControl(ctx context.Context, name string, val string) error
 
 	// PathFrom returns the path of the cgroup relative to nsRoot, following
 	// Linux's cgroup_path_ns() semantics: the result always starts with '/',
@@ -61,15 +108,38 @@ type Cgroup2 interface {
 	// Called by exiting tasks.
 	Exit(ctx context.Context, t *Task)
 
-	// Called by clone() to check permissions for CLONE_CGROUP_INTO.
-	CanCloneInto(ctx context.Context, creds *auth.Credentials) error
+	// Called by clone() to check permissions for CLONE_CGROUP_INTO. ns is
+	// the forking task's cgroup namespace.
+	CanCloneInto(ctx context.Context, creds *auth.Credentials, ns *CgroupNamespace) error
 
 	// KillSeq returns the kill sequence number of the cgroup.
 	// It helps prevent fork()s racing with cgroup.kill.
 	KillSeq() uint64
 
+	// ApplyFreezeCreditDelta adjusts this cgroup's freeze-credit counter
+	// by delta, self-acquiring its lock. Caller must pass the cgroup a
+	// prior applyFreezeSigLocked/resolveFreezeCreditSigLocked returned.
+	ApplyFreezeCreditDelta(ctx context.Context, delta FreezeCreditDelta)
+
 	// Deleted returns true if the cgroup has been deleted.
 	Deleted() bool
+
+	// IfBPF runs f if the cgroup has eBPF filters present.
+	//
+	// f may access the eBPF structure as read-only.
+	IfBPF(f func(*Cgroup2BPF))
+
+	// WriteBPF initializes the cgroup's eBPF filter structure if it
+	// is not present, then runs f.
+	//
+	// f may access the eBPF structure for reading or writing, or its
+	// ancestors' eBPF structures for reading.
+	//
+	// If an eBPF structure was not present, and f returns an error,
+	// the initialization of the eBPF structure is not applied.
+	//
+	// WriteBPF returns the error returned by f.
+	WriteBPF(f func(*Cgroup2BPF, []*Cgroup2BPF) error) error
 }
 
 // Cgroup2FS is the public interface to cgroup2fs.
@@ -79,6 +149,9 @@ type Cgroup2FS interface {
 
 	// RootCgroup returns the root cgroup v2 node.
 	RootCgroup() Cgroup2
+
+	// FindCgroup returns the cgroup v2 node at the specified root-relative path.
+	FindCgroup(ctx context.Context, path string) (Cgroup2, error)
 
 	// LockTree locks the cgroup2fs tree for writing.
 	LockTree()
@@ -90,10 +163,14 @@ type Cgroup2FS interface {
 	RUnlockTree()
 
 	// StealControllerLocked transfers ownership of the controller
-	// away from the v2 hierarchy if a v1 hierarchy mounts it.
+	// away from the v2 hierarchy if a v1 hierarchy mounts it. Callers
+	// must have called LockTree, and must not hold CgroupRegistry.mu:
+	// the implementation acquires cgroup2fs task locks, which may not
+	// be taken under the (leaf) registry mutex.
 	StealControllerLocked(ctx context.Context, cType Cgroup2Ctrl) error
 	// ReturnControllerLocked returns ownership of the controller
-	// to the v2 hierarchy when a v1 hierarchy unmounts it.
+	// to the v2 hierarchy when a v1 hierarchy unmounts it. The locking
+	// preconditions of StealControllerLocked apply.
 	ReturnControllerLocked(ctx context.Context, cType Cgroup2Ctrl)
 }
 
@@ -116,9 +193,9 @@ func (t *Task) Cgroup2() Cgroup2 {
 	return t.cgroup2
 }
 
-// getCgroup2NodeFromFD returns the cgroup v2 node associated with the cgroupFD.
+// GetCgroup2NodeFromFD returns the cgroup v2 node associated with the cgroupFD.
 // If the cgroupFD is not valid, returns an error.
-func (t *Task) getCgroup2NodeFromFD(cgroupFD uint64) (Cgroup2, error) {
+func (t *Task) GetCgroup2NodeFromFD(cgroupFD uint64) (Cgroup2, error) {
 	if cgroupFD > math.MaxInt32 {
 		return nil, linuxerr.EINVAL
 	}
@@ -199,6 +276,15 @@ func newCgroupNamespace(root Cgroup2, userns *auth.UserNamespace) *CgroupNamespa
 		root:   root,
 		userns: userns,
 	}
+}
+
+// NewCgroupNamespace creates a new cgroup namespace rooted at root and owned
+// by userns, along with its backing nsfs inode. The returned namespace holds
+// one reference, owned by the caller.
+func (k *Kernel) NewCgroupNamespace(ctx context.Context, root Cgroup2, userns *auth.UserNamespace) *CgroupNamespace {
+	ns := newCgroupNamespace(root, userns)
+	ns.SetInode(nsfs.NewInode(ctx, k.nsfsMount, ns))
+	return ns
 }
 
 // Root returns the cgroup2 node this namespace is rooted at.

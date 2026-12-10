@@ -17,6 +17,7 @@ package v1
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -35,12 +36,18 @@ import (
 	"gvisor.dev/gvisor/pkg/shim/v1/proc"
 	"gvisor.dev/gvisor/pkg/shim/v1/runsc"
 	"gvisor.dev/gvisor/pkg/shim/v1/runsccmd"
+	"gvisor.dev/gvisor/pkg/shim/v1/utils"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
 const (
 	// oomScoreMaxKillable is the maximum score keeping the process killable by the oom killer
 	oomScoreMax = -999
+)
+
+var (
+	stopRunscTimeout = 30 * time.Second
+	unmountRootfs    = mount.UnmountAll
 )
 
 // NewShimManager returns an implementation of the shim manager
@@ -91,6 +98,21 @@ func (m manager) Name() string {
 	return m.name
 }
 
+// resolveGrouping determines the grouping key from the OCI spec annotations.
+// It checks the containerd annotation first, then falls back to the CRI-O
+// annotation. If neither is found, it returns the container ID unchanged.
+func resolveGrouping(id string, annotations map[string]string) string {
+	if groupID, ok := annotations[kubernetesGroupAnnotation]; ok {
+		log.L.Debugf("group label found %v: %v", kubernetesGroupAnnotation, groupID)
+		return groupID
+	}
+	if groupID, ok := annotations[specutils.CRIOSandboxIDAnnotation]; ok {
+		log.L.Debugf("group label found %v: %v", specutils.CRIOSandboxIDAnnotation, groupID)
+		return groupID
+	}
+	return id
+}
+
 // Start implements shim.Manager.Start.
 func (m *manager) Start(ctx context.Context, id string, opts shim.StartOpts) (shim.BootstrapParams, error) {
 	grouping := id
@@ -107,10 +129,7 @@ func (m *manager) Start(ctx context.Context, id string, opts shim.StartOpts) (sh
 			return shim.BootstrapParams{}, err
 		}
 		configFile.Close()
-		if groupID, ok := readSpec.Annotations[kubernetesGroupAnnotation]; ok {
-			log.L.Debugf("group label found %v: %v", kubernetesGroupAnnotation, groupID)
-			grouping = groupID
-		}
+		grouping = resolveGrouping(id, readSpec.Annotations)
 	}
 
 	cmd, err := newCommand(ctx, id, opts.Address, opts.Debug)
@@ -135,7 +154,7 @@ func (m *manager) Start(ctx context.Context, id string, opts shim.StartOpts) (sh
 			if err := writeAddress("address", address); err != nil {
 				return shim.BootstrapParams{}, fmt.Errorf("write existing socket for shim: %w", err)
 			}
-			return shim.BootstrapParams{Version: 2, Address: address, Protocol: "ttrpc"}, nil
+			return shim.BootstrapParams{Version: 3, Address: address, Protocol: "ttrpc"}, nil
 		}
 		if err := shim.RemoveSocket(address); err != nil {
 			return shim.BootstrapParams{}, fmt.Errorf("remove pre-existing socket: %w", err)
@@ -183,11 +202,15 @@ func (m *manager) Start(ctx context.Context, id string, opts shim.StartOpts) (sh
 		return shim.BootstrapParams{}, fmt.Errorf("failed to set OOM Score on shim: %w", err)
 	}
 	cu.Release()
-	return shim.BootstrapParams{Version: 2, Address: address, Protocol: "ttrpc"}, nil
+	return shim.BootstrapParams{Version: 3, Address: address, Protocol: "ttrpc"}, nil
 }
 
 // Stop implements shim.Manager.Stop.
 func (manager) Stop(ctx context.Context, id string) (shim.StopStatus, error) {
+	callerCtx := ctx
+	ctx, cancel := context.WithTimeout(ctx, stopRunscTimeout)
+	defer cancel()
+
 	log.L.Debugf("StopShim, id: %v", id)
 	path, err := os.Getwd()
 	if err != nil {
@@ -203,13 +226,25 @@ func (manager) Stop(ctx context.Context, id string) (shim.StopStatus, error) {
 	}
 	r := proc.NewRunsc(st.Options.Root, path, ns, st.Options.BinaryName, nil, nil)
 
+	var stopErr error
 	if err := r.Delete(ctx, id, &runsccmd.DeleteOpts{
 		Force: true,
 	}); err != nil {
-		log.L.Infof("failed to remove runsc container: %v", err)
+		if cause := context.Cause(ctx); cause != nil {
+			err = cause
+		}
+		stopErr = fmt.Errorf("delete runsc container: %w", err)
 	}
-	if err := mount.UnmountAll(st.Rootfs, 0); err != nil {
-		log.L.Infof("failed to cleanup rootfs mount: %v", err)
+	// Runtime timeout must leave cleanup a budget; caller cancellation still wins.
+	cleanupCtx, cleanupCancel := context.WithTimeout(callerCtx, stopRunscTimeout)
+	defer cleanupCancel()
+	unmount, rootfs := unmountRootfs, st.Rootfs
+	var cleanup utils.Cleanup
+	if err := cleanup.Run(cleanupCtx, utils.CleanupLockPath(r.Root, id), func() error { return unmount(rootfs, 0) }); err != nil {
+		stopErr = errors.Join(stopErr, fmt.Errorf("cleanup rootfs mount: %w", err))
+	}
+	if stopErr != nil {
+		return shim.StopStatus{}, stopErr
 	}
 	return shim.StopStatus{
 		ExitedAt:   time.Now(),

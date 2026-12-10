@@ -130,10 +130,11 @@ func (fs *filesystem) newSyntheticDentry(opts *createSyntheticOpts) *dentry {
 		inode: &inode{
 			fs:         fs,
 			ino:        fs.nextIno(),
+			devMinor:   fs.devMinor,
 			mode:       atomicbitops.FromUint32(uint32(opts.mode)),
 			uid:        atomicbitops.FromUint32(uint32(opts.kuid)),
 			gid:        atomicbitops.FromUint32(uint32(opts.kgid)),
-			blockSize:  atomicbitops.FromUint32(hostarch.PageSize), // arbitrary
+			blockSize:  atomicbitops.FromUint32(uint32(hostarch.PageSize)), // arbitrary
 			atime:      atomicbitops.FromInt64(now),
 			mtime:      atomicbitops.FromInt64(now),
 			ctime:      atomicbitops.FromInt64(now),
@@ -297,15 +298,15 @@ func (d *dentry) getDirents(ctx context.Context) ([]vfs.Dirent, error) {
 
 	// Emit entries for synthetic children.
 	if d.syntheticChildren != 0 {
-		for _, child := range d.children {
+		for name, child := range d.children {
 			if child == nil || !child.inode.isSynthetic() {
 				continue
 			}
-			if _, ok := realChildren[child.name]; ok {
+			if _, ok := realChildren[name]; ok {
 				continue
 			}
 			dirents = append(dirents, vfs.Dirent{
-				Name:    child.name,
+				Name:    name,
 				Type:    uint8(child.inode.mode.Load() >> 12),
 				Ino:     uint64(child.inode.ino),
 				NextOff: int64(len(dirents) + 1),
@@ -354,6 +355,6 @@ func (fd *directoryFD) Seek(ctx context.Context, offset int64, whence int32) (in
 }
 
 // Sync implements vfs.FileDescriptionImpl.Sync.
-func (fd *directoryFD) Sync(ctx context.Context) error {
-	return fd.dentry().syncRemoteFile(ctx)
+func (fd *directoryFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
+	return fd.dentry().syncRemoteFile(ctx, opts.DataOnly)
 }

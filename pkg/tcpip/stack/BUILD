@@ -287,6 +287,7 @@ go_test(
     size = "small",
     srcs = [
         "addressable_endpoint_state_test.go",
+        "ndp_restore_test.go",
         "ndp_test.go",
         "nud_test.go",
         "stack_test.go",
@@ -298,6 +299,7 @@ go_test(
         ":stack",
         "//pkg/buffer",
         "//pkg/rand",
+        "//pkg/state",
         "//pkg/sync",
         "//pkg/tcpip",
         "//pkg/tcpip/checker",
@@ -324,6 +326,7 @@ go_test(
     name = "stack_test",
     size = "small",
     srcs = [
+        "bridge_internal_test.go",
         "conntrack_test.go",
         "forwarding_test.go",
         "iptables_test.go",
@@ -332,7 +335,7 @@ go_test(
         "nic_test.go",
         "packet_buffer_test.go",
     ],
-    library = ":stack",
+    embed = [":stack"],
     deps = [
         "//pkg/atomicbitops",
         "//pkg/buffer",
@@ -362,6 +365,8 @@ go_test(
         "//pkg/tcpip/link/channel",
         "//pkg/tcpip/link/ethernet",
         "//pkg/tcpip/link/veth",
+        "//pkg/tcpip/network/arp",
+        "//pkg/tcpip/network/ipv4",
         "//pkg/tcpip/stack",
     ],
 )

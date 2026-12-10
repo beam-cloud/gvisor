@@ -22,24 +22,14 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
-	"gvisor.dev/gvisor/pkg/sentry/kernel/version"
 	"gvisor.dev/gvisor/pkg/sentry/syscalls"
 )
 
 // AMD64 is a table of Linux amd64 syscall API with the corresponding syscall
 // numbers from Linux 4.4.
 var AMD64 = &kernel.SyscallTable{
-	OS:   abi.Linux,
-	Arch: arch.AMD64,
-	Version: kernel.Version{
-		// Version 4.4 is chosen as a stable, longterm version of Linux, which
-		// guides the interface provided by this syscall table. The build
-		// version is that for a clean build with default kernel config, at 5
-		// minutes after v4.4 was tagged.
-		Sysname: version.LinuxSysname,
-		Release: version.LinuxRelease,
-		Version: version.LinuxVersion,
-	},
+	OS:          abi.Linux,
+	Arch:        arch.AMD64,
 	AuditNumber: linux.AUDIT_ARCH_X86_64,
 	Table: map[uintptr]kernel.Syscall{
 		0:   syscalls.SupportedPoint("read", Read, PointRead),
@@ -92,7 +82,7 @@ var AMD64 = &kernel.SyscallTable{
 		47:  syscalls.Supported("recvmsg", RecvMsg),
 		48:  syscalls.Supported("shutdown", Shutdown),
 		49:  syscalls.SupportedPoint("bind", Bind, PointBind),
-		50:  syscalls.Supported("listen", Listen),
+		50:  syscalls.SupportedPoint("listen", Listen, PointListen),
 		51:  syscalls.Supported("getsockname", GetSockName),
 		52:  syscalls.Supported("getpeername", GetPeerName),
 		53:  syscalls.SupportedPoint("socketpair", SocketPair, PointSocketpair),
@@ -143,7 +133,7 @@ var AMD64 = &kernel.SyscallTable{
 		98:  syscalls.PartiallySupported("getrusage", Getrusage, "Fields ru_maxrss, ru_minflt, ru_majflt, ru_inblock, ru_oublock are not supported. Fields ru_utime and ru_stime have low precision.", nil),
 		99:  syscalls.PartiallySupported("sysinfo", Sysinfo, "Fields loads, sharedram, bufferram, totalswap, freeswap, totalhigh, freehigh not supported.", nil),
 		100: syscalls.Supported("times", Times),
-		101: syscalls.PartiallySupported("ptrace", Ptrace, "Options PTRACE_PEEKSIGINFO, PTRACE_SECCOMP_GET_FILTER not supported.", nil),
+		101: syscalls.PartiallySupportedPoint("ptrace", Ptrace, PointPtrace, "Options PTRACE_PEEKSIGINFO, PTRACE_SECCOMP_GET_FILTER not supported.", nil),
 		102: syscalls.Supported("getuid", Getuid),
 		103: syscalls.PartiallySupported("syslog", Syslog, "Outputs a dummy message for security reasons.", nil),
 		104: syscalls.Supported("getgid", Getgid),
@@ -164,8 +154,8 @@ var AMD64 = &kernel.SyscallTable{
 		119: syscalls.SupportedPoint("setresgid", Setresgid, PointSetresgid),
 		120: syscalls.Supported("getresgid", Getresgid),
 		121: syscalls.Supported("getpgid", Getpgid),
-		122: syscalls.ErrorWithEvent("setfsuid", linuxerr.ENOSYS, "", []string{"gvisor.dev/issue/260"}), // TODO(b/112851702)
-		123: syscalls.ErrorWithEvent("setfsgid", linuxerr.ENOSYS, "", []string{"gvisor.dev/issue/260"}), // TODO(b/112851702)
+		122: syscalls.Supported("setfsuid", Setfsuid),
+		123: syscalls.Supported("setfsgid", Setfsgid),
 		124: syscalls.Supported("getsid", Getsid),
 		125: syscalls.Supported("capget", Capget),
 		126: syscalls.Supported("capset", Capset),
@@ -198,9 +188,9 @@ var AMD64 = &kernel.SyscallTable{
 		153: syscalls.CapError("vhangup", linux.CAP_SYS_TTY_CONFIG, "", nil),
 		154: syscalls.Error("modify_ldt", linuxerr.EPERM, "", nil),
 		155: syscalls.Supported("pivot_root", PivotRoot),
-		156: syscalls.Error("sysctl", linuxerr.EPERM, "Deprecated. Use /proc/sys instead.", nil),
+		156: syscalls.Error("_sysctl", linuxerr.EPERM, "Deprecated. Use /proc/sys instead.", nil),
 		157: syscalls.PartiallySupported("prctl", Prctl, "Not all options are supported.", nil),
-		158: syscalls.PartiallySupported("arch_prctl", ArchPrctl, "Options ARCH_GET_GS, ARCH_SET_GS not supported.", nil),
+		158: syscalls.Supported("arch_prctl", ArchPrctl),
 		159: syscalls.CapError("adjtimex", linux.CAP_SYS_TIME, "", nil),
 		160: syscalls.PartiallySupported("setrlimit", Setrlimit, "Not all rlimits are enforced.", nil),
 		161: syscalls.SupportedPoint("chroot", Chroot, PointChroot),
@@ -359,11 +349,11 @@ var AMD64 = &kernel.SyscallTable{
 		314: syscalls.PartiallySupported("sched_setattr", SchedSetattr, "Stub implementation.", nil),
 		315: syscalls.PartiallySupported("sched_getattr", SchedGetattr, "Stub implementation.", nil),
 		316: syscalls.Supported("renameat2", Renameat2),
-		317: syscalls.Supported("seccomp", Seccomp),
+		317: syscalls.PartiallySupported("seccomp", Seccomp, "Only SECCOMP_SET_MODE_FILTER is supported, with flags set to 0 or SECCOMP_FILTER_FLAG_TSYNC.", nil),
 		318: syscalls.Supported("getrandom", GetRandom),
 		319: syscalls.Supported("memfd_create", MemfdCreate),
 		320: syscalls.CapError("kexec_file_load", linux.CAP_SYS_BOOT, "", nil),
-		321: syscalls.CapError("bpf", linux.CAP_SYS_ADMIN, "", nil),
+		321: syscalls.PartiallySupported("bpf", Bpf, "Only loading, querying, and attaching of CGROUP_DEVICE programs are supported. Loaded programs have no effect.", nil),
 		322: syscalls.SupportedPoint("execveat", Execveat, PointExecveat),
 		323: syscalls.ErrorWithEvent("userfaultfd", linuxerr.ENOSYS, "", []string{"gvisor.dev/issue/266"}), // TODO(b/118906345)
 		324: syscalls.PartiallySupported("membarrier", Membarrier, "Not supported on all platforms.", nil),
@@ -371,7 +361,7 @@ var AMD64 = &kernel.SyscallTable{
 
 		// Syscalls implemented after 325 are "backports" from versions
 		// of Linux after 4.4.
-		326: syscalls.ErrorWithEvent("copy_file_range", linuxerr.ENOSYS, "", nil),
+		326: syscalls.Supported("copy_file_range", CopyFileRange),
 		327: syscalls.PartiallySupportedPoint("preadv2", Preadv2, PointPreadv2, "RWF flags are not supported.", []string{"gvisor.dev/issue/2601"}),
 		328: syscalls.PartiallySupportedPoint("pwritev2", Pwritev2, PointPwritev2, "RWF flags are not supported.", []string{"gvisor.dev/issue/2601"}),
 		329: syscalls.ErrorWithEvent("pkey_mprotect", linuxerr.ENOSYS, "", nil),
@@ -380,6 +370,8 @@ var AMD64 = &kernel.SyscallTable{
 		332: syscalls.Supported("statx", Statx),
 		333: syscalls.ErrorWithEvent("io_pgetevents", linuxerr.ENOSYS, "", nil),
 		334: syscalls.PartiallySupported("rseq", RSeq, "Not supported on all platforms.", nil),
+		335: syscalls.ErrorWithEvent("uretprobe", linuxerr.ENOSYS, "", nil),
+		336: syscalls.ErrorWithEvent("uprobe", linuxerr.ENOSYS, "", nil),
 
 		// Linux skips ahead to syscall 424 to sync numbers between arches.
 		424: syscalls.Supported("pidfd_send_signal", PIDFDSendSignal),
@@ -395,9 +387,41 @@ var AMD64 = &kernel.SyscallTable{
 		434: syscalls.Supported("pidfd_open", PIDFDOpen),
 		435: syscalls.PartiallySupported("clone3", Clone3, "Options CLONE_NEWTIME, CLONE_SYSVSEM and SetTid are not supported.", nil),
 		436: syscalls.Supported("close_range", CloseRange),
+		437: syscalls.Supported("openat2", Openat2),
 		438: syscalls.Supported("pidfd_getfd", PIDFDGetFD),
 		439: syscalls.Supported("faccessat2", Faccessat2),
+		440: syscalls.ErrorWithEvent("process_madvise", linuxerr.ENOSYS, "", nil),
 		441: syscalls.Supported("epoll_pwait2", EpollPwait2),
+		442: syscalls.ErrorWithEvent("mount_setattr", linuxerr.ENOSYS, "", nil),
+		443: syscalls.ErrorWithEvent("quotactl_fd", linuxerr.ENOSYS, "", nil),
+		444: syscalls.PartiallySupported("landlock_create_ruleset", LandlockCreateRuleset, "Only ABI version 1 (filesystem access rights and LANDLOCK_RULE_PATH_BENEATH) is supported.", nil),
+		445: syscalls.PartiallySupported("landlock_add_rule", LandlockAddRule, "Only ABI version 1 (filesystem access rights and LANDLOCK_RULE_PATH_BENEATH) is supported.", nil),
+		446: syscalls.PartiallySupported("landlock_restrict_self", LandlockRestrictSelf, "Only ABI version 1 (filesystem access rights and LANDLOCK_RULE_PATH_BENEATH) is supported.", nil),
+		447: syscalls.ErrorWithEvent("memfd_secret", linuxerr.ENOSYS, "", nil),
+		448: syscalls.ErrorWithEvent("process_mrelease", linuxerr.ENOSYS, "", nil),
+		449: syscalls.ErrorWithEvent("futex_waitv", linuxerr.ENOSYS, "", nil),
+		450: syscalls.ErrorWithEvent("set_mempolicy_home_node", linuxerr.ENOSYS, "", nil),
+		451: syscalls.ErrorWithEvent("cachestat", linuxerr.ENOSYS, "", nil),
+		452: syscalls.ErrorWithEvent("fchmodat2", linuxerr.ENOSYS, "", nil),
+		453: syscalls.ErrorWithEvent("map_shadow_stack", linuxerr.ENOSYS, "", nil),
+		454: syscalls.ErrorWithEvent("futex_wake", linuxerr.ENOSYS, "", nil),
+		455: syscalls.ErrorWithEvent("futex_wait", linuxerr.ENOSYS, "", nil),
+		456: syscalls.ErrorWithEvent("futex_requeue", linuxerr.ENOSYS, "", nil),
+		457: syscalls.ErrorWithEvent("statmount", linuxerr.ENOSYS, "", nil),
+		458: syscalls.ErrorWithEvent("listmount", linuxerr.ENOSYS, "", nil),
+		459: syscalls.ErrorWithEvent("lsm_get_self_attr", linuxerr.ENOSYS, "", nil),
+		460: syscalls.ErrorWithEvent("lsm_set_self_attr", linuxerr.ENOSYS, "", nil),
+		461: syscalls.ErrorWithEvent("lsm_list_modules", linuxerr.ENOSYS, "", nil),
+		462: syscalls.ErrorWithEvent("mseal", linuxerr.ENOSYS, "", nil),
+		463: syscalls.ErrorWithEvent("setxattrat", linuxerr.ENOSYS, "", nil),
+		464: syscalls.ErrorWithEvent("getxattrat", linuxerr.ENOSYS, "", nil),
+		465: syscalls.ErrorWithEvent("listxattrat", linuxerr.ENOSYS, "", nil),
+		466: syscalls.ErrorWithEvent("removexattrat", linuxerr.ENOSYS, "", nil),
+		467: syscalls.ErrorWithEvent("open_tree_attr", linuxerr.ENOSYS, "", nil),
+		468: syscalls.ErrorWithEvent("file_getattr", linuxerr.ENOSYS, "", nil),
+		469: syscalls.ErrorWithEvent("file_setattr", linuxerr.ENOSYS, "", nil),
+		470: syscalls.ErrorWithEvent("listns", linuxerr.ENOSYS, "", nil),
+		471: syscalls.ErrorWithEvent("rseq_slice_yield", linuxerr.ENOSYS, "", nil),
 	},
 	Emulate: map[hostarch.Addr]uintptr{
 		0xffffffffff600000: 96,  // vsyscall gettimeofday(2)
@@ -413,13 +437,8 @@ var AMD64 = &kernel.SyscallTable{
 // ARM64 is a table of Linux arm64 syscall API with the corresponding syscall
 // numbers from Linux 4.4.
 var ARM64 = &kernel.SyscallTable{
-	OS:   abi.Linux,
-	Arch: arch.ARM64,
-	Version: kernel.Version{
-		Sysname: version.LinuxSysname,
-		Release: version.LinuxRelease,
-		Version: version.LinuxVersion,
-	},
+	OS:          abi.Linux,
+	Arch:        arch.ARM64,
 	AuditNumber: linux.AUDIT_ARCH_AARCH64,
 	Table: map[uintptr]kernel.Syscall{
 		0:   syscalls.PartiallySupported("io_setup", IoSetup, "Generally supported with exceptions. User ring optimizations are not implemented.", []string{"gvisor.dev/issue/204"}),
@@ -539,7 +558,7 @@ var ARM64 = &kernel.SyscallTable{
 		114: syscalls.Supported("clock_getres", ClockGetres),
 		115: syscalls.Supported("clock_nanosleep", ClockNanosleep),
 		116: syscalls.PartiallySupported("syslog", Syslog, "Outputs a dummy message for security reasons.", nil),
-		117: syscalls.PartiallySupported("ptrace", Ptrace, "Options PTRACE_PEEKSIGINFO, PTRACE_SECCOMP_GET_FILTER not supported.", nil),
+		117: syscalls.PartiallySupportedPoint("ptrace", Ptrace, PointPtrace, "Options PTRACE_PEEKSIGINFO, PTRACE_SECCOMP_GET_FILTER not supported.", nil),
 		118: syscalls.CapError("sched_setparam", linux.CAP_SYS_NICE, "", nil),
 		119: syscalls.PartiallySupported("sched_setscheduler", SchedSetscheduler, "Stub implementation.", nil),
 		120: syscalls.PartiallySupported("sched_getscheduler", SchedGetscheduler, "Stub implementation.", nil),
@@ -573,8 +592,8 @@ var ARM64 = &kernel.SyscallTable{
 		148: syscalls.Supported("getresuid", Getresuid),
 		149: syscalls.SupportedPoint("setresgid", Setresgid, PointSetresgid),
 		150: syscalls.Supported("getresgid", Getresgid),
-		151: syscalls.ErrorWithEvent("setfsuid", linuxerr.ENOSYS, "", []string{"gvisor.dev/issue/260"}), // TODO(b/112851702)
-		152: syscalls.ErrorWithEvent("setfsgid", linuxerr.ENOSYS, "", []string{"gvisor.dev/issue/260"}), // TODO(b/112851702)
+		151: syscalls.Supported("setfsuid", Setfsuid),
+		152: syscalls.Supported("setfsgid", Setfsgid),
 		153: syscalls.Supported("times", Times),
 		154: syscalls.Supported("setpgid", Setpgid),
 		155: syscalls.Supported("getpgid", Getpgid),
@@ -623,7 +642,7 @@ var ARM64 = &kernel.SyscallTable{
 		198: syscalls.SupportedPoint("socket", Socket, PointSocket),
 		199: syscalls.SupportedPoint("socketpair", SocketPair, PointSocketpair),
 		200: syscalls.SupportedPoint("bind", Bind, PointBind),
-		201: syscalls.Supported("listen", Listen),
+		201: syscalls.SupportedPoint("listen", Listen, PointListen),
 		202: syscalls.SupportedPoint("accept", Accept, PointAccept),
 		203: syscalls.SupportedPoint("connect", Connect, PointConnect),
 		204: syscalls.Supported("getsockname", GetSockName),
@@ -683,17 +702,17 @@ var ARM64 = &kernel.SyscallTable{
 		274: syscalls.PartiallySupported("sched_setattr", SchedSetattr, "Stub implementation.", nil),
 		275: syscalls.PartiallySupported("sched_getattr", SchedGetattr, "Stub implementation.", nil),
 		276: syscalls.Supported("renameat2", Renameat2),
-		277: syscalls.Supported("seccomp", Seccomp),
+		277: syscalls.PartiallySupported("seccomp", Seccomp, "Only SECCOMP_SET_MODE_FILTER is supported, with flags set to 0 or SECCOMP_FILTER_FLAG_TSYNC.", nil),
 		278: syscalls.Supported("getrandom", GetRandom),
 		279: syscalls.Supported("memfd_create", MemfdCreate),
-		280: syscalls.CapError("bpf", linux.CAP_SYS_ADMIN, "", nil),
+		280: syscalls.PartiallySupported("bpf", Bpf, "Only loading, querying, and attaching of CGROUP_DEVICE programs are supported. Loaded programs have no effect.", nil),
 		281: syscalls.SupportedPoint("execveat", Execveat, PointExecveat),
 		282: syscalls.ErrorWithEvent("userfaultfd", linuxerr.ENOSYS, "", []string{"gvisor.dev/issue/266"}), // TODO(b/118906345)
 		283: syscalls.PartiallySupported("membarrier", Membarrier, "Not supported on all platforms.", nil),
 		284: syscalls.PartiallySupported("mlock2", Mlock2, "Stub implementation. The sandbox lacks appropriate permissions.", nil),
 
 		// Syscalls after 284 are "backports" from versions of Linux after 4.4.
-		285: syscalls.ErrorWithEvent("copy_file_range", linuxerr.ENOSYS, "", nil),
+		285: syscalls.Supported("copy_file_range", CopyFileRange),
 		286: syscalls.PartiallySupportedPoint("preadv2", Preadv2, PointPreadv2, "RWF flags are not supported.", []string{"gvisor.dev/issue/2601"}),
 		287: syscalls.PartiallySupportedPoint("pwritev2", Pwritev2, PointPwritev2, "RWF flags are not supported.", []string{"gvisor.dev/issue/2601"}),
 		288: syscalls.ErrorWithEvent("pkey_mprotect", linuxerr.ENOSYS, "", nil),
@@ -702,6 +721,7 @@ var ARM64 = &kernel.SyscallTable{
 		291: syscalls.Supported("statx", Statx),
 		292: syscalls.ErrorWithEvent("io_pgetevents", linuxerr.ENOSYS, "", nil),
 		293: syscalls.PartiallySupported("rseq", RSeq, "Not supported on all platforms.", nil),
+		294: syscalls.ErrorWithEvent("kexec_file_load", linuxerr.ENOSYS, "", nil),
 
 		// Linux skips ahead to syscall 424 to sync numbers between arches.
 		424: syscalls.Supported("pidfd_send_signal", PIDFDSendSignal),
@@ -717,9 +737,41 @@ var ARM64 = &kernel.SyscallTable{
 		434: syscalls.Supported("pidfd_open", PIDFDOpen),
 		435: syscalls.PartiallySupported("clone3", Clone3, "Options CLONE_NEWTIME, CLONE_SYSVSEM and clone_args.set_tid are not supported.", nil),
 		436: syscalls.Supported("close_range", CloseRange),
+		437: syscalls.Supported("openat2", Openat2),
 		438: syscalls.Supported("pidfd_getfd", PIDFDGetFD),
 		439: syscalls.Supported("faccessat2", Faccessat2),
+		440: syscalls.ErrorWithEvent("process_madvise", linuxerr.ENOSYS, "", nil),
 		441: syscalls.Supported("epoll_pwait2", EpollPwait2),
+		442: syscalls.ErrorWithEvent("mount_setattr", linuxerr.ENOSYS, "", nil),
+		443: syscalls.ErrorWithEvent("quotactl_fd", linuxerr.ENOSYS, "", nil),
+		444: syscalls.PartiallySupported("landlock_create_ruleset", LandlockCreateRuleset, "Only ABI version 1 (filesystem access rights and LANDLOCK_RULE_PATH_BENEATH) is supported.", nil),
+		445: syscalls.PartiallySupported("landlock_add_rule", LandlockAddRule, "Only ABI version 1 (filesystem access rights and LANDLOCK_RULE_PATH_BENEATH) is supported.", nil),
+		446: syscalls.PartiallySupported("landlock_restrict_self", LandlockRestrictSelf, "Only ABI version 1 (filesystem access rights and LANDLOCK_RULE_PATH_BENEATH) is supported.", nil),
+		447: syscalls.ErrorWithEvent("memfd_secret", linuxerr.ENOSYS, "", nil),
+		448: syscalls.ErrorWithEvent("process_mrelease", linuxerr.ENOSYS, "", nil),
+		449: syscalls.ErrorWithEvent("futex_waitv", linuxerr.ENOSYS, "", nil),
+		450: syscalls.ErrorWithEvent("set_mempolicy_home_node", linuxerr.ENOSYS, "", nil),
+		451: syscalls.ErrorWithEvent("cachestat", linuxerr.ENOSYS, "", nil),
+		452: syscalls.ErrorWithEvent("fchmodat2", linuxerr.ENOSYS, "", nil),
+		453: syscalls.ErrorWithEvent("map_shadow_stack", linuxerr.ENOSYS, "", nil),
+		454: syscalls.ErrorWithEvent("futex_wake", linuxerr.ENOSYS, "", nil),
+		455: syscalls.ErrorWithEvent("futex_wait", linuxerr.ENOSYS, "", nil),
+		456: syscalls.ErrorWithEvent("futex_requeue", linuxerr.ENOSYS, "", nil),
+		457: syscalls.ErrorWithEvent("statmount", linuxerr.ENOSYS, "", nil),
+		458: syscalls.ErrorWithEvent("listmount", linuxerr.ENOSYS, "", nil),
+		459: syscalls.ErrorWithEvent("lsm_get_self_attr", linuxerr.ENOSYS, "", nil),
+		460: syscalls.ErrorWithEvent("lsm_set_self_attr", linuxerr.ENOSYS, "", nil),
+		461: syscalls.ErrorWithEvent("lsm_list_modules", linuxerr.ENOSYS, "", nil),
+		462: syscalls.ErrorWithEvent("mseal", linuxerr.ENOSYS, "", nil),
+		463: syscalls.ErrorWithEvent("setxattrat", linuxerr.ENOSYS, "", nil),
+		464: syscalls.ErrorWithEvent("getxattrat", linuxerr.ENOSYS, "", nil),
+		465: syscalls.ErrorWithEvent("listxattrat", linuxerr.ENOSYS, "", nil),
+		466: syscalls.ErrorWithEvent("removexattrat", linuxerr.ENOSYS, "", nil),
+		467: syscalls.ErrorWithEvent("open_tree_attr", linuxerr.ENOSYS, "", nil),
+		468: syscalls.ErrorWithEvent("file_getattr", linuxerr.ENOSYS, "", nil),
+		469: syscalls.ErrorWithEvent("file_setattr", linuxerr.ENOSYS, "", nil),
+		470: syscalls.ErrorWithEvent("listns", linuxerr.ENOSYS, "", nil),
+		471: syscalls.ErrorWithEvent("rseq_slice_yield", linuxerr.ENOSYS, "", nil),
 	},
 	Emulate: map[hostarch.Addr]uintptr{},
 	Missing: func(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, error) {

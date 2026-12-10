@@ -56,22 +56,24 @@ type genericFD interface {
 //   - Each control FD holds a ref on its Node for its entire lifetime.
 type ControlFD struct {
 	controlFDRefs
+	// These generated links use the associated node.controlFDsMu. Their
+	// generic accessors cannot express the enclosing ControlFD's node owner.
 	controlFDEntry
 
 	// node is the filesystem node this FD is immutably associated with.
 	node *Node
 
+	openFDsMu sync.RWMutex
+
 	// openFDs is a linked list of all FDs opened on this FD. As per reference
 	// model, all open FDs hold a ref on this FD.
-	openFDsMu sync.RWMutex
-	openFDs   openFDList
+	//
+	// +checklocks:openFDsMu
+	openFDs openFDList
 
 	// All the following fields are immutable.
 
-	// id is the unique FD identifier which identifies this FD on its connection.
-	id FDID
-
-	// conn is the backing connection owning this FD.
+	// conn is the connection associated with this FD.
 	conn *Connection
 
 	// ftype is the file type of the backing inode. ftype.FileType() == ftype.
@@ -87,6 +89,8 @@ var _ genericFD = (*ControlFD)(nil)
 // DecRef implements refs.RefCounter.DecRef. Note that the context
 // parameter should never be used. It exists solely to comply with the
 // refs.RefCounter interface.
+//
+// +checklocksexclude:fd.conn.server.renameMu
 func (fd *ControlFD) DecRef(context.Context) {
 	fd.controlFDRefs.DecRef(func() {
 		fd.conn.server.renameMu.RLock()
@@ -95,16 +99,21 @@ func (fd *ControlFD) DecRef(context.Context) {
 	})
 }
 
-// decRefLocked is the same as DecRef except the added precondition.
+// DecRefLocked drops a reference with the server's rename mutex already held
+// at least for reading, avoiding DecRef's acquisition of that mutex.
 //
-// Precondition: server's rename mutex must be at least read locked.
-func (fd *ControlFD) decRefLocked() {
+// +checklocksread:fd.conn.server.renameMu
+func (fd *ControlFD) DecRefLocked() {
 	fd.controlFDRefs.DecRef(func() {
-		fd.destroyLocked()
+		// The destructor runs synchronously with the required rename lock held;
+		// checklocks does not propagate that lock into the callback.
+		fd.destroyLocked() // +checklocksignore
 	})
 }
 
-// Precondition: server's rename mutex must be at least read locked.
+// destroyLocked releases fd's node and implementation under the rename mutex.
+//
+// +checklocksread:fd.conn.server.renameMu
 func (fd *ControlFD) destroyLocked() {
 	// Update node's control FD list.
 	fd.node.removeFD(fd)
@@ -116,25 +125,21 @@ func (fd *ControlFD) destroyLocked() {
 	fd.impl.Close()
 }
 
-// Init must be called before first use of fd. It inserts fd into the
-// filesystem tree.
+// Init inserts fd into the filesystem tree with one reference owned by the caller.
 //
-// Preconditions:
-//   - server's rename mutex must be at least read locked.
-//   - The caller must take a ref on node which is transferred to fd.
+// Precondition: The caller must take a ref on node which is transferred to fd.
+//
+// +checklocksread:c.server.renameMu
 func (fd *ControlFD) Init(c *Connection, node *Node, mode linux.FileMode, impl ControlFDImpl) {
 	fd.conn = c
 	fd.node = node
 	fd.impl = impl
 	fd.ftype = mode.FileType()
-	// Initialize fd with 1 ref which is transferred to c via c.insertFD().
 	fd.controlFDRefs.InitRefs()
-	// Make fd reachable/discoverable.
-	fd.id = c.insertFD(fd)
 	node.insertFD(fd)
 }
 
-// Conn returns the fd's owning connection.
+// Conn returns the connection associated with fd.
 func (fd *ControlFD) Conn() *Connection {
 	return fd.conn
 }
@@ -169,18 +174,20 @@ func (fd *ControlFD) Node() *Node {
 	return fd.node
 }
 
-// RemoveFromConn removes this control FD from its owning connection.
+// RemoveFromConn drops the caller's reference to an unpublished FD.
 //
-// Preconditions:
-//   - fd should not have been returned to the client. Otherwise the client can
-//     still refer to it.
-//   - server's rename mutex must at least be read locked.
+// Deprecated: Use DecRefLocked.
+//
+// +checklocksread:fd.conn.server.renameMu
 func (fd *ControlFD) RemoveFromConn() {
-	fd.conn.removeControlFDLocked(fd.id)
+	fd.DecRefLocked()
 }
 
 // safelyRead executes the given operation with the local path node locked.
-// This guarantees that fd's path will not change. fn may not any change paths.
+// This guarantees that fd's path will not change. fn must not change paths.
+//
+// +checklocksexclude:fd.conn.server.renameMu
+// +checklocksexclude:fd.node.opMu
 func (fd *ControlFD) safelyRead(fn func() error) error {
 	fd.conn.server.renameMu.RLock()
 	defer fd.conn.server.renameMu.RUnlock()
@@ -192,6 +199,9 @@ func (fd *ControlFD) safelyRead(fn func() error) error {
 // safelyWrite executes the given operation with the local path node locked in
 // a writable fashion. This guarantees that no other operation is executing on
 // this path node. fn may change paths inside fd.node.
+//
+// +checklocksexclude:fd.conn.server.renameMu
+// +checklocksexclude:fd.node.opMu
 func (fd *ControlFD) safelyWrite(fn func() error) error {
 	fd.conn.server.renameMu.RLock()
 	defer fd.conn.server.renameMu.RUnlock()
@@ -203,13 +213,21 @@ func (fd *ControlFD) safelyWrite(fn func() error) error {
 // safelyGlobal executes the given operation with the global path lock held.
 // This guarantees that no other operations is executing concurrently on this
 // server. fn may change any path.
+//
+// +checklocksexclude:fd.conn.server.renameMu
 func (fd *ControlFD) safelyGlobal(fn func() error) (err error) {
 	fd.conn.server.renameMu.Lock()
 	defer fd.conn.server.renameMu.Unlock()
 	return fn()
 }
 
-// forEachOpenFD executes fn on each FD opened on fd.
+// forEachOpenFD executes fn synchronously on each FD opened on fd while holding
+// fd.openFDsMu for reading. No reference is transferred to fn. It must not add
+// or remove open FDs, or drop an open FD's last reference; those operations
+// acquire the same mutex for writing. checklocks does not propagate the held
+// lock through fn.
+//
+// +checklocksexclude:fd.openFDsMu
 func (fd *ControlFD) forEachOpenFD(fn func(ofd *OpenFD)) {
 	fd.openFDsMu.RLock()
 	defer fd.openFDsMu.RUnlock()
@@ -227,6 +245,8 @@ func (fd *ControlFD) forEachOpenFD(fn func(ofd *OpenFD)) {
 //   - An OpenFD takes a reference on the control FD it was opened on.
 type OpenFD struct {
 	openFDRefs
+	// These generated links use controlFD.openFDsMu. Entry accessors have
+	// no back-reference to the enclosing OpenFD to name that owner lock.
 	openFDEntry
 
 	// All the following fields are immutable.
@@ -234,9 +254,6 @@ type OpenFD struct {
 	// controlFD is the ControlFD on which this FD was opened. OpenFD holds a ref
 	// on controlFD for its entire lifetime.
 	controlFD *ControlFD
-
-	// id is the unique FD identifier which identifies this FD on its connection.
-	id FDID
 
 	// Access mode for this FD.
 	readable bool
@@ -257,6 +274,9 @@ func (fd *OpenFD) ControlFD() ControlFDImpl {
 // DecRef implements refs.RefCounter.DecRef. Note that the context
 // parameter should never be used. It exists solely to comply with the
 // refs.RefCounter interface.
+//
+// +checklocksexclude:fd.controlFD.openFDsMu
+// +checklocksexclude:fd.controlFD.conn.server.renameMu
 func (fd *OpenFD) DecRef(context.Context) {
 	fd.openFDRefs.DecRef(func() {
 		fd.controlFD.openFDsMu.Lock()
@@ -267,12 +287,12 @@ func (fd *OpenFD) DecRef(context.Context) {
 	})
 }
 
-// Init must be called before first use of fd.
+// Init initializes fd with one reference owned by the caller.
+//
+// +checklocksexclude:cfd.openFDsMu
 func (fd *OpenFD) Init(cfd *ControlFD, flags uint32, impl OpenFDImpl) {
-	// Initialize fd with 1 ref which is transferred to c via c.insertFD().
 	fd.openFDRefs.InitRefs()
 	fd.controlFD = cfd
-	fd.id = cfd.conn.insertFD(fd)
 	accessMode := flags & unix.O_ACCMODE
 	fd.readable = accessMode == unix.O_RDONLY || accessMode == unix.O_RDWR
 	fd.writable = accessMode == unix.O_WRONLY || accessMode == unix.O_RDWR
@@ -296,9 +316,6 @@ type BoundSocketFD struct {
 	// holds a ref on controlFD for its entire lifetime.
 	controlFD *ControlFD
 
-	// id is the unique FD identifier which identifies this FD on its connection.
-	id FDID
-
 	// impl is the socket FD implementation which embeds this struct. It
 	// contains all the implementation specific details.
 	impl BoundSocketFDImpl
@@ -314,6 +331,8 @@ func (fd *BoundSocketFD) ControlFD() ControlFDImpl {
 // DecRef implements refs.RefCounter.DecRef. Note that the context
 // parameter should never be used. It exists solely to comply with the
 // refs.RefCounter interface.
+//
+// +checklocksexclude:fd.controlFD.conn.server.renameMu
 func (fd *BoundSocketFD) DecRef(context.Context) {
 	fd.boundSocketFDRefs.DecRef(func() {
 		fd.controlFD.DecRef(nil) // Drop the ref on the control FD.
@@ -321,12 +340,10 @@ func (fd *BoundSocketFD) DecRef(context.Context) {
 	})
 }
 
-// Init must be called before first use of fd.
+// Init initializes fd with one reference owned by the caller.
 func (fd *BoundSocketFD) Init(cfd *ControlFD, impl BoundSocketFDImpl) {
-	// Initialize fd with 1 ref which is transferred to c via c.insertFD().
 	fd.boundSocketFDRefs.InitRefs()
 	fd.controlFD = cfd
-	fd.id = cfd.conn.insertFD(fd)
 	fd.impl = impl
 	cfd.IncRef() // Holds a ref on cfd for its lifetime.
 }
@@ -349,10 +366,19 @@ func (fd *BoundSocketFD) Init(cfd *ControlFD, impl BoundSocketFDImpl) {
 //
 // global: The method is guaranteed to be exclusive of any read, write or
 // global operation.
+//
+// Read and write operations run synchronously with the associated ControlFD's
+// server.renameMu held for reading and node.opMu held for reading or writing,
+// respectively. Global operations hold server.renameMu for writing. These
+// guarantees also apply through the associated ControlFD of an OpenFD or
+// BoundSocketFD. checklocks does not transfer concrete method contracts
+// through interface dispatch. Per-method exceptions are described below.
 
 // ControlFDImpl contains implementation details for a ControlFD.
 // Implementations of ControlFDImpl should contain their associated ControlFD
-// by value as their first field.
+// by value as their first field. Filesystem operations that create LISAFS FDs
+// transfer one reference on each new FD to the caller. These FDs belong to
+// the same connection.
 //
 // The operations that perform path traversal or any modification to the
 // filesystem tree must synchronize those modifications with the server's
@@ -362,8 +388,7 @@ type ControlFDImpl interface {
 	FD() *ControlFD
 
 	// Close should clean up resources used by the control FD implementation.
-	// Close is called after all references on the FD have been dropped and its
-	// FDID has been released.
+	// Close is called when the last reference to the FD is dropped.
 	//
 	// On the server, Close has no concurrency guarantee.
 	Close()
@@ -491,6 +516,12 @@ type ControlFDImpl interface {
 	// On the server, ConnectWithCreds has a read concurrency guarantee.
 	ConnectWithCreds(sockType uint32, uid UID, gid GID) (int, error)
 
+	// ConnectWithGroups is ConnectWithCreds with the given supplementary groups
+	// applied as well.
+	//
+	// On the server, ConnectWithGroups has a read concurrency guarantee.
+	ConnectWithGroups(sockType uint32, uid UID, gid GID, groups []GID) (int, error)
+
 	// BindAt creates a host unix domain socket of type sockType, bound to
 	// the given namt of type sockType, bound to the given name. It returns
 	// a ControlFD that can be used for path operations on the socket, a
@@ -541,6 +572,8 @@ type ControlFDImpl interface {
 	// the attribute value size using getxattr(2) by passing size=0. Then request
 	// a buffer large enough using getValueBuf and write the value there.
 	//
+	// The server caps size at linux.XATTR_SIZE_MAX before calling GetXattr.
+	//
 	// On the server, GetXattr has a read concurrency guarantee.
 	GetXattr(name string, size uint32, getValueBuf func(uint32) []byte) (uint16, error)
 
@@ -556,6 +589,8 @@ type ControlFDImpl interface {
 	// return ERANGE to indicate that the buffer is too small, but they are also
 	// free to ignore the hint entirely (i.e. the value returned may be larger
 	// than size). All size checking is done independently at the syscall layer.
+	//
+	// The server caps size at linux.XATTR_LIST_MAX before calling ListXattr.
 	//
 	// On the server, ListXattr has a read concurrency guarantee.
 	ListXattr(size uint64) (StringArray, error)
@@ -578,8 +613,7 @@ type OpenFDImpl interface {
 	FD() *OpenFD
 
 	// Close should clean up resources used by the open FD implementation.
-	// Close is called after all references on the FD have been dropped and its
-	// FDID has been released.
+	// Close is called when the last reference to the FD is dropped.
 	//
 	// On the server, Close has no concurrency guarantee.
 	Close()
@@ -655,8 +689,7 @@ type BoundSocketFDImpl interface {
 	// Close should clean up resources used by the bound socket FD
 	// implementation.
 	//
-	// Close is called after all references on the FD have been dropped and its
-	// FDID has been released.
+	// Close is called when the last reference to the FD is dropped.
 	//
 	// On the server, Close has no concurrency guarantee.
 	Close()

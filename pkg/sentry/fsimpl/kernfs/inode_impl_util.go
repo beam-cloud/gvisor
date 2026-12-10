@@ -191,7 +191,7 @@ type InodeAttrs struct {
 
 // Init initializes this InodeAttrs.
 func (a *InodeAttrs) Init(ctx context.Context, creds *auth.Credentials, devMajor, devMinor uint32, ino uint64, mode linux.FileMode) {
-	a.InitWithIDs(ctx, creds.EffectiveKUID, creds.EffectiveKGID, devMajor, devMinor, ino, mode)
+	a.InitWithIDs(ctx, creds.FilesystemKUID, creds.FilesystemKGID, devMajor, devMinor, ino, mode)
 }
 
 // InitWithIDs initializes this InodeAttrs.
@@ -211,7 +211,7 @@ func (a *InodeAttrs) InitWithIDs(ctx context.Context, uid auth.KUID, gid auth.KG
 	a.uid.Store(uint32(uid))
 	a.gid.Store(uint32(gid))
 	a.nlink.Store(nlink)
-	a.blockSize.Store(hostarch.PageSize)
+	a.blockSize.Store(uint32(hostarch.PageSize))
 	now := ktime.NowFromContext(ctx).Nanoseconds()
 	a.atime.Store(now)
 	a.mtime.Store(now)
@@ -310,7 +310,7 @@ func (a *InodeAttrs) SetStat(ctx context.Context, fs *vfs.Filesystem, creds *aut
 	if opts.Stat.Mask&linux.STATX_SIZE != 0 && a.Mode().IsDir() {
 		return linuxerr.EISDIR
 	}
-	if err := vfs.CheckSetStat(ctx, creds, &opts, a.Mode(), auth.KUID(a.uid.Load()), auth.KGID(a.gid.Load())); err != nil {
+	if err := vfs.CheckSetStat(ctx, creds, &opts, a.Mode(), nil, auth.KUID(a.uid.Load()), auth.KGID(a.gid.Load())); err != nil {
 		return err
 	}
 
@@ -373,6 +373,7 @@ func (a *InodeAttrs) CheckPermissions(_ context.Context, creds *auth.Credentials
 		creds,
 		ats,
 		a.Mode(),
+		nil,
 		auth.KUID(a.uid.Load()),
 		auth.KGID(a.gid.Load()),
 	)
@@ -446,9 +447,12 @@ type OrderedChildren struct {
 	// methods that would modify the children return EPERM. Immutable.
 	writable bool
 
-	mu    sync.RWMutex `state:"nosave"`
+	mu sync.RWMutex `state:"nosave"`
+
+	// +checklocks:mu
 	order slotList
-	set   map[string]*slot
+	// +checklocks:mu
+	set map[string]*slot
 }
 
 // orderedChildren implements inodeWithOrderedChildren.orderedChildren.
@@ -459,7 +463,6 @@ func (o *OrderedChildren) orderedChildren() *OrderedChildren {
 // Init initializes an OrderedChildren.
 func (o *OrderedChildren) Init(opts OrderedChildrenOptions) {
 	o.writable = opts.Writable
-	o.set = make(map[string]*slot)
 }
 
 // Destroy clears the children stored in o. It should be called by structs
@@ -489,14 +492,29 @@ func (o *OrderedChildren) Destroy(ctx context.Context) {
 //
 // Postcondition: Caller's references on inodes are transferred to o.
 func (o *OrderedChildren) Populate(children map[string]Inode) uint32 {
+	if len(children) == 0 {
+		return 0
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.set == nil {
+		o.set = make(map[string]*slot, len(children))
+	}
 	var links uint32
 	for name, child := range children {
 		if child.Mode().IsDir() {
 			links++
 		}
-		if err := o.insert(name, child, true); err != nil {
+		if _, ok := o.set[name]; ok {
 			panic(fmt.Sprintf("Collision when attempting to insert child %q (%+v)", name, child))
 		}
+		s := &slot{
+			name:   name,
+			inode:  child,
+			static: true,
+		}
+		o.order.PushBack(s)
+		o.set[name] = s
 	}
 	return links
 }
@@ -564,6 +582,9 @@ func (o *OrderedChildren) Inserter(name string, makeChild func() Inode) (Inode, 
 		inode:  child,
 		static: false,
 	}
+	if o.set == nil {
+		o.set = make(map[string]*slot)
+	}
 	o.order.PushBack(s)
 	o.set[name] = s
 	return child, nil
@@ -585,12 +606,15 @@ func (o *OrderedChildren) insert(name string, child Inode, static bool) error {
 		inode:  child,
 		static: static,
 	}
+	if o.set == nil {
+		o.set = make(map[string]*slot)
+	}
 	o.order.PushBack(s)
 	o.set[name] = s
 	return nil
 }
 
-// Precondition: caller must hold o.mu for writing.
+// +checklocks:o.mu
 func (o *OrderedChildren) removeLocked(name string) {
 	if s, ok := o.set[name]; ok {
 		if s.static {
@@ -601,7 +625,25 @@ func (o *OrderedChildren) removeLocked(name string) {
 	}
 }
 
-// Precondition: caller must hold o.mu for reading or writing.
+// RemoveStatic removes a child entry (including static entries) from o and
+// drops the reference owned by o if the entry was static.
+func (o *OrderedChildren) RemoveStatic(ctx context.Context, name string) error {
+	o.mu.Lock()
+	s, ok := o.set[name]
+	if !ok {
+		o.mu.Unlock()
+		return linuxerr.ENOENT
+	}
+	delete(o.set, name)
+	o.order.Remove(s)
+	o.mu.Unlock()
+	if s.static {
+		s.inode.DecRef(ctx)
+	}
+	return nil
+}
+
+// +checklocksread:o.mu
 func (o *OrderedChildren) checkExistingLocked(name string, child Inode) error {
 	s, ok := o.set[name]
 	if !ok {
@@ -663,11 +705,17 @@ func (o *OrderedChildren) Rename(ctx context.Context, oldname, newname string, c
 	// calls to Rename in accordance with the interface declaration.
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if dst != o {
-		dst.mu.Lock()
-		defer dst.mu.Unlock()
+	if dst == o {
+		return o.renameLocked(oldname, newname, child, o)
 	}
+	dst.mu.Lock()
+	defer dst.mu.Unlock()
+	return o.renameLocked(oldname, newname, child, dst)
+}
 
+// +checklocks:o.mu
+// +checklocks:dst.mu
+func (o *OrderedChildren) renameLocked(oldname, newname string, child Inode, dst *OrderedChildren) error {
 	// Ensure target inode exists in src.
 	if err := o.checkExistingLocked(oldname, child); err != nil {
 		return err
@@ -686,6 +734,9 @@ func (o *OrderedChildren) Rename(ctx context.Context, oldname, newname string, c
 		name:  newname,
 		inode: child,
 	}
+	if dst.set == nil {
+		dst.set = make(map[string]*slot)
+	}
 	dst.order.PushBack(s)
 	dst.set[newname] = s
 
@@ -696,7 +747,7 @@ func (o *OrderedChildren) Rename(ctx context.Context, oldname, newname string, c
 // iterator is valid until the caller releases o.mu. Returns nil if the
 // requested index falls out of bounds.
 //
-// Preconditon: Caller must hold o.mu for reading.
+// +checklocksread:o.mu
 func (o *OrderedChildren) nthLocked(i int64) *slot {
 	for it := o.order.Front(); it != nil && i >= 0; it = it.Next() {
 		if i == 0 {
@@ -818,12 +869,18 @@ func (*InodeNoStatFS) StatFS(context.Context, *vfs.Filesystem) (linux.Statfs, er
 //
 // +stateify savable
 type InodeWatches struct {
-	watches vfs.Watches
+	watches  vfs.Watches
+	landlock vfs.LandlockFileSlot
 }
 
 // Watches implements Inode.Watches.
 func (i *InodeWatches) Watches() *vfs.Watches {
 	return &i.watches
+}
+
+// LandlockSlot implements Inode.LandlockSlot.
+func (i *InodeWatches) LandlockSlot() vfs.LandlockSlot {
+	return &i.landlock
 }
 
 // InodeAnonymous partially implements Inode.

@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -92,7 +93,7 @@ type tuple struct {
 //
 // +stateify savable
 type tupleID struct {
-	srcAddr tcpip.Address
+	srcAddr netip.Addr
 	// The source port of a packet in the original direction is overloaded with
 	// the ident of an Echo Request packet.
 	//
@@ -103,7 +104,7 @@ type tupleID struct {
 	//   IPv4: https://github.com/torvalds/linux/blob/c5c17547b778975b3d83a73c8d84e8fb5ecf3ba5/net/ipv4/ping.c#L810
 	//   IPv6: https://github.com/torvalds/linux/blob/c5c17547b778975b3d83a73c8d84e8fb5ecf3ba5/net/ipv6/ping.c#L133
 	srcPortOrEchoRequestIdent uint16
-	dstAddr                   tcpip.Address
+	dstAddr                   netip.Addr
 	// The opposite of srcPortOrEchoRequestIdent; the destination port of a packet
 	// in the reply direction is overloaded with the ident of an Echo Reply.
 	dstPortOrEchoReplyIdent uint16
@@ -129,10 +130,11 @@ const (
 	// manipNotPerformed indicates that NAT has not been performed.
 	manipNotPerformed manipType = iota
 
-	// manipPerformed indicates that NAT was performed.
+	// manipPerformed indicates that NAT was performed and changed the tuple.
 	manipPerformed
 
-	// manipPerformedNoop indicates that NAT was performed but it was a no-op.
+	// manipPerformedNoop indicates that NAT was performed but left the tuple
+	// unchanged.
 	manipPerformedNoop
 )
 
@@ -185,6 +187,10 @@ type conn struct {
 	//
 	// +checklocks:stateMu
 	lastUsed tcpip.MonotonicTime
+	// replySeen indicates whether a packet in the reply direction has been seen.
+	//
+	// +checklocks:stateMu
+	replySeen bool
 }
 
 // timedOut returns whether the connection timed out based on its state.
@@ -229,6 +235,9 @@ func (cn *conn) update(pkt *PacketBuffer, reply bool) {
 
 	// Mark the connection as having been used recently so it isn't reaped.
 	cn.lastUsed = cn.ct.clock.NowMonotonic()
+	if reply {
+		cn.replySeen = true
+	}
 
 	if pkt.TransportProtocolNumber != header.TCPProtocolNumber {
 		return
@@ -456,7 +465,13 @@ func getTupleID(pkt *PacketBuffer) (tupleID, getTupleIDDisposition) {
 		}
 
 		// TODO(https://gvisor.dev/issue/6789): Handle extension headers.
-		if tid, ok := getTupleIDForPacketInICMPError(pkt, v6NetAndTransHdr, header.IPv6ProtocolNumber, header.IPv6MinimumSize, header.IPv6(h).TransportProtocol()); ok {
+		if tid, ok := getTupleIDForPacketInICMPError(
+			pkt,
+			v6NetAndTransHdr,
+			header.IPv6ProtocolNumber,
+			header.IPv6MinimumSize,
+			tcpip.TransportProtocolNumber(header.IPv6(h).NextHeader()),
+		); ok {
 			// Do not create a new connection in response to an ICMP error.
 			return tid, getTupleIDOKAndDontAllowNewConn
 		}
@@ -589,8 +604,8 @@ func (ct *ConnTrack) connForTID(tid tupleID) *tuple {
 type ConnTrackInfo struct {
 	State      ConnTrackState
 	Direction  ConnTrackDirection
-	SrcAddr    tcpip.Address
-	DstAddr    tcpip.Address
+	SrcAddr    netip.Addr
+	DstAddr    netip.Addr
 	SrcPort    uint16
 	DstPort    uint16
 	NetProto   tcpip.NetworkProtocolNumber
@@ -609,28 +624,56 @@ type ConnTrackInfoOpts struct {
 	FillExpiration bool
 }
 
+// getTCPConnTrackState converts the TCB state to ConnTrackState.
+func (cn *conn) getTCPConnTrackState(useReplyDir bool) ConnTrackState {
+	state := ConnTrackStateInvalid
+	cn.stateMu.RLock()
+	tcbState := cn.tcb.State()
+	cn.stateMu.RUnlock()
+	switch tcbState {
+	case tcpconntrack.ResultConnecting:
+		state = ConnTrackStateNew
+
+	case tcpconntrack.ResultAlive, tcpconntrack.ResultReset,
+		tcpconntrack.ResultClosedByOriginator, tcpconntrack.ResultClosedByResponder:
+
+		if useReplyDir {
+			state = ConnTrackStateEstablishedReply
+		} else {
+			state = ConnTrackStateEstablished
+		}
+	case tcpconntrack.ResultDrop:
+		state = ConnTrackStateInvalid
+	}
+	return state
+}
+
+// getConnTrackState returns the connection tracking state for the connection.
+func (cn *conn) getConnTrackState(useReplyDir bool) ConnTrackState {
+	state := ConnTrackStateInvalid
+	// TCP connections have their own state machine in the TCB.
+	if cn.original.tupleID.transProto == header.TCPProtocolNumber {
+		return cn.getTCPConnTrackState(useReplyDir)
+	}
+	// For non-TCP connections, fill the info based on the reply.
+	cn.stateMu.RLock()
+	replySeen := cn.replySeen
+	cn.stateMu.RUnlock()
+	if useReplyDir {
+		state = ConnTrackStateEstablishedReply
+	} else if replySeen {
+		state = ConnTrackStateEstablished
+	} else {
+		state = ConnTrackStateNew
+	}
+	return state
+}
+
 // FillConnTrackInfo fills connection tracking information for the connection.
 func (cn *conn) FillConnTrackInfo(opts ConnTrackInfoOpts, info *ConnTrackInfo) bool {
 	state := ConnTrackStateInvalid
 	if opts.FillState {
-		cn.stateMu.RLock()
-		tcbState := cn.tcb.State()
-		cn.stateMu.RUnlock()
-		switch tcbState {
-		case tcpconntrack.ResultConnecting:
-			state = ConnTrackStateNew
-
-		case tcpconntrack.ResultAlive, tcpconntrack.ResultReset,
-			tcpconntrack.ResultClosedByOriginator, tcpconntrack.ResultClosedByResponder:
-
-			if opts.UseReplyDir {
-				state = ConnTrackStateEstablishedReply
-			} else {
-				state = ConnTrackStateEstablished
-			}
-		case tcpconntrack.ResultDrop:
-			state = ConnTrackStateInvalid
-		}
+		state = cn.getConnTrackState(opts.UseReplyDir)
 	}
 
 	dir := ConnTrackDirectionOriginal
@@ -889,28 +932,28 @@ func (ct *ConnTrack) reapTupleLocked(reapingTuple *tuple, bktID int, bkt *bucket
 	return true
 }
 
-func (ct *ConnTrack) originalDst(epID TransportEndpointID, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber) (tcpip.Address, uint16, tcpip.Error) {
+func (ct *ConnTrack) originalDst(epID TransportEndpointID, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber) (netip.Addr, uint16, tcpip.Error) {
 	// Lookup the connection. The reply's original destination
 	// describes the original address.
 	tid := tupleID{
-		srcAddr:                   epID.LocalAddress,
-		srcPortOrEchoRequestIdent: epID.LocalPort,
-		dstAddr:                   epID.RemoteAddress,
-		dstPortOrEchoReplyIdent:   epID.RemotePort,
+		srcAddr:                   epID.Local.Addr(),
+		srcPortOrEchoRequestIdent: epID.Local.Port(),
+		dstAddr:                   epID.Remote.Addr(),
+		dstPortOrEchoReplyIdent:   epID.Remote.Port(),
 		transProto:                transProto,
 		netProto:                  netProto,
 	}
 	t := ct.connForTID(tid)
 	if t == nil {
 		// Not a tracked connection.
-		return tcpip.Address{}, 0, &tcpip.ErrNotConnected{}
+		return netip.Addr{}, 0, &tcpip.ErrNoSuchFile{}
 	}
 
 	t.conn.mu.RLock()
 	defer t.conn.mu.RUnlock()
 	if t.conn.destinationManip == manipNotPerformed {
 		// Unmanipulated destination.
-		return tcpip.Address{}, 0, &tcpip.ErrInvalidOptionValue{}
+		return netip.Addr{}, 0, &tcpip.ErrInvalidOptionValue{}
 	}
 
 	id := t.conn.original.tupleID

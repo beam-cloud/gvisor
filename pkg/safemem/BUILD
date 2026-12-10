@@ -13,9 +13,9 @@ go_library(
         "safemem.go",
         "seq_unsafe.go",
     ],
+    importpath = "gvisor.dev/gvisor/pkg/safemem",
     visibility = ["//:sandbox"],
     deps = [
-        "//pkg/gohacks",
         "//pkg/safecopy",
         "//pkg/sync",
         "@org_golang_x_sys//unix:go_default_library",
@@ -29,5 +29,9 @@ go_test(
         "io_test.go",
         "seq_test.go",
     ],
-    library = ":safemem",
+    embed = [":safemem"],
+    deps = [
+        "//pkg/safecopy",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
 )

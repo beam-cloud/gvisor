@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 	"gvisor.dev/gvisor/test/packetimpact/testbench"
@@ -108,12 +109,14 @@ func TestPassiveCloseUnaccSeqAck(t *testing.T) {
 			conn.Connect(t)
 			acceptFD, _ := dut.Accept(t, listenFD)
 
-			// Send a FIN to DUT to intiate the passive close.
+			// Send a FIN to DUT to initiate the passive close.
 			conn.Send(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagAck | header.TCPFlagFin)})
 			gotTCP, err := conn.Expect(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagAck)}, time.Second)
 			if err != nil {
 				t.Fatalf("expected an ACK for our fin and DUT should enter CLOSE_WAIT: %s", err)
 			}
+			// Consume the queued FIN before probing closing-state handling.
+			dut.ExpectEOF(t, acceptFD, linux.TCP_CLOSE_WAIT)
 			windowSize := seqnum.Size(*gotTCP.WindowSize)
 
 			sampleData := []byte("Sample Data")
@@ -248,6 +251,9 @@ func TestSimultaneousCloseUnaccSeqAck(t *testing.T) {
 			if err != nil {
 				t.Errorf("expected an ACK to our FIN, but got none: %s", err)
 			}
+
+			// Consume the queued FIN before probing closing-state handling.
+			dut.ExpectEOF(t, acceptFD, linux.TCP_CLOSING)
 
 			sampleData := []byte("Sample Data")
 			samplePayload := &testbench.Payload{Bytes: sampleData}

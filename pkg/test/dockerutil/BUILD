@@ -1,3 +1,4 @@
+load("@bazel_lib//lib:copy_file.bzl", "copy_file")
 load("//tools:defs.bzl", "go_library", "go_test")
 
 package(
@@ -5,15 +6,12 @@ package(
     licenses = ["notice"],
 )
 
-# We copy the `run_sniffer` binary here because `go:embed` can only embed
-# from the current directory or subdirectories, not parents of it.
-genrule(
+# go:embed can only match files in this package or a subdirectory.
+copy_file(
     name = "run_sniffer_bin",
-    srcs = [
-        "//tools/ioctl_sniffer:run_sniffer",
-    ],
-    outs = ["run_sniffer_copy"],
-    cmd = "cat < $(SRCS) > $@",
+    src = "//tools/ioctl_sniffer:run_sniffer",
+    out = "run_sniffer_copy",
+    allow_symlink = True,
 )
 
 go_library(
@@ -24,7 +22,6 @@ go_library(
         "dockerutil.go",
         "exec.go",
         "gpu.go",
-        "network.go",
         "profile.go",
     ],
     embedsrcs = [
@@ -49,18 +46,24 @@ go_library(
 )
 
 go_test(
+    name = "exec_test",
+    size = "small",
+    srcs = ["exec_test.go"],
+    embed = [":dockerutil"],
+    deps = ["@com_github_docker_docker//client:go_default_library"],
+)
+
+go_test(
     name = "profile_test",
     size = "large",
     srcs = [
         "profile_test.go",
     ],
-    library = ":dockerutil",
+    embed = [":dockerutil"],
+    # Requires docker and runsc to be configured before test runs.
+    # Also requires the test to be run as root.
+    local = True,
     nogo = False,
-    tags = [
-        # Requires docker and runsc to be configured before test runs.
-        # Also requires the test to be run as root.
-        "local",
-        "manual",
-    ],
+    tags = ["manual"],
     visibility = ["//:sandbox"],
 )

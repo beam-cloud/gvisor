@@ -1,0 +1,57 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package gvisor.pgalloc;
+
+message FileRangeProto {
+  uint64 start = 1;
+  uint64 end = 2;
+}
+
+message UnfreeRangeProto {
+  uint64 start = 1;
+  uint64 end = 2;
+  uint64 refs = 3;
+}
+
+message MemAcctRangeProto {
+  uint64 start = 1;
+  uint64 end = 2;
+  uint32 kind = 3;
+  uint32 mem_cg_id = 4;
+  bool known_committed = 5;
+}
+
+message ChunkInfoProto {
+  bool huge = 1;
+}
+
+message MemoryFileMetadataProto {
+  // Metadata format version for filesystem checkpoints (pages_meta), set and
+  // validated in pkg/sentry/pgalloc/save_restore.go. Increment this version
+  // (while keeping restore support in importMetadataProto for versions from
+  // the past 12 months) whenever a change to this proto or the saved pages
+  // layout alters restore semantics or would cause an older runsc binary
+  // (which ignores unknown proto3 fields) to misinterpret a newer checkpoint.
+  uint64 version = 1;
+  repeated ChunkInfoProto chunks = 2;
+  repeated MemAcctRangeProto mem_acct = 3;
+  repeated UnfreeRangeProto unfree_small = 4;
+  repeated UnfreeRangeProto unfree_huge = 5;
+  repeated FileRangeProto unwaste_small = 6;
+  repeated FileRangeProto unwaste_huge = 7;
+  map<uint64, uint64> subreleased = 8;
+}

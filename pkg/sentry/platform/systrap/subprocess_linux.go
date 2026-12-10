@@ -18,17 +18,16 @@
 package systrap
 
 import (
+	"errors"
 	"fmt"
 
 	"golang.org/x/sys/unix"
-	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/bpf"
 	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/stubfilter"
 )
-
-const syscallEvent unix.Signal = 0x80
 
 // createStub creates a fresh stub processes.
 //
@@ -41,117 +40,26 @@ func createStub() (*thread, error) {
 	// transitively) will be killed as well. It's simply not possible to
 	// safely handle a single stub getting killed: the exact state of
 	// execution is unknown and not recoverable.
-	return attachedThread(unix.CLONE_FILES|uintptr(unix.SIGCHLD), seccomp.Trap)
+	t, err := attachedThread(unix.CLONE_FILES | uintptr(unix.SIGCHLD))
+	if err != nil {
+		return nil, err
+	}
+	// On ARM, disable pointer authentication. This will be inherited by future
+	// stub processes.
+	//
+	// TODO(gvisor.dev/issue/13542): Preserve PAC keys across checkpoint/restore.
+	if err := t.disablePointerAuth(); err != nil {
+		return nil, err
+	}
+	return t, nil
 }
 
 // attachedThread returns a new attached thread.
 //
 // Precondition: the runtime OS thread must be locked.
-func attachedThread(flags uintptr, defaultAction seccomp.Action) (*thread, error) {
-	// Create a BPF program that allows only the system calls needed by the
-	// stub and all its children. This is used to create child stubs
-	// (below), so we must include the ability to fork, but otherwise lock
-	// down available calls only to what is needed.
-	var rules []seccomp.RuleSet
-	if defaultAction != seccomp.Allow {
-		ruleSet := seccomp.RuleSet{
-			Rules: seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
-				unix.SYS_CLONE: seccomp.Or{
-					// Allow creation of new subprocesses (used by the master).
-					seccomp.PerArg{seccomp.EqualTo(unix.CLONE_FILES | unix.CLONE_PARENT | unix.SIGCHLD)},
-					seccomp.PerArg{seccomp.EqualTo(unix.CLONE_FILES | unix.SIGCHLD)},
-					// Allow creation of new sysmsg thread.
-					seccomp.PerArg{seccomp.EqualTo(
-						unix.CLONE_FILES |
-							unix.CLONE_FS |
-							unix.CLONE_VM |
-							unix.CLONE_PTRACE |
-							linux.SIGKILL)},
-				},
-
-				// For the initial process creation.
-				unix.SYS_WAIT4: seccomp.MatchAll{},
-				unix.SYS_EXIT:  seccomp.MatchAll{},
-
-				// For the stub prctl dance (all).
-				unix.SYS_PRCTL: seccomp.Or{
-					seccomp.PerArg{seccomp.EqualTo(unix.PR_SET_PDEATHSIG), seccomp.EqualTo(unix.SIGKILL)},
-					seccomp.PerArg{seccomp.EqualTo(linux.PR_SET_NO_NEW_PRIVS), seccomp.EqualTo(1)},
-					seccomp.PerArg{
-						seccomp.EqualTo(unix.PR_SET_SYSCALL_USER_DISPATCH),
-						seccomp.EqualTo(unix.PR_SYS_DISPATCH_ON),
-						seccomp.EqualTo(stubStart),
-						seccomp.EqualTo(stubROMapEnd - stubStart),
-					},
-				},
-				unix.SYS_GETPPID: seccomp.MatchAll{},
-
-				// For the stub to stop itself (all).
-				unix.SYS_GETPID: seccomp.MatchAll{},
-				unix.SYS_KILL: seccomp.PerArg{
-					seccomp.AnyValue{},
-					seccomp.EqualTo(unix.SIGSTOP),
-				},
-
-				// Injected to support the address space operations.
-				unix.SYS_MMAP:   seccomp.MatchAll{},
-				unix.SYS_MUNMAP: seccomp.MatchAll{},
-
-				// For sysmsg threads. Look at sysmsg/sighandler.c for more details.
-				unix.SYS_RT_SIGRETURN: seccomp.MatchAll{},
-				unix.SYS_SCHED_YIELD:  seccomp.MatchAll{},
-				unix.SYS_FUTEX: seccomp.Or{
-					seccomp.PerArg{
-						seccomp.AnyValue{},
-						seccomp.EqualTo(linux.FUTEX_WAIT),
-						seccomp.AnyValue{},
-						seccomp.AnyValue{},
-					},
-					seccomp.PerArg{
-						seccomp.AnyValue{},
-						seccomp.EqualTo(linux.FUTEX_WAKE),
-						seccomp.AnyValue{},
-						seccomp.AnyValue{},
-					},
-				},
-				unix.SYS_SIGALTSTACK: seccomp.MatchAll{},
-				unix.SYS_TKILL: seccomp.PerArg{
-					seccomp.AnyValue{},
-					seccomp.EqualTo(unix.SIGSTOP),
-				},
-				unix.SYS_GETTID:     seccomp.MatchAll{},
-				unix.SYS_EXIT_GROUP: seccomp.MatchAll{},
-				seccomp.SYS_SECCOMP: seccomp.Or{
-					seccomp.PerArg{
-						seccomp.EqualTo(linux.SECCOMP_SET_MODE_FILTER),
-						seccomp.EqualTo(0),
-						seccomp.AnyValue{},
-					},
-					seccomp.PerArg{
-						seccomp.EqualTo(linux.SECCOMP_SET_MODE_FILTER),
-						seccomp.EqualTo(linux.SECCOMP_FILTER_FLAG_NEW_LISTENER),
-						seccomp.AnyValue{},
-					},
-				},
-			}),
-			Action: seccomp.Allow,
-		}
-		rules = append(rules, ruleSet)
-		rules = appendArchSeccompRules(rules)
-	}
-	program := &seccomp.Program{
-		RuleSets: rules,
-		Options: seccomp.ProgramOptions{
-			DefaultAction: defaultAction,
-			BadArchAction: defaultAction,
-		},
-	}
-	instrs, _, err := program.Build()
-	if err != nil {
-		return nil, err
-	}
-
-	return forkStub(flags, instrs)
+func attachedThread(flags uintptr) (*thread, error) {
+	vars := stubfilter.StubProcessVars(stubLayout())
+	return forkStub(flags, renderStubFilter(stubfilter.StubProcessName, vars))
 }
 
 // In the child, this function must not acquire any locks, because they might
@@ -192,7 +100,9 @@ func forkStub(flags uintptr, instrs []bpf.Instruction) (*thread, error) {
 			tgid: int32(pid),
 			tid:  int32(pid),
 		}
-		if sig := t.wait(stopped); sig != unix.SIGSTOP {
+		if sig, err := t.wait(stopped); err != nil {
+			return nil, fmt.Errorf("wait failed: %w", err)
+		} else if sig != unix.SIGSTOP {
 			return nil, fmt.Errorf("wait failed: expected SIGSTOP, got %v", sig)
 		}
 		if err := t.attach(); err != nil {
@@ -231,23 +141,55 @@ func forkStub(flags uintptr, instrs []bpf.Instruction) (*thread, error) {
 		hostsyscall.RawSyscall(unix.SYS_EXIT, uintptr(errno), 0, 0)
 	}
 
-	// Set an aggressive BPF filter for the stub and all it's children. See
-	// the description of the BPF program built above.
-	if errno := seccomp.SetFilterInChild(instrs); errno != 0 {
+	// Enable CPUID faulting and drop caps before applying seccomp filters.
+	enableCpuidFault()
+	if errno := dropAllCapsInChild(); errno != 0 {
 		hostsyscall.RawSyscall(unix.SYS_EXIT, uintptr(errno), 0, 0)
 	}
 
-	// Enable cpuid-faulting.
-	enableCpuidFault()
+	// Set an aggressive BPF filter for the stub and all its children. See
+	// stubfilter.StubProcess.
+	if errno := seccomp.SetFilterInChild(instrs); errno != 0 {
+		hostsyscall.RawSyscall(unix.SYS_EXIT, uintptr(errno), 0, 0)
+	}
 
 	// Call the stub; should not return.
 	stubCall(stubInitProcess, ppid)
 	panic("unreachable")
 }
 
+// detachForked waits for the first stop of a process that a traced thread
+// created, and detaches from the process without a signal.
+// If the first stop is not for `SIGSTOP`, the process is killed.
+func detachForked(pid uintptr) error {
+	child := &thread{
+		tgid: int32(pid),
+		tid:  int32(pid),
+	}
+	// With `PTRACE_O_TRACEFORK`, the tracer of a thread is also the tracer
+	// of processes that the thread creates, and such processes start with a
+	// pending `SIGSTOP`.
+	if sig, err := child.wait(stopped); err != nil {
+		return fmt.Errorf("cannot wait for the first stop of the new process: %w", err)
+	} else if sig != unix.SIGSTOP {
+		child.destroy()
+		return fmt.Errorf("first stop of the new process: expected SIGSTOP, got %v", sig)
+	}
+	if errno := hostsyscall.RawSyscallErrno(unix.SYS_PTRACE, unix.PTRACE_DETACH, uintptr(child.tid), 0); errno != 0 {
+		return fmt.Errorf("cannot detach from the new process: %w", errno)
+	}
+	return nil
+}
+
+// errNoForkEvent is returned when the kernel reports no new process for the
+// clone of a stub process.
+var errNoForkEvent = errors.New("the kernel reported no new process")
+
 // createStub creates a stub processes as a child of an existing subprocesses.
 //
 // Precondition: the runtime OS thread must be locked.
+//
+// Postcondition: the returned thread is in group-stop and has no tracer.
 func (t *thread) createStub() (*thread, error) {
 	// There's no need to lock the runtime thread here, as this can only be
 	// called from a context that is already locked.
@@ -259,40 +201,29 @@ func (t *thread) createStub() (*thread, error) {
 	// Call fork in a subprocess.
 	//
 	// The new child must set up PDEATHSIG to ensure it dies if this
-	// process dies. Since this process could die at any time, this cannot
-	// be done via instrumentation from here.
-	//
-	// Instead, we create the child untraced, which will do the PDEATHSIG
-	// setup and then SIGSTOP itself for our attach below.
+	// process dies. The child does this itself: it runs untraced after
+	// the detach in t.syscall, does the PDEATHSIG setup and then stops
+	// itself with SIGSTOP.
 	//
 	// See above re: SIGKILL.
-	pid, err := t.syscallIgnoreInterrupt(
-		&regs,
-		unix.SYS_CLONE,
-		arch.SyscallArgument{Value: uintptr(unix.CLONE_FILES | unix.CLONE_PARENT | uintptr(unix.SIGCHLD))},
-		arch.SyscallArgument{Value: 0},
-		arch.SyscallArgument{Value: 0},
-		arch.SyscallArgument{Value: 0},
-		arch.SyscallArgument{Value: 0},
-		arch.SyscallArgument{Value: 0})
+	cloneRegs := createSyscallRegs(&regs, unix.SYS_CLONE,
+		arch.SyscallArgument{Value: uintptr(unix.CLONE_FILES | unix.CLONE_PARENT | uintptr(unix.SIGCHLD))})
+	_, childPID, err := t.syscall(&cloneRegs)
 	if err != nil {
-		return nil, fmt.Errorf("creating stub process: %v", err)
+		return nil, fmt.Errorf("creating stub process: %w", err)
 	}
-
-	// Wait for child to enter group-stop, so we don't stop its
-	// bootstrapping work with t.attach below.
-	//
-	// We unfortunately don't have a handy part of memory to write the wait
-	// status. If the wait succeeds, we'll assume that it was the SIGSTOP.
-	// If the child actually exited, the attach below will fail.
-	_, err = unix.Wait4(int(pid), nil, unix.WALL|unix.WUNTRACED, nil)
-	if err != nil {
-		return nil, fmt.Errorf("waiting on stub process: %v", err)
+	if childPID == 0 {
+		return nil, fmt.Errorf("creating stub process: %w", errNoForkEvent)
 	}
-
 	childT := &thread{
-		tgid: int32(pid),
-		tid:  int32(pid),
+		tgid: int32(childPID),
+		tid:  int32(childPID),
+	}
+
+	// Wait for the child to enter group-stop, so that attaching later
+	// doesn't stop its bootstrapping.
+	if _, err := childT.wait(stopped); err != nil {
+		return nil, fmt.Errorf("cannot wait for the group-stop of the new stub process: %w", err)
 	}
 
 	return childT, nil

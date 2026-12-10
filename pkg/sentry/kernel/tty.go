@@ -16,6 +16,7 @@ package kernel
 
 import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/log"
@@ -28,6 +29,12 @@ import (
 type TTYOperations interface {
 	// OpenTTY opens the tty.
 	OpenTTY(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error)
+
+	// IncRef increments the reference count.
+	IncRef()
+
+	// DecRef decrements the reference count taken by IncRef.
+	DecRef(ctx context.Context)
 }
 
 // TTY defines the relationship between a thread group and its controlling
@@ -41,9 +48,13 @@ type TTY struct {
 	// index is the terminal index. It is immutable.
 	index uint32
 
+	// devID is the device number of the terminal, as encoded by
+	// linux.MakeDeviceID. It is 0 if the terminal has no device number.
+	devID atomicbitops.Uint32
+
 	mu sync.Mutex `state:"nosave"`
 
-	// tg is protected by mu.
+	// +checklocks:mu
 	tg *ThreadGroup
 }
 
@@ -60,7 +71,20 @@ func (tty *TTY) Index() uint32 {
 	return tty.index
 }
 
+// DeviceID returns the device number of the tty, as encoded by
+// linux.MakeDeviceID. It returns 0 if the tty has no device number.
+func (tty *TTY) DeviceID() uint32 {
+	return tty.devID.Load()
+}
+
+// SetDeviceID sets the device number of the tty.
+func (tty *TTY) SetDeviceID(major uint16, minor uint32) {
+	tty.devID.Store(linux.MakeDeviceID(major, minor))
+}
+
 // ThreadGroup returns the ThreadGroup this TTY is associated with.
+//
+// +checklocksexclude:tty.mu
 func (tty *TTY) ThreadGroup() *ThreadGroup {
 	tty.mu.Lock()
 	defer tty.mu.Unlock()
@@ -69,6 +93,8 @@ func (tty *TTY) ThreadGroup() *ThreadGroup {
 
 // SignalForegroundProcessGroup sends the signal to the foreground process
 // group of the TTY.
+//
+// +checklocksexclude:tty.mu
 func (tty *TTY) SignalForegroundProcessGroup(info *linux.SignalInfo) {
 	tty.mu.Lock()
 	defer tty.mu.Unlock()
@@ -100,6 +126,8 @@ func (tty *TTY) SignalForegroundProcessGroup(info *linux.SignalInfo) {
 // change the state of the TTY.
 //
 // This corresponds to Linux drivers/tty/tty_io.c:tty_check_change().
+//
+// +checklocksexclude:tty.mu
 func (tty *TTY) CheckChange(ctx context.Context, sig linux.Signal) error {
 	task := TaskFromContext(ctx)
 	if task == nil {
@@ -163,6 +191,8 @@ func (tty *TTY) CheckChange(ctx context.Context, sig linux.Signal) error {
 // the foreground process group. This is called on the replica (slave) TTY
 // when the PTY master is closed, corresponding to Linux's pty_close()
 // calling tty_vhangup(tty->link).
+//
+// +checklocksexclude:tty.mu
 func (tty *TTY) Hangup(ctx context.Context) {
 	tty.mu.Lock()
 	tg := tty.tg
@@ -175,5 +205,5 @@ func (tty *TTY) Hangup(ctx context.Context) {
 
 	// Reuse the existing ReleaseControllingTTY logic which handles
 	// sending SIGHUP/SIGCONT and clearing the controlling terminal.
-	_ = tg.ReleaseControllingTTY(tty)
+	_ = tg.ReleaseControllingTTY(ctx, tty)
 }

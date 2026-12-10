@@ -17,6 +17,7 @@ package netfilter
 import (
 	"encoding/binary"
 	"fmt"
+	"net/netip"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/bits"
@@ -77,6 +78,14 @@ func init() {
 		NetworkProtocol: header.IPv4ProtocolNumber,
 	})
 	registerTargetMaker(&snatTargetMakerR2{
+		NetworkProtocol: header.IPv6ProtocolNumber,
+	})
+
+	// MASQUERADE targets (source NAT to the outgoing interface's address).
+	registerTargetMaker(&masqueradeTargetMaker{
+		NetworkProtocol: header.IPv4ProtocolNumber,
+	})
+	registerTargetMaker(&masqueradeTargetMaker{
 		NetworkProtocol: header.IPv6ProtocolNumber,
 	})
 
@@ -181,7 +190,7 @@ type redirectTarget struct {
 
 	// addr must be (un)marshalled when reading and writing the target to
 	// userspace, but does not affect behavior.
-	addr tcpip.Address
+	addr netip.Addr
 }
 
 func (rt *redirectTarget) id() targetID {
@@ -385,7 +394,7 @@ func (*redirectTargetMaker) unmarshal(buf []byte, filter stack.IPHeaderFilter) (
 		return nil, syserr.ErrInvalidArgument
 	}
 
-	target.addr = tcpip.AddrFrom4(nfRange.RangeIPV4.MinIP)
+	target.addr = netip.AddrFrom4(nfRange.RangeIPV4.MinIP)
 	target.Port = ntohs(nfRange.RangeIPV4.MinPort)
 
 	return &target, nil
@@ -458,7 +467,7 @@ func (*nfNATTargetMaker) unmarshal(buf []byte, filter stack.IPHeaderFilter) (tar
 			NetworkProtocol: filter.NetworkProtocol(),
 			Port:            ntohs(natRange.MinProto),
 		},
-		addr: tcpip.AddrFrom16(natRange.MinAddr),
+		addr: netip.AddrFrom16(natRange.MinAddr),
 	}
 
 	return &target, nil
@@ -491,7 +500,7 @@ func translateToStandardTarget(val int32, netProto tcpip.NetworkProtocolNumber) 
 
 // parseTarget parses a target from optVal. optVal should contain only the
 // target.
-func parseTarget(filter stack.IPHeaderFilter, optVal []byte, ipv6 bool) (stack.Target, *syserr.Error) {
+func parseTarget(filter stack.IPHeaderFilter, optVal []byte, ipv6 bool, tableName string) (stack.Target, *syserr.Error) {
 	nflog("set entries: parsing target of size %d", len(optVal))
 	if len(optVal) < linux.SizeOfXTEntryTarget {
 		nflog("optVal has insufficient size for entry target %d", len(optVal))
@@ -502,7 +511,22 @@ func parseTarget(filter stack.IPHeaderFilter, optVal []byte, ipv6 bool) (stack.T
 	// XTEntryTarget again but with some added fields.
 	target.UnmarshalUnsafe(optVal)
 
+	name := target.Name.String()
+	if want := targetTable(name); want != "" && want != tableName {
+		nflog("target %q is only valid in the %s table, not %s", name, want, tableName)
+		return nil, syserr.ErrInvalidArgument
+	}
+
 	return unmarshalTarget(target, filter, optVal)
+}
+
+func targetName(optVal []byte) string {
+	if len(optVal) < linux.SizeOfXTEntryTarget {
+		return ""
+	}
+	var target linux.XTEntryTarget
+	target.UnmarshalUnsafe(optVal)
+	return target.Name.String()
 }
 
 // JumpTarget implements stack.Target.

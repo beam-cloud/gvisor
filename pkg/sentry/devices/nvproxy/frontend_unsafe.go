@@ -20,7 +20,9 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
+	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 )
@@ -36,11 +38,20 @@ func frontendIoctlInvoke[Params any, PtrParams hasStatusPtr[Params]](fi *fronten
 }
 
 func frontendIoctlInvokeNoStatus[Params any](fi *frontendIoctlState, ioctlParams *Params) (uintptr, error) {
-	n, _, errno := unix.RawSyscall(unix.SYS_IOCTL, uintptr(fi.fd.hostFD), frontendIoctlCmd(fi.nr, fi.ioctlParamsSize), uintptr(unsafe.Pointer(ioctlParams)))
+	n, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fi.fd.hostFD), frontendIoctlCmd(fi.nr, fi.ioctlParamsSize), uintptr(unsafe.Pointer(ioctlParams)))
 	if errno != 0 {
 		return n, errno
 	}
 	return n, nil
+}
+
+func rmGetEventDataInvoke(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS41_PARAMETERS, event *nvgpu.NvUnixEvent) (uintptr, error) {
+	defer runtime.KeepAlive(event) // since we convert to non-pointer-typed P64
+	origEvent := ioctlParams.PEvent
+	ioctlParams.PEvent = p64FromPtr(unsafe.Pointer(event))
+	n, err := frontendIoctlInvoke(fi, ioctlParams)
+	ioctlParams.PEvent = origEvent
+	return n, err
 }
 
 func rmControlInvoke[Params any](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS, ctrlParams *Params) (uintptr, error) {
@@ -77,6 +88,28 @@ func ctrlClientSystemGetBuildVersionInvoke(fi *frontendIoctlState, ioctlParams *
 	}
 	if _, err := ctrlParams.CopyOut(fi.t, addrFromP64(ioctlParams.Params)); err != nil {
 		return n, err
+	}
+	return n, nil
+}
+
+func ctrlNvencSwSessionUpdateInfoInvoke(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS, ctrlParams *nvgpu.NVA0BC_CTRL_NVENC_SW_SESSION_UPDATE_INFO_PARAMS, timestampBuffer []byte) (uintptr, error) {
+	defer runtime.KeepAlive(timestampBuffer)
+	origTimestampBuffer := ctrlParams.TimestampBuffer
+	if len(timestampBuffer) != 0 {
+		if _, err := fi.t.CopyInBytes(addrFromP64(origTimestampBuffer), timestampBuffer); err != nil {
+			return 0, err
+		}
+	}
+	ctrlParams.TimestampBuffer = p64FromPtr(unsafe.Pointer(unsafe.SliceData(timestampBuffer)))
+	n, err := rmControlInvoke(fi, ioctlParams, ctrlParams)
+	ctrlParams.TimestampBuffer = origTimestampBuffer
+	if err != nil {
+		return n, err
+	}
+	if len(timestampBuffer) != 0 {
+		if _, err := fi.t.CopyOutBytes(addrFromP64(origTimestampBuffer), timestampBuffer); err != nil {
+			return n, err
+		}
 	}
 	return n, nil
 }
@@ -188,6 +221,140 @@ func ctrlGpuExecRegOps(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMET
 	return n, nil
 }
 
+// debugMemoryMaxLength bounds the size of the sentry buffer allocated to proxy
+// a single NV83DE_CTRL_CMD_DEBUG_{READ,WRITE}_MEMORY request, preventing a
+// malicious application from forcing an arbitrarily large (up to ^uint32(0)
+// bytes) sentry allocation. The driver itself does not impose a limit below
+// the size of the memory object being accessed (it passes
+// RMAPI_PARAM_COPY_FLAGS_DISABLE_MAX_SIZE_CHECK for this control). In
+// practice, CUDA GPU coredump generation is expected to stay comfortably
+// within 1 GiB.
+const debugMemoryMaxLength = 1 << 30 // 1 GiB
+
+// ctrlDebugReadMemory implements NV83DE_CTRL_CMD_DEBUG_READ_MEMORY, whose
+// parameters contain an embedded pointer (Buffer) that the driver fills with
+// Length bytes read from the debugged context. Compare
+// src/nvidia/src/kernel/rmapi/embedded_param_copy.c:embeddedParamCopyIn();
+// note that the driver passes RMAPI_PARAM_COPY_FLAGS_DISABLE_MAX_SIZE_CHECK
+// for this control, so Buffer's size is not limited by
+// RMAPI_PARAM_COPY_MAX_PARAMS_SIZE; we bound it by debugMemoryMaxLength
+// instead.
+func ctrlDebugReadMemory(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS) (uintptr, error) {
+	var ctrlParams nvgpu.NV83DE_CTRL_DEBUG_READ_MEMORY_PARAMS
+	if ctrlParams.SizeBytes() != int(ioctlParams.ParamsSize) {
+		return 0, linuxerr.EINVAL
+	}
+	if _, err := ctrlParams.CopyIn(fi.t, addrFromP64(ioctlParams.Params)); err != nil {
+		return 0, err
+	}
+	if ctrlParams.Length > debugMemoryMaxLength {
+		// NV_ERR_INVALID_ARGUMENT is consistent with the status returned by
+		// src/nvidia/src/kernel/rmapi/param_copy.c:rmapiParamsAcquire() when
+		// RMAPI_PARAM_COPY_MAX_PARAMS_SIZE is exceeded, for controls where
+		// that check is enabled.
+		fi.ctx.Warningf("nvproxy: NV83DE_CTRL_CMD_DEBUG_READ_MEMORY length %d exceeds limit %d", ctrlParams.Length, uint32(debugMemoryMaxLength))
+		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_ARGUMENT)
+	}
+	var buffer []byte
+	if ctrlParams.Buffer != 0 && ctrlParams.Length != 0 {
+		buffer = make([]byte, ctrlParams.Length)
+	}
+
+	origBuffer := ctrlParams.Buffer
+	ctrlParams.Buffer = 0
+	if len(buffer) != 0 {
+		ctrlParams.Buffer = p64FromPtr(unsafe.Pointer(&buffer[0]))
+	}
+	n, err := rmControlInvoke(fi, ioctlParams, &ctrlParams)
+	ctrlParams.Buffer = origBuffer
+	if err != nil {
+		return n, err
+	}
+	// The driver copies the buffer out unconditionally (even if the control
+	// returned a non-OK status); see
+	// src/nvidia/src/kernel/rmapi/embedded_param_copy.c:embeddedParamCopyOut().
+	if len(buffer) != 0 {
+		if _, err := fi.t.CopyOutBytes(addrFromP64(origBuffer), buffer); err != nil {
+			return n, err
+		}
+	}
+	if _, err := ctrlParams.CopyOut(fi.t, addrFromP64(ioctlParams.Params)); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// ctrlDebugWriteMemory implements NV83DE_CTRL_CMD_DEBUG_WRITE_MEMORY, whose
+// parameters contain an embedded pointer (Buffer) to Length bytes that the
+// driver writes into the debugged context. Compare
+// src/nvidia/src/kernel/rmapi/embedded_param_copy.c:embeddedParamCopyIn(); the
+// driver copies Buffer in and skips copying it out. The driver disables its
+// normal maximum-size check for this control, so use debugMemoryMaxLength.
+func ctrlDebugWriteMemory(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS) (uintptr, error) {
+	var ctrlParams nvgpu.NV83DE_CTRL_DEBUG_WRITE_MEMORY_PARAMS
+	if ctrlParams.SizeBytes() != int(ioctlParams.ParamsSize) {
+		return 0, linuxerr.EINVAL
+	}
+	if _, err := ctrlParams.CopyIn(fi.t, addrFromP64(ioctlParams.Params)); err != nil {
+		return 0, err
+	}
+	if ctrlParams.Length > debugMemoryMaxLength {
+		fi.ctx.Warningf("nvproxy: NV83DE_CTRL_CMD_DEBUG_WRITE_MEMORY length %d exceeds limit %d", ctrlParams.Length, uint32(debugMemoryMaxLength))
+		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_ARGUMENT)
+	}
+	var buffer []byte
+	if ctrlParams.Buffer != 0 && ctrlParams.Length != 0 {
+		buffer = make([]byte, ctrlParams.Length)
+		if _, err := fi.t.CopyInBytes(addrFromP64(ctrlParams.Buffer), buffer); err != nil {
+			return 0, err
+		}
+	}
+
+	client, unlock := fi.fd.dev.nvp.getClientWithLock(fi.ctx, ioctlParams.HClient)
+	if client == nil {
+		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+	}
+	defer unlock()
+	memory := client.getObject(fi.ctx, nvgpu.Handle{Val: ctrlParams.HMemory})
+	if memory == nil {
+		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_OBJECT_HANDLE)
+	}
+	// The driver's kernel mapping can bypass the pin's write permissions.
+	// OS descriptor duplicates retain their class but do not own the pin, so
+	// only the original osDescMem can permit writes to application memory.
+	writable := false
+	if mem, ok := memory.impl.(*osDescMem); ok {
+		writable = mem.pinnedWritable
+	} else {
+		switch memory.class {
+		case nvgpu.NV01_MEMORY_SYSTEM,
+			nvgpu.NV01_MEMORY_LOCAL_USER,
+			nvgpu.NV01_MEMORY_DEVICELESS,
+			nvgpu.NV_MEMORY_EXTENDED_USER:
+			writable = true
+		}
+	}
+	if !writable {
+		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INSUFFICIENT_PERMISSIONS)
+	}
+
+	origBuffer := ctrlParams.Buffer
+	ctrlParams.Buffer = 0
+	if len(buffer) != 0 {
+		ctrlParams.Buffer = p64FromPtr(unsafe.Pointer(&buffer[0]))
+	}
+	n, err := rmControlInvoke(fi, ioctlParams, &ctrlParams)
+	runtime.KeepAlive(buffer) // since ctrlParams.Buffer is non-pointer-typed P64
+	ctrlParams.Buffer = origBuffer
+	if err != nil {
+		return n, err
+	}
+	if _, err := ctrlParams.CopyOut(fi.t, addrFromP64(ioctlParams.Params)); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
 func ctrlDevGRGetCapsInvoke(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS, ctrlParams *nvgpu.NV0080_CTRL_GET_CAPS_PARAMS, capsTbl []byte) (uintptr, error) {
 	origCapsTbl := ctrlParams.CapsTbl
 	ctrlParams.CapsTbl = p64FromPtr(unsafe.Pointer(&capsTbl[0]))
@@ -264,7 +431,7 @@ func ctrlClientSystemGetP2PCapsInitializeArray(origArr nvgpu.P64, gpuCount uint3
 	// portSafeMulU32(). See
 	// src/nvidia/src/kernel/rmapi/embedded_param_copy.c::embeddedParamCopyIn().
 	numEntries := uint64(gpuCount) * uint64(gpuCount)
-	if numEntries == 0 || numEntries*4 > nvgpu.RMAPI_PARAM_COPY_MAX_PARAMS_SIZE {
+	if numEntries == 0 || numEntries > nvgpu.RMAPI_PARAM_COPY_MAX_PARAMS_SIZE/4 {
 		return 0, nil, false
 	}
 
@@ -366,7 +533,9 @@ func rmAllocInvoke[Params any](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64
 	if !ioctlParams.HClass.IsRootClient() {
 		client, unlock = fi.fd.dev.nvp.getClientWithLock(fi.ctx, ioctlParams.HRoot)
 		if client == nil {
-			return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+			ioctlParams.PAllocParms = origPAllocParms
+			ioctlParams.PRightsRequested = origPRightsRequested
+			return 0, rmAllocFailWithStatus(fi, ioctlParams, isNVOS64, nvgpu.NV_ERR_INVALID_CLIENT)
 		}
 	}
 	// Invoke the driver ioctl and restore application pointers. We always pass
@@ -435,6 +604,7 @@ func rmVidHeapControlAllocSize(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS32
 
 	client, unlock := fi.fd.dev.nvp.getClientWithLock(fi.ctx, ioctlParams.HRoot)
 	if client == nil {
+		allocSizeParams.Address = origAddress
 		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
 	}
 	n, err := frontendIoctlInvoke(fi, ioctlParams)
@@ -464,6 +634,54 @@ func rmVidHeapControlAllocSize(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS32
 			return n, err
 		}
 	}
+	if _, err := ioctlParams.CopyOut(fi.t, fi.ioctlParamsAddr); err != nil {
+		return n, err
+	}
+
+	return n, nil
+}
+
+func rmVidHeapControlAllocOSDescriptor(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS32_PARAMETERS) (uintptr, error) {
+	allocOSDescParams := (*nvgpu.NVOS32AllocOsDesc)(unsafe.Pointer(&ioctlParams.Data))
+	// Compare src/nvidia/arch/nvalloc/unix/src/escape.c:RmCreateOsDescriptor().
+	at := hostarch.Read
+	if (allocOSDescParams.Attr2>>nvgpu.NVOS32_ATTR2_PROTECTION_USER_SHIFT)&nvgpu.NVOS32_ATTR2_PROTECTION_USER_MASK == nvgpu.NVOS32_ATTR2_PROTECTION_USER_READ_WRITE {
+		at.Write = true
+	}
+	obj, m, status, err := pinOSDescriptor(fi, allocOSDescParams.Descriptor, allocOSDescParams.Limit, at)
+	if err != nil {
+		return 0, err
+	}
+	if status != nvgpu.NV_OK {
+		return 0, frontendFailWithStatus(fi, ioctlParams, status)
+	}
+	releaseObj := cleanup.Make(obj.Release(fi.ctx))
+	defer releaseObj.Clean()
+
+	origDescriptor := allocOSDescParams.Descriptor
+	allocOSDescParams.Descriptor = nvgpu.P64(uint64(m))
+
+	client, unlock := fi.fd.dev.nvp.getClientWithLock(fi.ctx, ioctlParams.HRoot)
+	if client == nil {
+		allocOSDescParams.Descriptor = origDescriptor
+		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+	}
+	n, err := frontendIoctlInvoke(fi, ioctlParams)
+	if err == nil && ioctlParams.Status == nvgpu.NV_OK {
+		// The driver returns the handle in HMemory, including when it
+		// generated the handle.
+		fi.fd.dev.nvp.objAdd(fi.ctx, client, allocOSDescParams.HMemory, nvgpu.NV01_MEMORY_SYSTEM_OS_DESCRIPTOR, obj, ioctlParams.HObjectParent)
+		releaseObj.Release()
+		if fi.ctx.IsLogging(log.Debug) {
+			fi.ctx.Debugf("nvproxy: pinned %d bytes for OS descriptor with handle %v", allocOSDescParams.Limit+1, allocOSDescParams.HMemory)
+		}
+	}
+	unlock()
+	allocOSDescParams.Descriptor = origDescriptor
+	if err != nil {
+		return n, err
+	}
+
 	if _, err := ioctlParams.CopyOut(fi.t, fi.ioctlParamsAddr); err != nil {
 		return n, err
 	}

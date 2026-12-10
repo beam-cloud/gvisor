@@ -49,6 +49,7 @@ func frontendIoctlFilters(enabledCaps nvconf.DriverCaps) []seccomp.SyscallRule {
 		{seccomp.EqualTo(frontendIoctlCmd(nvgpu.NV_ESC_FREE_OS_EVENT, nvgpu.SizeofIoctlFreeOSEvent)), compUtil},
 		{seccomp.EqualTo(frontendIoctlCmd(nvgpu.NV_ESC_SYS_PARAMS, nvgpu.SizeofIoctlSysParams)), compUtil},
 		{seccomp.EqualTo(frontendIoctlCmd(nvgpu.NV_ESC_WAIT_OPEN_COMPLETE, nvgpu.SizeofIoctlWaitOpenComplete)), compUtil},
+		{seccomp.MaskedEqual(notIocSizeMask, frontendIoctlCmd(nvgpu.NV_ESC_EXPORT_TO_DMABUF_FD, 0)), nvconf.CapRDMA},
 		{seccomp.EqualTo(frontendIoctlCmd(nvgpu.NV_ESC_RM_ALLOC_MEMORY, nvgpu.SizeofIoctlNVOS02ParametersWithFD)), compUtil | nvconf.CapGraphics},
 		{seccomp.EqualTo(frontendIoctlCmd(nvgpu.NV_ESC_RM_FREE, nvgpu.SizeofNVOS00Parameters)), compUtil},
 		{seccomp.EqualTo(frontendIoctlCmd(nvgpu.NV_ESC_RM_CONTROL, nvgpu.SizeofNVOS54Parameters)), compUtil},
@@ -59,6 +60,7 @@ func frontendIoctlFilters(enabledCaps nvconf.DriverCaps) []seccomp.SyscallRule {
 		{seccomp.EqualTo(frontendIoctlCmd(nvgpu.NV_ESC_RM_VID_HEAP_CONTROL, nvgpu.SizeofNVOS32Parameters)), compUtil},
 		{seccomp.EqualTo(frontendIoctlCmd(nvgpu.NV_ESC_RM_MAP_MEMORY, nvgpu.SizeofIoctlNVOS33ParametersWithFD)), compUtil},
 		{seccomp.EqualTo(frontendIoctlCmd(nvgpu.NV_ESC_RM_UNMAP_MEMORY, nvgpu.SizeofNVOS34Parameters)), compUtil},
+		{seccomp.EqualTo(frontendIoctlCmd(nvgpu.NV_ESC_RM_GET_EVENT_DATA, nvgpu.SizeofNVOS41Parameters)), compUtil},
 		{seccomp.EqualTo(frontendIoctlCmd(nvgpu.NV_ESC_RM_ALLOC_CONTEXT_DMA2, nvgpu.SizeofNVOS39Parameters)), nvconf.CapGraphics},
 		{seccomp.MaskedEqual(notIocSizeMask, frontendIoctlCmd(nvgpu.NV_ESC_RM_MAP_MEMORY_DMA, 0)), nvconf.CapGraphics | nvconf.CapVideo},
 		{seccomp.MaskedEqual(notIocSizeMask, frontendIoctlCmd(nvgpu.NV_ESC_RM_UNMAP_MEMORY_DMA, 0)), nvconf.CapGraphics | nvconf.CapVideo},
@@ -113,6 +115,17 @@ func uvmIoctlFilters(enabledCaps nvconf.DriverCaps) []seccomp.SyscallRule {
 		{seccomp.EqualTo(nvgpu.UVM_ALLOC_SEMAPHORE_POOL), compUtil},
 		{seccomp.EqualTo(nvgpu.UVM_VALIDATE_VA_RANGE), compUtil},
 		{seccomp.EqualTo(nvgpu.UVM_CREATE_EXTERNAL_RANGE), compUtil},
+		{seccomp.EqualTo(nvgpu.UVM_MAP_EXTERNAL_SPARSE), compUtil},
+		{seccomp.EqualTo(nvgpu.UVM_TOOLS_INIT_EVENT_TRACKER), nvconf.CapProfiling},
+		{seccomp.EqualTo(nvgpu.UVM_TOOLS_SET_NOTIFICATION_THRESHOLD), nvconf.CapProfiling},
+		{seccomp.EqualTo(nvgpu.UVM_TOOLS_EVENT_QUEUE_ENABLE_EVENTS), nvconf.CapProfiling},
+		{seccomp.EqualTo(nvgpu.UVM_TOOLS_EVENT_QUEUE_DISABLE_EVENTS), nvconf.CapProfiling},
+		{seccomp.EqualTo(nvgpu.UVM_TOOLS_ENABLE_COUNTERS), nvconf.CapProfiling},
+		{seccomp.EqualTo(nvgpu.UVM_TOOLS_DISABLE_COUNTERS), nvconf.CapProfiling},
+		{seccomp.EqualTo(nvgpu.UVM_TOOLS_GET_PROCESSOR_UUID_TABLE), nvconf.CapProfiling},
+		{seccomp.EqualTo(nvgpu.UVM_TOOLS_FLUSH_EVENTS), nvconf.CapProfiling},
+		{seccomp.EqualTo(nvgpu.UVM_TOOLS_INIT_EVENT_TRACKER_V2), nvconf.CapProfiling},
+		{seccomp.EqualTo(nvgpu.UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2), nvconf.CapProfiling},
 	} {
 		if uvmIoctl.caps&enabledCaps != 0 {
 			ioctlRules = append(ioctlRules, seccomp.PerArg{
@@ -132,6 +145,11 @@ func Filters(enabledCaps nvconf.DriverCaps) seccomp.SyscallRules {
 	ioctlRules = append(ioctlRules, uvmIoctlFilters(enabledCaps)...)
 	return seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 		unix.SYS_IOCTL: seccomp.Or(ioctlRules),
+		unix.SYS_MADVISE: seccomp.PerArg{
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+			seccomp.EqualTo(unix.MADV_POPULATE_READ),
+		},
 		unix.SYS_MMAP: seccomp.PerArg{
 			seccomp.AnyValue{},
 			seccomp.AnyValue{},

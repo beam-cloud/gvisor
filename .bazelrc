@@ -12,19 +12,43 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Run 4x HOST_CPUS worth of parallel jobs.
+build --jobs=HOST_CPUS*4
+
 # Ensure a strong hash function.
 startup --host_jvm_args=-Dbazel.DigestFunction=SHA256
+
+# With a private registry, pass --module_mirrors= to skip this public mirror.
+common --module_mirrors=https://bcr.cloudflaremirrors.com
+
+# Start Python programs with the declared interpreter, without requiring a host
+# Python interpreter to bootstrap it.
+build --@rules_python//python/config_settings:bootstrap_impl=script
 
 # Build with C++17.
 # com_google_protobuf is compiled with a few warnings.
 build --cxxopt=-std=c++17 --cxxopt=-Wno-error=maybe-uninitialized
 build --host_cxxopt=-std=c++17 --host_cxxopt=-Wno-error=maybe-uninitialized
 
+# Build C/C++ sources in the main repository (labels that start with "//")
+# without C++ exceptions. External dependencies keep their own flags.
+build --per_file_copt=^//@-fno-exceptions
+build --host_per_file_copt=^//@-fno-exceptions
+
+# Libraries such as GoogleTest export third-party headers through cc_library's
+# includes attribute. Treat those directories as system headers so that a
+# warning in an included dependency does not fail a gVisor build under -Werror.
+build --features=system_include_paths --host_features=system_include_paths
+
 # Display the current git revision in the info block.
 build --stamp --workspace_status_command tools/workspace_status.sh
 
 build:race --@io_bazel_rules_go//go/config:race --@io_bazel_rules_go//go/config:pure=false
 test:race --@io_bazel_rules_go//go/config:race --@io_bazel_rules_go//go/config:pure=false
+
+# Build with the runtime lock-order checker (the "lockdep" go build tag).
+build:lockdep --define=lockdep=true
+test:lockdep --define=lockdep=true
 
 build --@io_bazel_rules_go//go/config:pure
 test --@io_bazel_rules_go//go/config:pure
@@ -36,15 +60,25 @@ build:plugin-tldk --@io_bazel_rules_go//go/config:pure=false --define=plugin_tld
 # by default for all tests.
 build --build_tag_filters=-nogo
 
+# Select the ordinary syscall tests used by public CI.
+test:syscalls-amd64 --test_tag_filters=-allsave,-runsc_slimvm
+# Select the AMD64 syscall tests run under lockdep (gVisor platforms only,
+# excluding save/restore and nogotsan tests).
+test:syscalls-amd64-lockdep --test_tag_filters=-allsave,-runsc_slimvm,-nogotsan
+test:syscalls-arm64 --test_tag_filters=-allsave,runsc_ptrace,runsc_systrap
+# ARM64 binaries support both 4K and 64K pages, so 64K page hosts run the same
+# binaries as 4K page hosts; only the selected platforms differ.
+test:syscalls-arm64-64k --test_tag_filters=-allsave,runsc_systrap
+
 # Set flags for x86_64.
 build:x86_64 --crosstool_top=@crosstool//:toolchains
 build:x86_64 --cpu=k8
-build:x86_64 --platforms=@io_bazel_rules_go//go/toolchain:linux_amd64
+build:x86_64 --platforms=//tools/bazeldefs:linux_amd64
 
 # Set flags for aarch64.
 build:aarch64 --crosstool_top=@crosstool//:toolchains
 build:aarch64 --cpu=aarch64
-build:aarch64 --platforms=@io_bazel_rules_go//go/toolchain:linux_arm64
+build:aarch64 --platforms=//tools/bazeldefs:linux_arm64
 
 # Use prebuilt protoc to speed up builds.
 common --@com_google_protobuf//bazel/toolchains:prefer_prebuilt_protoc

@@ -20,6 +20,7 @@ import (
 	"math"
 	"path"
 	"path/filepath"
+	"strconv"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -38,8 +39,26 @@ import (
 // LINT.IfChange
 
 const (
-	hostOpenFlags = unix.O_NOFOLLOW | unix.O_CLOEXEC
+	hostOpenFlags = unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NOCTTY
 )
+
+// procSelfFD is a host FD to /proc/self/fd/ directory. This is analogous to
+// runsc/fsgofer/lisafs.go:procSelfFD
+var procSelfFD = -1
+
+// SetProcSelfFD sets procSelfFD. It must be called before any filesystem with
+// directfs enabled is created.
+func SetProcSelfFD(fd int) {
+	procSelfFD = fd
+}
+
+// reopenFD returns a new host FD for the file that hostFD refers to, opened
+// with flags.
+func reopenFD(hostFD int, flags int) (int, error) {
+	// The magic link must be followed.
+	flags = (flags | hostOpenFlags) &^ unix.O_NOFOLLOW
+	return unix.Openat(procSelfFD, strconv.Itoa(hostFD), flags, 0)
+}
 
 // tryOpen tries to open() with different modes in the following order:
 //  1. RDONLY | NONBLOCK: for all files, directories, ro mounts, FIFOs.
@@ -86,9 +105,9 @@ func (fs *filesystem) getDirectfsRootDentry(ctx context.Context, rootHostFD int,
 
 // directfsInode is a host inode implementation. It represents a inode
 // backed by a host file descriptor. All operations are directly performed on
-// the host. A gofer is only involved for some operations on the mount point
-// dentry (when dentry.parent = nil). We are forced to fall back to the gofer
-// due to the lack of procfs in the sandbox process.
+// the host. A gofer is only involved for path-based syscalls on sockets and
+// for xattr syscalls on sockets and symlinks, which reject their O_PATH
+// control FDs.
 //
 // +stateify savable
 type directfsInode struct {
@@ -98,14 +117,20 @@ type directfsInode struct {
 	// destruction, which is synchronized with dentry.handleMu.
 	controlFD int
 
+	// controlFDMayBeStale is true if the sandbox may have made an overlayfs
+	// on the host copy this file up since controlFD was opened. controlFD's
+	// file description then still belongs to the lower layer's file: it names
+	// the right file, but must not be read through (see openHandle). It is
+	// not saved, since restore opens a new controlFD.
+	controlFDMayBeStale atomicbitops.Bool `state:"nosave"`
+
 	// controlFDLisa is a lisafs control FD on this dentry.
 	// This is used to fallback to using lisafs RPCs in the following cases:
-	// * When parent dentry is required to perform operations but
-	//   dentry.parent = nil (root dentry).
 	// * For path-based syscalls (like connect(2) and bind(2)) on sockets.
+	// * For xattr syscalls on sockets and symlinks.
 	//
 	// For the root dentry, controlFDLisa is always set and is immutable.
-	// For sockets, controlFDLisa is protected by dentry.handleMu and is
+	// Otherwise, controlFDLisa is protected by dentry.handleMu and is
 	// immutable after initialization.
 	controlFDLisa lisafs.ClientFD `state:"nosave"`
 }
@@ -120,25 +145,46 @@ type directfsInode struct {
 //
 // newDirectfsDentry takes ownership of controlFD
 func (fs *filesystem) newDirectfsDentry(controlFD int) (*dentry, error) {
+	d, _, err := fs.newDirectfsDentryImpl(controlFD, inoKey{}, nil /* endpoint */)
+	return d, err
+}
+
+// newDirectfsDentryForBoundSocket creates a directfs dentry for a bound socket.
+func (fs *filesystem) newDirectfsDentryForBoundSocket(controlFD int, expectedKey inoKey, endpoint transport.BoundEndpoint) (*dentry, bool, error) {
+	return fs.newDirectfsDentryImpl(controlFD, expectedKey, endpoint)
+}
+
+// newDirectfsDentryImpl creates a directfs dentry and takes ownership of controlFD.
+func (fs *filesystem) newDirectfsDentryImpl(controlFD int, expectedKey inoKey, endpoint transport.BoundEndpoint) (*dentry, bool, error) {
 	var stat unix.Statx_t
 	if err := unix.Statx(controlFD, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat); err != nil {
 		log.Warningf("failed to stat FD %d: %v", controlFD, err)
 		_ = unix.Close(controlFD)
-		return nil, err
+		return nil, false, err
 	}
 	if err := checkSupportedFileType(uint32(stat.Mode)); err != nil {
 		log.Warningf("checkSupportedFileType() failed for controlFD %d with mode %#o: %v", controlFD, stat.Mode, err)
 		_ = unix.Close(controlFD)
-		return nil, err
+		return nil, false, err
 	}
-	isDir := uint32(stat.Mode)&linux.FileTypeMask == linux.ModeDirectory
+	fileType := uint32(stat.Mode) & linux.FileTypeMask
 	inoKey := inoKeyFromUnixStatx(&stat)
+	if endpoint != nil && (fileType != linux.ModeSocket || inoKey != expectedKey) {
+		_ = unix.Close(controlFD)
+		return nil, false, unix.EIO
+	}
+	isDir := fileType == linux.ModeDirectory
+	devMinor, err := fs.devMinorFromKey(inoKey)
+	if err != nil {
+		_ = unix.Close(controlFD)
+		return nil, true, err
+	}
 
 	// Common case. Performance hack which is used to allocate the dentry
 	// and its inode together in the heap. This will help reduce allocations and memory
 	// fragmentation. This is more cache friendly too.
 	// Obviously in case of hard link and if the inode already exists,
-	// we just re-use the inode and heap allocate just the dentry struct.
+	// we just reuse the inode and heap allocate just the dentry struct.
 	temp := struct {
 		d dentry
 		i directfsInode
@@ -147,21 +193,32 @@ func (fs *filesystem) newDirectfsDentry(controlFD int) (*dentry, error) {
 	// This also avoids a correctness issue when a directory is bind-mounted on the host:
 	// different paths (e.g., /mnt/ and /mnt/a/b/c if /mnt/a/b/c is a bind mount of /mnt/)
 	// can return the same device ID and inode number from a stat call.
-	temp.d.inode = fs.getOrCreateInode(inoKey /* dontCache = */, isDir,
-		func() { _ = unix.Close(controlFD) },
+	var (
+		cacheHit    bool
+		hasEndpoint bool
+	)
+	temp.d.inode, hasEndpoint = fs.getOrCreateInode(inoKey, fileType, isDir /* dontCache */, endpoint,
+		func() {
+			cacheHit = true
+			_ = unix.Close(controlFD)
+		},
 		func() *inode {
 			temp.i = directfsInode{
 				inode: inode{
 					fs:        fs,
 					inoKey:    inoKey,
 					ino:       fs.inoFromKey(inoKey),
+					devMinor:  devMinor,
+					rdevMajor: stat.Rdev_major,
+					rdevMinor: stat.Rdev_minor,
 					mode:      atomicbitops.FromUint32(uint32(stat.Mode)),
 					uid:       atomicbitops.FromUint32(uint32(fs.opts.dfltuid)),
 					gid:       atomicbitops.FromUint32(uint32(fs.opts.dfltgid)),
-					blockSize: atomicbitops.FromUint32(hostarch.PageSize),
+					blockSize: atomicbitops.FromUint32(uint32(hostarch.PageSize)),
 					readFD:    atomicbitops.FromInt32(-1),
 					writeFD:   atomicbitops.FromInt32(-1),
 					mmapFD:    atomicbitops.FromInt32(-1),
+					endpoint:  endpoint,
 				},
 				controlFD: controlFD,
 			}
@@ -210,47 +267,89 @@ func (fs *filesystem) newDirectfsDentry(controlFD int) (*dentry, error) {
 			}
 			return inode
 		})
+	if cacheHit && !temp.d.inode.cachedMetadataAuthoritative() {
+		i := temp.d.inode.impl.(*directfsInode)
+		i.metadataMu.Lock()
+		i.updateMetadataFromStatxLocked(&stat)
+		i.metadataMu.Unlock()
+	}
 
 	temp.d.init()
+	// Pin bound socket dentries so cache eviction does not drop inode.endpoint.
+	if hasEndpoint {
+		temp.d.hasEndpointRef = true
+		temp.d.IncRef()
+	}
 	fs.syncMu.Lock()
 	fs.syncableDentries.PushBack(&temp.d.syncableListEntry)
 	fs.syncMu.Unlock()
-	return &temp.d, nil
-
+	return &temp.d, true, nil
 }
 
-// Precondition: fs.renameMu is locked.
-func (i *directfsInode) openHandle(ctx context.Context, flags uint32, d *dentry) (handle, error) {
-	parent := d.parent.Load()
-	if parent == nil {
-		// This is a mount point. We don't have parent. Fallback to using lisafs.
-		if !i.controlFDLisa.Ok() {
-			panic("directfsInode.controlFDLisa is not set for mount point dentry")
-		}
-		openFD, hostFD, err := i.controlFDLisa.OpenAt(ctx, flags)
-		if err != nil {
-			return noHandle, err
-		}
-		i.fs.client.CloseFD(ctx, openFD, true /* flush */)
-		if hostFD < 0 {
-			log.Warningf("gofer did not donate an FD for mount point")
-			return noHandle, unix.EIO
-		}
-		return handle{fd: int32(hostFD)}, nil
+func (i *directfsInode) openHandle(flags uint32) (handle, error) {
+	if i.fileType() == linux.S_IFIFO {
+		// The host open of a named pipe must never wait for a peer:
+		// openSpecialFile emulates blocking opens of named pipes.
+		flags |= unix.O_NONBLOCK
 	}
-
-	// The only way to re-open an FD with different flags is via procfs or
-	// openat(2) from the parent. Procfs does not exist here. So use parent.
-	// TODO(b/431481259): This does not work for deleted files.
-	flags |= hostOpenFlags
-	openFD, err := unix.Openat(parent.inode.impl.(*directfsInode).controlFD, d.name, int(flags), 0)
+	if flags == unix.O_RDONLY && i.canReadThroughControlFD() {
+		// This is the first open of nearly every file that an application
+		// reads, and duplicating the control FD is much cheaper than opening
+		// the file again: the host kernel neither resolves the magic link nor
+		// opens the file, which on an overlayfs opens the underlying file too.
+		// The handle then shares the control FD's file description, of which
+		// only the status flags and the offset could matter: O_NONBLOCK has
+		// no effect on a regular file, and nothing uses the offset of one.
+		if openFD, err := unix.Dup(i.controlFD); err == nil {
+			return handle{fd: int32(openFD)}, nil
+		}
+	}
+	if flags&unix.O_ACCMODE != unix.O_RDONLY || flags&unix.O_TRUNC != 0 {
+		i.hostFileMayBeCopiedUp()
+	}
+	openFD, err := reopenFD(i.controlFD, int(flags))
 	if err != nil {
 		return noHandle, err
 	}
 	return handle{fd: int32(openFD)}, nil
 }
 
+// canReadThroughControlFD returns true if a duplicate of controlFD can serve
+// as the handle that all read-only open file descriptions of the file share.
+func (i *directfsInode) canReadThroughControlFD() bool {
+	if i.fileType() != linux.S_IFREG {
+		return false
+	}
+	if i.fs.opts.regularFilesUseSpecialFileFD {
+		// Every open of the file must be one on the host too.
+		return false
+	}
+	if i.controlFDMayBeStale.Load() {
+		// Reads through the lower layer's file description return the right
+		// data until the file is written to, as do those of a handle that was
+		// opened before the copy up, but before Linux 6.13 overlayfs opens
+		// the upper layer's file again for each of them.
+		return false
+	}
+	// tryOpen opens the control FD of a regular file for reading unless the
+	// sentry isn't allowed to read the file.
+	fdFlags, err := unix.FcntlInt(uintptr(i.controlFD), unix.F_GETFL, 0)
+	return err == nil && fdFlags&unix.O_PATH == 0
+}
+
+// hostFileMayBeCopiedUp must be called before an operation that makes an
+// overlayfs on the host copy a lower layer's file up: a change to its
+// attributes or extended attributes, a link to it, renaming it, or opening it
+// for writing.
+func (i *directfsInode) hostFileMayBeCopiedUp() {
+	if !i.controlFDMayBeStale.Load() {
+		i.controlFDMayBeStale.Store(true)
+	}
+}
+
 // Precondition: fs.renameMu is locked.
+//
+// +checklocksread:d.inode.fs.renameMu
 func (i *directfsInode) ensureLisafsControlFD(ctx context.Context, d *dentry) error {
 	i.handleMu.Lock()
 	defer d.inode.handleMu.Unlock()
@@ -261,7 +360,7 @@ func (i *directfsInode) ensureLisafsControlFD(ctx context.Context, d *dentry) er
 	var names []string
 	root := d
 	for root.parent.Load() != nil {
-		names = append(names, root.name)
+		names = append(names, root.name) // +checklocksforce: d.inode.fs.renameMu is locked; root shares fs.
 		root = root.parent.Load()
 	}
 	if !root.inode.impl.(*directfsInode).controlFDLisa.Ok() {
@@ -293,6 +392,11 @@ func (i *directfsInode) ensureLisafsControlFD(ctx context.Context, d *dentry) er
 		log.Warningf("intermediate path component was a symlink? names = %v, inodes = %+v", names, inodes)
 		return unix.ELOOP
 	case lisafs.WalkSuccess:
+		// Verify that the walk found the same file
+		if stat := &inodes[last].Stat; inoKeyFromStatx(stat) != i.inoKey || uint32(stat.Mode)&unix.S_IFMT != i.inode.fileType() {
+			d.inode.fs.client.CloseFD(ctx, inodes[last].ControlFD, true /* flush */)
+			return unix.ESTALE
+		}
 		i.controlFDLisa = d.inode.fs.client.NewFD(inodes[last].ControlFD)
 		return nil
 	}
@@ -380,8 +484,7 @@ func (i *directfsInode) updateMetadataFromStatxLocked(stat *unix.Statx_t) {
 	}
 }
 
-// Precondition: fs.renameMu is locked if d is a socket.
-func (i *directfsInode) chmod(ctx context.Context, mode uint16, d *dentry) error {
+func (i *directfsInode) chmod(mode uint16) error {
 	if i.isSymlink() {
 		// Linux does not support changing the mode of symlinks. See
 		// fs/attr.c:notify_change().
@@ -390,24 +493,13 @@ func (i *directfsInode) chmod(ctx context.Context, mode uint16, d *dentry) error
 	if !i.isSocket() {
 		return unix.Fchmod(i.controlFD, uint32(mode))
 	}
-
 	// Sockets use O_PATH control FDs. However, fchmod(2) fails with EBADF for
-	// O_PATH FDs. Try to fchmodat(2) it from its parent.
-	if parent := d.parent.Load(); parent != nil {
-		return unix.Fchmodat(parent.inode.impl.(*directfsInode).controlFD, d.name, uint32(mode), 0 /* flags */)
-	}
-
-	// This is a mount point socket (no parent). Fallback to using lisafs.
-	if err := i.ensureLisafsControlFD(ctx, d); err != nil {
-		return err
-	}
-	return chmod(ctx, i.controlFDLisa, mode)
+	// O_PATH FDs. fchmodat(2) the control FD's magic link instead.
+	return unix.Fchmodat(procSelfFD, strconv.Itoa(i.controlFD), uint32(mode), 0 /* flags */)
 }
 
-// Preconditions:
-//   - i.handleMu is locked if d is a regular file.
-//   - fs.renameMu is locked if d is a symlink.
-func (i *directfsInode) utimensat(ctx context.Context, stat *linux.Statx, d *dentry) error {
+// Precondition: i.handleMu is locked if i is a regular file.
+func (i *directfsInode) utimensat(stat *linux.Statx) error {
 	if stat.Mask&(linux.STATX_ATIME|linux.STATX_MTIME) == 0 {
 		return nil
 	}
@@ -436,32 +528,12 @@ func (i *directfsInode) utimensat(ctx context.Context, stat *linux.Statx, d *den
 		return fsutil.Utimensat(hostFD, "", utimes, 0)
 	}
 
-	// utimensat operates different that other syscalls. To operate on a
-	// symlink it *requires* AT_SYMLINK_NOFOLLOW with dirFD and a non-empty
-	// name.
-	if parent := d.parent.Load(); parent != nil {
-		return fsutil.Utimensat(parent.inode.impl.(*directfsInode).controlFD, d.name, utimes, unix.AT_SYMLINK_NOFOLLOW)
-	}
-
-	// This is a mount point symlink. We don't have a parent FD. Fallback to
-	// using lisafs.
-	if !i.controlFDLisa.Ok() {
-		panic("directfsInode.controlFDLisa is not set for mount point symlink")
-	}
-
-	setStat := linux.Statx{
-		Mask:  stat.Mask & (linux.STATX_ATIME | linux.STATX_MTIME),
-		Atime: stat.Atime,
-		Mtime: stat.Mtime,
-	}
-	_, failureErr, err := i.controlFDLisa.SetStat(ctx, &setStat)
-	if err != nil {
-		return err
-	}
-	return failureErr
+	// Symlinks use O_PATH control FDs, but utimensat(2) rejects O_PATH FDs
+	// given without a pathname. Use the control FD's magic link to safely
+	// resolve to the symlink itself.
+	return fsutil.Utimensat(procSelfFD, strconv.Itoa(i.controlFD), utimes, 0)
 }
 
-// Precondition: fs.renameMu is locked.
 func (i *directfsInode) prepareSetStat(ctx context.Context, stat *linux.Statx, d *dentry) error {
 	if stat.Mask&unix.STATX_SIZE != 0 ||
 		(stat.Mask&(unix.STATX_ATIME|unix.STATX_MTIME) != 0 && i.isRegularFile()) {
@@ -472,12 +544,11 @@ func (i *directfsInode) prepareSetStat(ctx context.Context, stat *linux.Statx, d
 	return nil
 }
 
-// Preconditions:
-//   - i.handleMu is locked.
-//   - fs.renameMu is locked.
-func (i *directfsInode) setStatLocked(ctx context.Context, stat *linux.Statx, d *dentry) (failureMask uint32, failureErr error) {
+// Precondition: i.handleMu is locked.
+func (i *directfsInode) setStatLocked(stat *linux.Statx) (failureMask uint32, failureErr error) {
+	i.hostFileMayBeCopiedUp()
 	if stat.Mask&unix.STATX_MODE != 0 {
-		if err := i.chmod(ctx, stat.Mode&^unix.S_IFMT, d); err != nil {
+		if err := i.chmod(stat.Mode &^ unix.S_IFMT); err != nil {
 			failureMask |= unix.STATX_MODE
 			failureErr = err
 		}
@@ -491,7 +562,7 @@ func (i *directfsInode) setStatLocked(ctx context.Context, stat *linux.Statx, d 
 		}
 	}
 
-	if err := i.utimensat(ctx, stat, d); err != nil {
+	if err := i.utimensat(stat); err != nil {
 		failureMask |= (stat.Mask & (unix.STATX_ATIME | unix.STATX_MTIME))
 		failureErr = err
 	}
@@ -558,6 +629,7 @@ var xattrBufPool = sync.Pool{
 	},
 }
 
+// +checklocksread:d.inode.fs.renameMu
 func (i *directfsInode) getXattr(ctx context.Context, name string, size uint64, d *dentry) (string, error) {
 	if ftype := d.inode.fileType(); ftype == linux.S_IFSOCK || ftype == linux.S_IFLNK {
 		// Sockets and symlinks use O_PATH control FDs. However, fgetxattr(2) fails
@@ -584,6 +656,7 @@ func (i *directfsInode) getXattr(ctx context.Context, name string, size uint64, 
 	return string(data[:sz]), nil
 }
 
+// +checklocksread:d.inode.fs.renameMu
 func (i *directfsInode) setXattr(ctx context.Context, opts *vfs.SetXattrOptions, d *dentry) error {
 	if ftype := d.inode.fileType(); ftype == linux.S_IFSOCK || ftype == linux.S_IFLNK {
 		// Sockets and symlinks use O_PATH control FDs. However, fsetxattr(2) fails
@@ -593,9 +666,11 @@ func (i *directfsInode) setXattr(ctx context.Context, opts *vfs.SetXattrOptions,
 		}
 		return i.controlFDLisa.SetXattr(ctx, opts.Name, opts.Value, opts.Flags)
 	}
+	i.hostFileMayBeCopiedUp()
 	return unix.Fsetxattr(i.controlFD, opts.Name, []byte(opts.Value), int(opts.Flags))
 }
 
+// +checklocksread:d.inode.fs.renameMu
 func (i *directfsInode) listXattr(ctx context.Context, size uint64, d *dentry) ([]string, error) {
 	if ftype := d.inode.fileType(); ftype == linux.S_IFSOCK || ftype == linux.S_IFLNK {
 		// Sockets and symlinks use O_PATH control FDs. However, flistxattr(2) fails
@@ -632,6 +707,7 @@ func (i *directfsInode) listXattr(ctx context.Context, size uint64, d *dentry) (
 	return names, nil
 }
 
+// +checklocksread:d.inode.fs.renameMu
 func (i *directfsInode) removeXattr(ctx context.Context, name string, d *dentry) error {
 	if ftype := d.inode.fileType(); ftype == linux.S_IFSOCK || ftype == linux.S_IFLNK {
 		// Sockets and symlinks use O_PATH control FDs. However, fremovexattr(2) fails
@@ -641,6 +717,7 @@ func (i *directfsInode) removeXattr(ctx context.Context, name string, d *dentry)
 		}
 		return i.controlFDLisa.RemoveXattr(ctx, name)
 	}
+	i.hostFileMayBeCopiedUp()
 	return unix.Fremovexattr(i.controlFD, name)
 }
 
@@ -674,19 +751,21 @@ func (i *directfsInode) getCreatedChild(name string, uid auth.KUID, gid auth.KGI
 		return nil, err
 	}
 
-	var child *dentry
-	if createDentry {
-		child, err = i.fs.newDirectfsDentry(childFD)
-		if err != nil {
-			// Ownership of childFD was passed to newDirectDentry(), so no need to
-			// clean that up.
-			deleteChild()
-			return nil, err
-		}
+	if !createDentry {
+		_ = unix.Close(childFD)
+		return nil, nil
+	}
+	child, err := i.fs.newDirectfsDentry(childFD)
+	if err != nil {
+		// Ownership of childFD was passed to newDirectDentry(), so no need to
+		// clean that up.
+		deleteChild()
+		return nil, err
 	}
 	return child, nil
 }
 
+// +checklocksread:d.inode.fs.renameMu
 func (i *directfsInode) mknod(ctx context.Context, name string, creds *auth.Credentials, opts *vfs.MknodOptions, d *dentry) (*dentry, error) {
 	if _, ok := opts.Endpoint.(transport.HostBoundEndpoint); ok {
 		return i.bindAt(ctx, name, creds, opts, d)
@@ -712,10 +791,12 @@ func (i *directfsInode) mknod(ctx context.Context, name string, creds *auth.Cred
 	if err := unix.Mknodat(i.controlFD, name, uint32(opts.Mode), 0); err != nil {
 		return nil, err
 	}
-	return i.getCreatedChild(name, creds.EffectiveKUID, creds.EffectiveKGID, false /* isDir */, true /* createDentry */, d)
+	return i.getCreatedChild(name, creds.FilesystemKUID, creds.FilesystemKGID, false /* isDir */, true /* createDentry */, d)
 }
 
 // Precondition: opts.Endpoint != nil and is transport.HostBoundEndpoint type.
+//
+// +checklocksread:d.inode.fs.renameMu
 func (i *directfsInode) bindAt(ctx context.Context, name string, creds *auth.Credentials, opts *vfs.MknodOptions, d *dentry) (*dentry, error) {
 	// There are no filesystems mounted in the sandbox process's mount namespace.
 	// So we can't perform absolute path traversals. So fallback to using lisafs.
@@ -723,42 +804,67 @@ func (i *directfsInode) bindAt(ctx context.Context, name string, creds *auth.Cre
 		return nil, err
 	}
 	sockType := opts.Endpoint.(transport.Endpoint).Type()
-	childInode, boundSocketFD, err := i.controlFDLisa.BindAt(ctx, sockType, name, opts.Mode, lisafs.UID(creds.EffectiveKUID), lisafs.GID(creds.EffectiveKGID))
+	childInode, boundSocketFD, err := i.controlFDLisa.BindAt(ctx, sockType, name, opts.Mode, lisafs.UID(creds.FilesystemKUID), lisafs.GID(creds.FilesystemKGID))
 	if err != nil {
 		return nil, err
 	}
 	i.fs.client.CloseFD(ctx, childInode.ControlFD, true /* flush */)
+	// Do not unlink name if BindAt returned a non socket or incomplete stat.
+	const reqMask = linux.STATX_TYPE | linux.STATX_INO
+	if childInode.Stat.Mask&reqMask != reqMask || uint32(childInode.Stat.Mode)&linux.FileTypeMask != linux.ModeSocket {
+		boundSocketFD.Close(ctx)
+		return nil, unix.EIO
+	}
+	expectedKey := inoKeyFromStatx(&childInode.Stat)
+	cleanupSocket := func() {
+		if err := unix.Unlinkat(i.controlFD, name, 0 /* flags */); err != nil {
+			log.Warningf("error unlinking newly created socket %q after failure: %v", filepath.Join(genericDebugPathname(i.fs, d), name), err)
+		}
+	}
 	// Update opts.Endpoint that it is bound.
 	hbep := opts.Endpoint.(transport.HostBoundEndpoint)
 	if err := hbep.SetBoundSocketFD(ctx, boundSocketFD); err != nil {
-		if err := unix.Unlinkat(i.controlFD, name, 0); err != nil {
-			log.Warningf("error unlinking newly created socket %q after failure: %v", filepath.Join(genericDebugPathname(i.fs, d), name), err)
+		cleanupSocket()
+		return nil, err
+	}
+	succeeded := false
+	unlinkOnErr := true
+	defer func() {
+		if !succeeded {
+			if unlinkOnErr {
+				cleanupSocket()
+			}
+			hbep.ResetBoundSocketFD(ctx)
 		}
-		return nil, err
-	}
-	// Socket already has the right UID/GID set, so use uid = gid = -1.
-	child, err := i.getCreatedChild(name, auth.NoID /* uid */, auth.NoID /* gid */, false /* isDir */, true /* createDentry */, d)
+	}()
+	// Socket already has the right UID/GID set, so open it directly without chown.
+	childFD, err := tryOpen(func(flags int) (int, error) {
+		return unix.Openat(i.controlFD, name, flags, 0 /* mode */)
+	})
 	if err != nil {
-		hbep.ResetBoundSocketFD(ctx)
+		unlinkOnErr = err != unix.ENOENT && err != unix.ELOOP
 		return nil, err
 	}
-	// Set the endpoint on the newly created child dentry, and take the
-	// corresponding extra dentry reference.
-	child.inode.endpoint = opts.Endpoint
-	child.IncRef()
+	child, matched, err := i.fs.newDirectfsDentryForBoundSocket(childFD, expectedKey, opts.Endpoint)
+	if err != nil {
+		unlinkOnErr = matched
+		return nil, err
+	}
+	succeeded = true
 	return child, nil
 }
 
-// Precondition: i.fs.renameMu must be locked.
 func (i *directfsInode) link(target *dentry, name string, d *dentry) (*dentry, error) {
 	// Using linkat(targetFD, "", newdirfd, name, AT_EMPTY_PATH) requires
 	// CAP_DAC_READ_SEARCH in the *root* userns. With directfs, the sandbox
 	// process has CAP_DAC_READ_SEARCH in its own userns. But the sandbox is
-	// running in a different userns. So we can't use AT_EMPTY_PATH. Fallback to
-	// using olddirfd to call linkat(2).
-	// Also note that d and target are from the same mount. Given target is a
-	// non-directory and d is a directory, target.parent must exist.
-	if err := unix.Linkat(target.parent.Load().inode.impl.(*directfsInode).controlFD, target.name, i.controlFD, name, 0); err != nil {
+	// running in a different userns. So we can't use AT_EMPTY_PATH. Link the
+	// target's magic link instead, which resolves to the target itself even
+	// when the target is a symlink.
+	targetInode := target.inode.impl.(*directfsInode)
+	targetInode.hostFileMayBeCopiedUp()
+	targetFD := targetInode.controlFD
+	if err := unix.Linkat(procSelfFD, strconv.Itoa(targetFD), i.controlFD, name, unix.AT_SYMLINK_FOLLOW); err != nil {
 		return nil, err
 	}
 	// Note that we don't need to set uid/gid for the new child. This is a hard
@@ -777,7 +883,7 @@ func (i *directfsInode) symlink(name, target string, creds *auth.Credentials, d 
 	if err := unix.Symlinkat(target, i.controlFD, name); err != nil {
 		return nil, err
 	}
-	return i.getCreatedChild(name, creds.EffectiveKUID, creds.EffectiveKGID, false /* isDir */, true /* createDentry */, d)
+	return i.getCreatedChild(name, creds.FilesystemKUID, creds.FilesystemKGID, false /* isDir */, true /* createDentry */, d)
 }
 
 func (i *directfsInode) openCreate(name string, accessFlags uint32, mode linux.FileMode, uid auth.KUID, gid auth.KGID, createDentry bool, d *dentry) (*dentry, handle, error) {
@@ -802,26 +908,31 @@ func (i *directfsInode) getDirentsLocked(recordDirent func(name string, key inoK
 	}
 
 	return fsutil.ForEachDirent(readFD, func(ino uint64, off int64, ftype uint8, name string, reclen uint16) {
-		// We also want the device ID, which annoyingly incurs an additional
-		// syscall per dirent.
-		// TODO(gvisor.dev/issue/6665): Get rid of per-dirent stat.
-		stat, err := fsutil.StatAt(i.controlFD, name)
-		if err != nil {
+		if !i.fs.opts.virtualInodeNumbers {
+			recordDirent(name, inoKey{ino: ino}, ftype)
+			return
+		}
+		// We also want the device ID, which incurs an additional syscall per
+		// dirent.
+		var stat unix.Statx_t
+		if err := unix.Statx(i.controlFD, name, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT, unix.STATX_INO, &stat); err != nil {
 			log.Warningf("Getdent64: skipping file %q with failed stat, err: %v", path.Join(genericDebugPathname(i.fs, d), name), err)
 			return
 		}
-		recordDirent(name, inoKeyFromStat(&stat), ftype)
+		recordDirent(name, inoKeyFromUnixStatx(&stat), ftype)
 	})
 }
 
 // Precondition: fs.renameMu is locked.
-func (i *directfsInode) connect(ctx context.Context, sockType linux.SockType, euid lisafs.UID, egid lisafs.GID, d *dentry) (int, error) {
+//
+// +checklocksread:d.inode.fs.renameMu
+func (i *directfsInode) connect(ctx context.Context, sockType linux.SockType, euid lisafs.UID, egid lisafs.GID, groups []lisafs.GID, d *dentry) (int, error) {
 	// There are no filesystems mounted in the sandbox process's mount namespace.
 	// So we can't perform absolute path traversals. So fallback to using lisafs.
 	if err := i.ensureLisafsControlFD(ctx, d); err != nil {
 		return -1, err
 	}
-	return i.controlFDLisa.Connect(ctx, sockType, euid, egid)
+	return i.controlFDLisa.Connect(ctx, sockType, euid, egid, groups)
 }
 
 func (i *directfsInode) readlink() (string, error) {
@@ -866,23 +977,13 @@ func (i *directfsInode) restoreFile(ctx context.Context, controlFD int, opts *vf
 		_ = unix.Close(controlFD)
 		return fmt.Errorf("failed to stat %q in mount %q: %w", genericDebugPathname(i.fs, d), i.fs.iopts.UniqueID, err)
 	}
+	if err := i.validateRestoredFileType(uint32(stat.Mode), stat.Rdev_major, stat.Rdev_minor, d); err != nil {
+		_ = unix.Close(controlFD)
+		return err
+	}
 	i.controlFD = controlFD
-	// We do not preserve inoKey across checkpoint/restore, so:
-	//
-	//	- We must assume that the host filesystem did not change in a way that
-	//		would invalidate dentries, since we can't revalidate dentries by
-	//		checking inoKey.
-	//
-	//	- We need to associate the new inoKey with the existing d.ino.
-	i.inoKey = inoKeyFromUnixStatx(&stat)
-	i.fs.inoMu.Lock()
-	i.fs.inoByKey[i.inoKey] = i.ino
-	i.fs.inoMu.Unlock()
-	// inodeByKey contains non-directory inodes only.
-	if !d.isDir() {
-		i.fs.inodeMu.Lock()
-		i.fs.inodeByKey[i.inoKey] = &i.inode
-		i.fs.inodeMu.Unlock()
+	if err := i.restoreInoKey(inoKeyFromUnixStatx(&stat)); err != nil {
+		return err
 	}
 
 	// Check metadata stability before updating metadata.
@@ -919,6 +1020,8 @@ func (i *directfsInode) restoreFile(ctx context.Context, controlFD int, opts *vf
 // Preconditions:
 //   - fs.renameMu must be locked.
 //   - InteropModeShared is in effect.
+//
+// +checklocksread:state.start.inode.fs.renameMu
 func doRevalidationDirectfs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, state *revalidateState, ds **[]*dentry) error {
 	// Explicitly declare start dentry, instead of using the function receiver.
 	// The function receiver has to be named `d` (to be consistent with other
@@ -931,26 +1034,19 @@ func doRevalidationDirectfs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, 
 
 	parent := start
 	for _, d := range state.dentries {
-		childFD, err := unix.Openat(parent.controlFD, d.name, unix.O_PATH|hostOpenFlags, 0)
-		if err != nil && err != unix.ENOENT {
-			return err
-		}
-
 		var stat unix.Statx_t
 		// Lock metadata *before* getting attributes for d.
 		d.inode.metadataMu.Lock()
-		found := err == nil
-		if found {
-			err = unix.Statx(childFD, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat)
-			_ = unix.Close(childFD)
-			if err != nil {
-				d.inode.metadataMu.Unlock()
-				return err
-			}
+		err := unix.Statx(parent.controlFD, d.name, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat) // +checklocksforce: state.start.inode.fs.renameMu is locked; d shares fs.
+		if err != nil && err != unix.ENOENT {
+			d.inode.metadataMu.Unlock()
+			return err
 		}
+		found := err == nil
 
 		// Note that synthetic dentries will always fail this comparison check.
 		if !found ||
+			d.inode.superseded.Load() ||
 			d.inode.inoKey != inoKeyFromUnixStatx(&stat) ||
 			uint32(stat.Mode)&unix.S_IFMT != d.inode.fileType() {
 			d.inode.metadataMu.Unlock()
@@ -961,7 +1057,7 @@ func doRevalidationDirectfs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, 
 			}
 			// The file at this path has changed or no longer exists. Mark the
 			// dentry invalidated.
-			d.invalidate(ctx, vfsObj, ds)
+			d.invalidate(ctx, vfsObj, ds) // +checklocksforce: state.start.inode.fs.renameMu is locked; d shares fs.
 			return nil
 		}
 
@@ -985,4 +1081,4 @@ func checkSupportedFileType(mode uint32) error {
 	}
 }
 
-// LINT.ThenChange(../../../../runsc/fsgofer/lisafs.go)
+// LINT.ThenChange(../../../../runsc/gofer/fs/lisafs.go)

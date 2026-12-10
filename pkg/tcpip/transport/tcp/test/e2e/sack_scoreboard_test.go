@@ -27,6 +27,21 @@ import (
 
 const smss = 1500
 
+var scoreboardSink *tcp.SACKScoreboard
+
+func TestSACKScoreboardAllocations(t *testing.T) {
+	t.Cleanup(func() { scoreboardSink = nil })
+	if got := testing.AllocsPerRun(100, func() {
+		scoreboardSink = tcp.NewSACKScoreboard(smss, 100)
+	}); got > 1 {
+		t.Errorf("NewSACKScoreboard allocations = %g, want at most 1", got)
+	}
+	s := tcp.NewSACKScoreboard(smss, 100)
+	if got := testing.AllocsPerRun(100, s.Reset); got != 0 {
+		t.Errorf("Reset allocations = %g, want 0", got)
+	}
+}
+
 func initScoreboard(blocks []header.SACKBlock, iss seqnum.Value) *tcp.SACKScoreboard {
 	s := tcp.NewSACKScoreboard(smss, iss)
 	for _, blk := range blocks {
@@ -101,6 +116,31 @@ func TestSACKScoreboardIsSACKED(t *testing.T) {
 }
 
 func TestSACKScoreboardIsRangeLost(t *testing.T) {
+	const largeMSS = 1 << 15
+	for _, test := range []struct {
+		name        string
+		mss         uint16
+		sackedBytes seqnum.Size
+		lost        bool
+	}{
+		{name: "below_byte_threshold", mss: smss, sackedBytes: 2*smss - 1},
+		{name: "at_byte_threshold", mss: smss, sackedBytes: 2 * smss},
+		{name: "above_byte_threshold", mss: smss, sackedBytes: 2*smss + 1, lost: true},
+		{name: "large_mss_below_threshold", mss: largeMSS, sackedBytes: 2*largeMSS - 1},
+		{name: "large_mss_at_threshold", mss: largeMSS, sackedBytes: 2 * largeMSS},
+		{name: "large_mss_above_threshold", mss: largeMSS, sackedBytes: 2*largeMSS + 1, lost: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := tcp.NewSACKScoreboard(test.mss, 0)
+			start := seqnum.Value(test.mss)
+			s.Insert(header.SACKBlock{Start: start, End: start.Add(test.sackedBytes)})
+			block := header.SACKBlock{Start: 0, End: 1}
+			if got, want := s.IsRangeLost(block), test.lost; got != want {
+				t.Errorf("IsRangeLost(%v) with %d bytes SACKed = %t, want %t", block, test.sackedBytes, got, want)
+			}
+		})
+	}
+
 	s := tcp.NewSACKScoreboard(10, 0)
 	s.Insert(header.SACKBlock{1, 25})
 	s.Insert(header.SACKBlock{25, 50})

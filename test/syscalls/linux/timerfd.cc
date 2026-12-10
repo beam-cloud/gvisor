@@ -16,11 +16,19 @@
 #include <poll.h>
 #include <sys/timerfd.h>
 #include <time.h>
+#include <unistd.h>
 
+#include <cstdint>
+#include <cstdio>
+
+#include "gmock/gmock.h"
+#include "gtest/gtest.h"
+#include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/test_util.h"
 
 namespace gvisor {
@@ -45,7 +53,7 @@ PosixErrorOr<FileDescriptor> TimerfdCreate(int clockid, int flags) {
 // - Because clock_gettime(CLOCK_MONOTONIC) is implemented through the VDSO,
 // it technically uses a closely-related, but distinct, time domain from the
 // CLOCK_MONOTONIC used to trigger timerfd expirations. The same applies to
-// CLOCK_BOOTTIME which is an alias for CLOCK_MONOTONIC.
+// CLOCK_BOOTTIME.
 absl::Duration TimerSlack() { return absl::Milliseconds(500); }
 
 class TimerfdTest : public ::testing::TestWithParam<int> {};
@@ -279,6 +287,30 @@ TEST(TimerfdClockRealtimeTest, ClockRealtime) {
   EXPECT_EQ(1, val);
 }
 
+// A relative CLOCK_REALTIME timer measures its duration with CLOCK_MONOTONIC,
+// so that changes to the realtime clock, such as when the sandbox is
+// checkpointed and restored while the timer is armed, do not affect it.
+TEST(TimerfdClockRealtimeTest, RelativeClockRealtimeMeasuresMonotonicTime) {
+  constexpr absl::Duration kDelay = absl::Seconds(2);
+
+  auto const tfd = ASSERT_NO_ERRNO_AND_VALUE(TimerfdCreate(CLOCK_REALTIME, 0));
+  struct timespec before, after;
+  ASSERT_THAT(clock_gettime(CLOCK_MONOTONIC, &before), SyscallSucceeds());
+  struct itimerspec its = {};
+  its.it_value = absl::ToTimespec(kDelay);
+  ASSERT_THAT(timerfd_settime(tfd.get(), /* flags = */ 0, &its, nullptr),
+              SyscallSucceeds());
+  MaybeSave();
+
+  uint64_t val = 0;
+  ASSERT_THAT(ReadFd(tfd.get(), &val, sizeof(uint64_t)),
+              SyscallSucceedsWithValue(sizeof(uint64_t)));
+  ASSERT_THAT(clock_gettime(CLOCK_MONOTONIC, &after), SyscallSucceeds());
+  EXPECT_EQ(1, val);
+  EXPECT_GE(absl::TimeFromTimespec(after) - absl::TimeFromTimespec(before),
+            kDelay);
+}
+
 // Same as the above ClockRealtime test but expresses the input as an absolute
 // time value rather than an interval.
 TEST(TimerfdClockRealtimeTest, ClockAbsoluteRealtime) {
@@ -303,7 +335,7 @@ TEST(TimerfdClockRealtimeTest, ClockAbsoluteRealtime) {
 TEST(TimerfdClockRealtimeTest, ClockAbsoluteRealtimeCancelOnSet) {
   // Skip on native Linux since we can't guarantee there
   // will be no clock jumps causing ECANCELED
-  SKIP_IF(!IsRunningOnGvisor());
+  SKIP_IF(GvisorPlatform() == Platform::kNative);
 
   constexpr int kDelaySecs = 1;
 

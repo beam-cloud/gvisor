@@ -15,13 +15,19 @@
 package mm
 
 import (
+	"bytes"
+	"io"
 	"os"
 	"reflect"
 	"testing"
+	"time"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
@@ -29,7 +35,17 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
+	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/usermem"
+)
+
+// Typed versions of hostarch.PageSize, which is not a constant on all
+// architectures.
+var (
+	pageSize     = uint64(hostarch.PageSize)
+	pageSizeAddr = hostarch.Addr(hostarch.PageSize)
+	pageSizeInt  = int(hostarch.PageSize)
 )
 
 func testMemoryManagerWithMmapDirection(ctx context.Context, t *testing.T, mmapDirection arch.MmapDirection) *MemoryManager {
@@ -38,11 +54,16 @@ func testMemoryManagerWithMmapDirection(ctx context.Context, t *testing.T, mmapD
 	if err != nil {
 		t.Fatalf("failed to create MemoryManager: %s", err)
 	}
+	minAddr, ok := p.MinUserAddress().RoundUp()
+	if !ok {
+		t.Fatalf("MinUserAddress %#x overflows when rounded up", p.MinUserAddress())
+	}
+	maxAddr := p.MaxUserAddress().RoundDown()
 	mm.layout = arch.MmapLayout{
-		MinAddr:          p.MinUserAddress(),
-		MaxAddr:          p.MaxUserAddress(),
-		BottomUpBase:     p.MinUserAddress(),
-		TopDownBase:      p.MaxUserAddress(),
+		MinAddr:          minAddr,
+		MaxAddr:          maxAddr,
+		BottomUpBase:     minAddr,
+		TopDownBase:      maxAddr,
 		DefaultDirection: mmapDirection,
 	}
 	return mm
@@ -59,9 +80,10 @@ func TestMemoryBudgetFallsBackFromHugePagePrefetch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			limit := uint64(hostarch.HugePageSize - hostarch.PageSize)
+			pageSize, hugePageSize := uint64(hostarch.PageSize), uint64(hostarch.HugePageSize)
+			limit := hugePageSize - pageSize
 			if cow {
-				limit += hostarch.HugePageSize
+				limit += hugePageSize
 			}
 			mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{MemoryLimit: limit, DisableMemoryAccounting: true, DisableIMAWorkAround: true})
 			if err != nil {
@@ -74,7 +96,7 @@ func TestMemoryBudgetFallsBackFromHugePagePrefetch(t *testing.T) {
 			defer mm.DecUsers(ctx)
 			addr, err := mm.MMap(ctx, memmap.MMapOpts{
 				Addr: hostarch.Addr(hostarch.HugePageSize), Fixed: true,
-				Length: hostarch.HugePageSize, Private: true,
+				Length: hugePageSize, Private: true,
 				Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess,
 			})
 			if err != nil {
@@ -85,12 +107,12 @@ func TestMemoryBudgetFallsBackFromHugePagePrefetch(t *testing.T) {
 				t.Fatalf("initial write: n=%d, err=%v", n, err)
 			}
 			if !cow {
-				if got := mm.ResidentSetSize(); got != hostarch.PageSize {
+				if got := mm.ResidentSetSize(); got != pageSize {
 					t.Fatalf("resident bytes=%d, want one page", got)
 				}
 				return
 			}
-			if got := mm.ResidentSetSize(); got != hostarch.HugePageSize {
+			if got := mm.ResidentSetSize(); got != hugePageSize {
 				t.Fatalf("prefetched bytes=%d, want one huge page", got)
 			}
 			child, err := mm.Fork(ctx)
@@ -125,7 +147,8 @@ func TestMemoryBudgetCopyOutRetriesBeforeIO(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{MemoryLimit: 2 * hostarch.PageSize, DisableMemoryAccounting: true, DisableIMAWorkAround: true})
+			pageSize := uint64(hostarch.PageSize)
+			mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{MemoryLimit: 2 * pageSize, DisableMemoryAccounting: true, DisableIMAWorkAround: true})
 			if err != nil {
 				file.Close()
 				t.Fatal(err)
@@ -134,7 +157,7 @@ func TestMemoryBudgetCopyOutRetriesBeforeIO(t *testing.T) {
 			base := context.WithValue(contexttest.Context(t), pgalloc.CtxMemoryFile, mf)
 			mm := testMemoryManager(base, t)
 			defer mm.DecUsers(base)
-			addr, err := mm.MMap(base, memmap.MMapOpts{Length: 3 * hostarch.PageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess})
+			addr, err := mm.MMap(base, memmap.MMapOpts{Length: 3 * pageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -145,7 +168,7 @@ func TestMemoryBudgetCopyOutRetriesBeforeIO(t *testing.T) {
 			ctx := memoryOOMContext{Context: base, handle: func() bool {
 				handled++
 				// MUnmap takes both MM locks; the callback must hold neither.
-				if err := mm.MUnmap(base, addr, hostarch.PageSize); err != nil {
+				if err := mm.MUnmap(base, addr, pageSize); err != nil {
 					t.Fatal(err)
 				}
 				return true
@@ -159,7 +182,7 @@ func TestMemoryBudgetCopyOutRetriesBeforeIO(t *testing.T) {
 			} else {
 				n, err = mm.withInternalMappings(ctx, hostarch.AddrRange{Start: start, End: start + 2*hostarch.Addr(hostarch.PageSize)}, hostarch.Write, true, copy)
 			}
-			if err != nil || n != 2*hostarch.PageSize || handled != 1 || copied != 1 {
+			if err != nil || n != 2*int64(pageSize) || handled != 1 || copied != 1 {
 				t.Fatalf("copy after OOM: n=%d, err=%v, handled=%d, copied=%d", n, err, handled, copied)
 			}
 			if _, err := mm.CopyOut(ctx, 0, []byte{1}, usermem.IOOpts{}); err != linuxerr.EFAULT || handled != 1 {
@@ -174,22 +197,23 @@ func TestMappedFileRanges(t *testing.T) {
 	other := &pgalloc.MemoryFile{}
 	mm := &MemoryManager{}
 	page := hostarch.Addr(hostarch.PageSize)
+	pageSize := uint64(hostarch.PageSize)
 	mm.pmas.Insert(mm.pmas.FindGap(page), hostarch.AddrRange{Start: page, End: 3 * page}, pma{
 		file: target,
-		off:  5 * hostarch.PageSize,
+		off:  5 * pageSize,
 	})
 	mm.pmas.Insert(mm.pmas.FindGap(4*page), hostarch.AddrRange{Start: 4 * page, End: 5 * page}, pma{
 		file: other,
-		off:  9 * hostarch.PageSize,
+		off:  9 * pageSize,
 	})
 	mm.pmas.Insert(mm.pmas.FindGap(6*page), hostarch.AddrRange{Start: 6 * page, End: 7 * page}, pma{
 		file: target,
-		off:  2 * hostarch.PageSize,
+		off:  2 * pageSize,
 	})
 
 	want := []memmap.FileRange{
-		{Start: 5 * hostarch.PageSize, End: 7 * hostarch.PageSize},
-		{Start: 2 * hostarch.PageSize, End: 3 * hostarch.PageSize},
+		{Start: 5 * pageSize, End: 7 * pageSize},
+		{Start: 2 * pageSize, End: 3 * pageSize},
 	}
 	if got := mm.MappedFileRanges(target); !reflect.DeepEqual(got, want) {
 		t.Fatalf("MappedFileRanges got %v, want %v", got, want)
@@ -199,7 +223,10 @@ func TestMappedFileRanges(t *testing.T) {
 	}
 }
 
+// +checklocksexclude:mm.mappingMu
 func (mm *MemoryManager) realUsageAS() uint64 {
+	mm.mappingMu.RLock()
+	defer mm.mappingMu.RUnlock()
 	return uint64(mm.vmas.Span())
 }
 
@@ -209,25 +236,28 @@ func TestUsageASUpdates(t *testing.T) {
 	defer mm.DecUsers(ctx)
 
 	addr, err := mm.MMap(ctx, memmap.MMapOpts{
-		Length:  2 * hostarch.PageSize,
+		Length:  2 * pageSize,
 		Private: true,
 	})
 	if err != nil {
 		t.Fatalf("MMap got err %v want nil", err)
 	}
 	realUsage := mm.realUsageAS()
-	if mm.usageAS != realUsage {
-		t.Fatalf("usageAS believes %v bytes are mapped; %v bytes are actually mapped", mm.usageAS, realUsage)
+	if got := mm.VirtualMemorySize(); got != realUsage {
+		t.Fatalf("usageAS believes %v bytes are mapped; %v bytes are actually mapped", got, realUsage)
 	}
 
-	mm.MUnmap(ctx, addr, hostarch.PageSize)
+	mm.MUnmap(ctx, addr, pageSize)
 	realUsage = mm.realUsageAS()
-	if mm.usageAS != realUsage {
-		t.Fatalf("usageAS believes %v bytes are mapped; %v bytes are actually mapped", mm.usageAS, realUsage)
+	if got := mm.VirtualMemorySize(); got != realUsage {
+		t.Fatalf("usageAS believes %v bytes are mapped; %v bytes are actually mapped", got, realUsage)
 	}
 }
 
+// +checklocksexclude:mm.mappingMu
 func (mm *MemoryManager) realDataAS() uint64 {
+	mm.mappingMu.RLock()
+	defer mm.mappingMu.RUnlock()
 	var sz uint64
 	for seg := mm.vmas.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
 		vma := seg.ValuePtr()
@@ -244,7 +274,7 @@ func TestDataASUpdates(t *testing.T) {
 	defer mm.DecUsers(ctx)
 
 	addr, err := mm.MMap(ctx, memmap.MMapOpts{
-		Length:   3 * hostarch.PageSize,
+		Length:   3 * pageSize,
 		Private:  true,
 		Perms:    hostarch.Write,
 		MaxPerms: hostarch.AnyAccess,
@@ -252,32 +282,77 @@ func TestDataASUpdates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MMap got err %v want nil", err)
 	}
-	if mm.dataAS == 0 {
+	if mm.VirtualDataSize() == 0 {
 		t.Fatalf("dataAS is 0, wanted not 0")
 	}
 	realDataAS := mm.realDataAS()
-	if mm.dataAS != realDataAS {
-		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", mm.dataAS, realDataAS)
+	if got := mm.VirtualDataSize(); got != realDataAS {
+		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", got, realDataAS)
 	}
 
-	mm.MUnmap(ctx, addr, hostarch.PageSize)
+	mm.MUnmap(ctx, addr, pageSize)
 	realDataAS = mm.realDataAS()
-	if mm.dataAS != realDataAS {
-		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", mm.dataAS, realDataAS)
+	if got := mm.VirtualDataSize(); got != realDataAS {
+		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", got, realDataAS)
 	}
 
-	mm.MProtect(addr+hostarch.PageSize, hostarch.PageSize, hostarch.Read, false)
+	mm.MProtect(addr+pageSizeAddr, pageSize, hostarch.Read, false)
 	realDataAS = mm.realDataAS()
-	if mm.dataAS != realDataAS {
-		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", mm.dataAS, realDataAS)
+	if got := mm.VirtualDataSize(); got != realDataAS {
+		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", got, realDataAS)
 	}
 
-	mm.MRemap(ctx, addr+2*hostarch.PageSize, hostarch.PageSize, 2*hostarch.PageSize, MRemapOpts{
+	mm.MRemap(ctx, addr+2*pageSizeAddr, pageSize, 2*pageSize, MRemapOpts{
 		Move: MRemapMayMove,
 	})
 	realDataAS = mm.realDataAS()
-	if mm.dataAS != realDataAS {
-		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", mm.dataAS, realDataAS)
+	if got := mm.VirtualDataSize(); got != realDataAS {
+		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", got, realDataAS)
+	}
+}
+
+// TestMRemapCopyOntoSource checks mremap(addr, 0, n, MREMAP_MAYMOVE |
+// MREMAP_FIXED, addr): unmapping the destination removes the source vma, so
+// MRemap must fail with EFAULT. Linux returns EFAULT here for shared mappings;
+// for private mappings it returns EINVAL from mm/mremap.c:check_prep_vma().
+func TestMRemapCopyOntoSource(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		oldSize uint64
+	}{
+		{
+			name:    "zero",
+			oldSize: 0,
+		},
+		{
+			// Rounds up to 0, as in Linux.
+			name:    "rounds up to zero",
+			oldSize: 0xfffffffffffff001,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			mm := testMemoryManager(ctx, t)
+			defer mm.DecUsers(ctx)
+
+			addr, err := mm.MMap(ctx, memmap.MMapOpts{
+				Length:   pageSize,
+				Private:  true,
+				Perms:    hostarch.ReadWrite,
+				MaxPerms: hostarch.AnyAccess,
+			})
+			if err != nil {
+				t.Fatalf("MMap got err %v want nil", err)
+			}
+
+			newAddr, err := mm.MRemap(ctx, addr, test.oldSize, pageSize, MRemapOpts{
+				Move:    MRemapMustMove,
+				NewAddr: addr,
+			})
+			if !linuxerr.Equals(linuxerr.EFAULT, err) {
+				t.Errorf("MRemap got (%#x, %v), want (_, EFAULT)", newAddr, err)
+			}
+		})
 	}
 }
 
@@ -291,7 +366,7 @@ func TestBrkDataLimitUpdates(t *testing.T) {
 
 	// Try to extend the brk by one page and expect doing so to fail.
 	oldBrk, _ := mm.Brk(ctx, 0)
-	if newBrk, _ := mm.Brk(ctx, oldBrk+hostarch.PageSize); newBrk != oldBrk {
+	if newBrk, _ := mm.Brk(ctx, oldBrk+pageSizeAddr); newBrk != oldBrk {
 		t.Errorf("brk() increased data segment above RLIMIT_DATA (old brk = %#x, new brk = %#x", oldBrk, newBrk)
 	}
 }
@@ -303,7 +378,7 @@ func TestIOAfterUnmap(t *testing.T) {
 	defer mm.DecUsers(ctx)
 
 	addr, err := mm.MMap(ctx, memmap.MMapOpts{
-		Length:   hostarch.PageSize,
+		Length:   pageSize,
 		Private:  true,
 		Perms:    hostarch.Read,
 		MaxPerms: hostarch.AnyAccess,
@@ -322,7 +397,7 @@ func TestIOAfterUnmap(t *testing.T) {
 		t.Errorf("CopyIn got %d want 1", n)
 	}
 
-	err = mm.MUnmap(ctx, addr, hostarch.PageSize)
+	err = mm.MUnmap(ctx, addr, pageSize)
 	if err != nil {
 		t.Fatalf("MUnmap got err %v want nil", err)
 	}
@@ -343,7 +418,7 @@ func TestIOAfterMProtect(t *testing.T) {
 	defer mm.DecUsers(ctx)
 
 	addr, err := mm.MMap(ctx, memmap.MMapOpts{
-		Length:   hostarch.PageSize,
+		Length:   pageSize,
 		Private:  true,
 		Perms:    hostarch.ReadWrite,
 		MaxPerms: hostarch.AnyAccess,
@@ -362,7 +437,7 @@ func TestIOAfterMProtect(t *testing.T) {
 		t.Errorf("CopyOut got %d want 1", n)
 	}
 
-	err = mm.MProtect(addr, hostarch.PageSize, hostarch.Read, false)
+	err = mm.MProtect(addr, pageSize, hostarch.Read, false)
 	if err != nil {
 		t.Errorf("MProtect got err %v want nil", err)
 	}
@@ -491,5 +566,971 @@ func TestGetAllocationDirection(t *testing.T) {
 				t.Errorf("Unexpected allocation direction. Expected: %s, Actual: %s", test.expected, actual)
 			}
 		})
+	}
+}
+
+// readPinnedRange returns the current contents of the pinned range pr.
+func readPinnedRange(t *testing.T, pr PinnedRange) []byte {
+	t.Helper()
+	ims, err := pr.File.MapInternal(pr.FileRange(), hostarch.Read)
+	if err != nil {
+		t.Fatalf("MapInternal got err %v want nil", err)
+	}
+	buf := make([]byte, pr.Source.Length())
+	if _, err := safemem.CopySeq(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(buf)), ims); err != nil {
+		t.Fatalf("CopySeq got err %v want nil", err)
+	}
+	return buf
+}
+
+// TestPinnedPagesCopiedOnFork tests that Fork copies pinned pages to the
+// child immediately instead of making them copy-on-write, so that the
+// parent's mappings never diverge from pages registered for DMA.
+func TestPinnedPagesCopiedOnFork(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	// Map 3 pages, but pin only the middle page, so that Fork must handle
+	// both the pinned page and the copy-on-write pages surrounding it.
+	const npages = 3
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   npages * pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	preFork := bytes.Repeat([]byte{'A'}, npages*pageSizeInt)
+	if _, err := mm.CopyOut(ctx, addr, preFork, usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyOut got err %v want nil", err)
+	}
+
+	pinAR := hostarch.AddrRange{
+		Start: addr + pageSizeAddr,
+		End:   addr + 2*pageSizeAddr,
+	}
+	prs, err := mm.Pin(ctx, pinAR, hostarch.ReadWrite, false /* ignorePermissions */)
+	if err != nil {
+		t.Fatalf("Pin got err %v want nil", err)
+	}
+	defer Unpin(prs)
+
+	// Fork twice so that both the first fork of a pinned pma, and the fork
+	// of the resulting parent pma state, are tested.
+	for i := 0; i < 2; i++ {
+		mm2, err := mm.Fork(ctx)
+		if err != nil {
+			t.Fatalf("Fork got err %v want nil", err)
+		}
+		defer mm2.DecUsers(ctx)
+
+		// The parent's writes to the pinned page must be visible through the
+		// pinned range, i.e. the parent must not have been moved to a new
+		// copy of the page by copy-on-write.
+		postFork := bytes.Repeat([]byte{'B' + byte(i)}, npages*pageSizeInt)
+		if _, err := mm.CopyOut(ctx, addr, postFork, usermem.IOOpts{}); err != nil {
+			t.Fatalf("CopyOut got err %v want nil", err)
+		}
+		if got, want := readPinnedRange(t, prs[0]), postFork[:hostarch.PageSize]; !bytes.Equal(got, want) {
+			t.Errorf("pinned page contains %q..., want %q...; parent's mapping of the pinned page diverged", got[:4], want[:4])
+		}
+
+		// The child must see the pre-fork contents of all pages.
+		childBuf := make([]byte, npages*hostarch.PageSize)
+		if _, err := mm2.CopyIn(ctx, addr, childBuf, usermem.IOOpts{}); err != nil {
+			t.Fatalf("CopyIn got err %v want nil", err)
+		}
+		if !bytes.Equal(childBuf, preFork) {
+			t.Errorf("child read %q..., want %q...", childBuf[:4], preFork[:4])
+		}
+
+		// The child's writes must not be visible through the pinned range.
+		if _, err := mm2.CopyOut(ctx, addr, bytes.Repeat([]byte{'z'}, npages*pageSizeInt), usermem.IOOpts{}); err != nil {
+			t.Fatalf("CopyOut got err %v want nil", err)
+		}
+		if got, want := readPinnedRange(t, prs[0]), postFork[:hostarch.PageSize]; !bytes.Equal(got, want) {
+			t.Errorf("pinned page contains %q..., want %q...; child's writes are visible through the pinned range", got[:4], want[:4])
+		}
+
+		preFork = postFork
+	}
+}
+
+// TestPinUnsharesCopyOnWritePages tests that pinning copy-on-write pages
+// breaks copy-on-write, so that the pinned pages are those mapped by the
+// pinning process, even if the pin does not require write access.
+func TestPinUnsharesCopyOnWritePages(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	preFork := bytes.Repeat([]byte{'A'}, pageSizeInt)
+	if _, err := mm.CopyOut(ctx, addr, preFork, usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyOut got err %v want nil", err)
+	}
+
+	// Make the page copy-on-write by forking, then pin it for reading only.
+	mm2, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatalf("Fork got err %v want nil", err)
+	}
+	defer mm2.DecUsers(ctx)
+	ar := hostarch.AddrRange{
+		Start: addr,
+		End:   addr + pageSizeAddr,
+	}
+	prs, err := mm.Pin(ctx, ar, hostarch.Read, false /* ignorePermissions */)
+	if err != nil {
+		t.Fatalf("Pin got err %v want nil", err)
+	}
+	defer Unpin(prs)
+
+	// The parent's writes must be visible through the pinned range, and must
+	// not be visible to the child.
+	postFork := bytes.Repeat([]byte{'B'}, pageSizeInt)
+	if _, err := mm.CopyOut(ctx, addr, postFork, usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyOut got err %v want nil", err)
+	}
+	if got := readPinnedRange(t, prs[0]); !bytes.Equal(got, postFork) {
+		t.Errorf("pinned page contains %q..., want %q...; pin did not unshare the copy-on-write page", got[:4], postFork[:4])
+	}
+	childBuf := make([]byte, hostarch.PageSize)
+	if _, err := mm2.CopyIn(ctx, addr, childBuf, usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyIn got err %v want nil", err)
+	}
+	if !bytes.Equal(childBuf, preFork) {
+		t.Errorf("child read %q..., want %q...", childBuf[:4], preFork[:4])
+	}
+}
+
+// TestUnpinnedPagesCopyOnWriteAfterFork tests that pages that were pinned but
+// have been unpinned are once again made copy-on-write by Fork.
+func TestUnpinnedPagesCopyOnWriteAfterFork(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	if _, err := mm.CopyOut(ctx, addr, bytes.Repeat([]byte{'A'}, pageSizeInt), usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyOut got err %v want nil", err)
+	}
+
+	ar := hostarch.AddrRange{
+		Start: addr,
+		End:   addr + pageSizeAddr,
+	}
+	prs, err := mm.Pin(ctx, ar, hostarch.ReadWrite, false /* ignorePermissions */)
+	if err != nil {
+		t.Fatalf("Pin got err %v want nil", err)
+	}
+	Unpin(prs)
+
+	mm2, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatalf("Fork got err %v want nil", err)
+	}
+	defer mm2.DecUsers(ctx)
+
+	// Since no pages remain pinned, all pages should be copy-on-write, not
+	// copied for the child.
+	mm.activeMu.RLock()
+	pseg := mm.pmas.FindSegment(addr)
+	if !pseg.Ok() {
+		mm.activeMu.RUnlock()
+		t.Fatalf("no pma for addr %#x", addr)
+	}
+	needCOW := pseg.ValuePtr().needCOW
+	mm.activeMu.RUnlock()
+	if !needCOW {
+		t.Errorf("pma is not copy-on-write after fork of unpinned page")
+	}
+}
+
+func TestMRemapMappableOffsetOverflow(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	fr, err := mf.Allocate(3*pageSize, pgalloc.AllocOpts{})
+	if err != nil {
+		t.Fatalf("failed to allocate memory file range: %v", err)
+	}
+	mappable := NewSpecialMappable("test_mappable", mf, fr)
+	defer mappable.DecRef(ctx)
+
+	// Map a page at a high offset (2^64 - 2*PageSize).
+	// This mapping itself is valid because offset + length (2^64 - PageSize) does not overflow.
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:          pageSize,
+		MappingIdentity: mappable,
+		Mappable:        mappable,
+		Offset:          ^uint64(0) - 2*pageSize + 1,
+		Private:         true,
+		MaxPerms:        hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+
+	// 1. A shrink should succeed, even if offset+newSize overflows.
+	// We remap with oldSize = 3*PageSize, newSize = 2*PageSize.
+	if _, err := mm.MRemap(ctx, addr, 3*pageSize, 2*pageSize, MRemapOpts{}); err != nil {
+		t.Errorf("MRemap shrink got err %v want nil", err)
+	}
+
+	// 2. A grow should fail if offset+newSize overflows.
+	// We remap with oldSize = PageSize, newSize = 3*PageSize.
+	if _, err := mm.MRemap(ctx, addr, pageSize, 3*pageSize, MRemapOpts{}); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Errorf("MRemap grow got err %v want EINVAL", err)
+	}
+}
+
+// pmaAt returns the offset into the backing file for the page at addr that is in mm,
+// and whether the pma mapping is COW.
+func pmaAt(t *testing.T, mm *MemoryManager, addr hostarch.Addr) (uint64, bool) {
+	t.Helper()
+	mm.activeMu.RLock()
+	defer mm.activeMu.RUnlock()
+	pseg := mm.pmas.FindSegment(addr)
+	if !pseg.Ok() {
+		t.Fatalf("no pma for addr %#x", addr)
+	}
+	fr := pseg.fileRangeOf(hostarch.AddrRange{
+		Start: addr,
+		End:   addr + pageSizeAddr,
+	})
+	return fr.Start, pseg.ValuePtr().needCOW
+}
+
+// TestForkSkipsDontForkMappings tests that Fork does not give the child
+// MADV_DONTFORK mappings or the pages in them, and does not mark those pages
+// as COW in the parent.
+func TestForkSkipsDontForkMappings(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	// Populate both pages before applying MADV_DONTFORK to only the second, so
+	// that Fork must split a pma so it can skip the MADV_DONTFORK mapping.
+	const npages = 2
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   npages * pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	preFork := bytes.Repeat([]byte{'A'}, npages*pageSizeInt)
+	if _, err := mm.CopyOut(ctx, addr, preFork, usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyOut got err %v want nil", err)
+	}
+	dontForkAddr := addr + pageSizeAddr
+	if err := mm.SetDontFork(dontForkAddr, pageSize, true); err != nil {
+		t.Fatalf("SetDontFork got err %v want nil", err)
+	}
+
+	mm2, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatalf("Fork got err %v want nil", err)
+	}
+	defer mm2.DecUsers(ctx)
+
+	// The child must see the pre-fork contents of the first page, and must not
+	// have the second page mapped.
+	buf := make([]byte, hostarch.PageSize)
+	if _, err := mm2.CopyIn(ctx, addr, buf, usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyIn got err %v want nil", err)
+	}
+	if !bytes.Equal(buf, preFork[:hostarch.PageSize]) {
+		t.Errorf("child read %q..., want %q...", buf[:4], preFork[:4])
+	}
+	if _, err := mm2.CopyIn(ctx, dontForkAddr, buf, usermem.IOOpts{}); !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Errorf("CopyIn of MADV_DONTFORK page got err %v want EFAULT", err)
+	}
+
+	if _, needCOW := pmaAt(t, mm, dontForkAddr); needCOW {
+		t.Errorf("parent's MADV_DONTFORK pma is copy-on-write after fork")
+	}
+}
+
+// testMemoryManagerWithExhaustibleMemory returns a MemoryManager whose memory
+// file is backed by a new memfd, and a function that exhausts the memory file
+// by sealing the memfd against growth and allocating all of its free pages,
+// causing later allocations from it to fail. Since the memory file releases
+// freed pages asynchronously, pages freed before calling exhaust may become
+// allocatable after it returns, so callers must not free memory from the
+// memory file before calling exhaust.
+func testMemoryManagerWithExhaustibleMemory(ctx context.Context, t *testing.T) (*MemoryManager, func()) {
+	const name = "mm-test-memory"
+	memfd, err := memutil.CreateMemFD(name, unix.MFD_ALLOW_SEALING)
+	if err != nil {
+		t.Fatalf("CreateMemFD got err %v want nil", err)
+	}
+	memfile := os.NewFile(uintptr(memfd), name)
+	mf, err := pgalloc.NewMemoryFile(memfile, pgalloc.MemoryFileOpts{
+		DisableMemoryAccounting: true,
+	})
+	if err != nil {
+		memfile.Close()
+		t.Fatalf("NewMemoryFile got err %v want nil", err)
+	}
+	mm := testMemoryManager(ctx, t)
+	mm.mf = mf // mm has no mappings yet.
+
+	exhaust := func() {
+		t.Helper()
+		if _, err := unix.FcntlInt(uintptr(memfd), unix.F_ADD_SEALS, unix.F_SEAL_GROW); err != nil {
+			t.Fatalf("fcntl(F_ADD_SEALS, F_SEAL_GROW) got err %v want nil", err)
+		}
+		var frs []memmap.FileRange
+		t.Cleanup(func() {
+			for _, fr := range frs {
+				mf.DecRef(fr)
+			}
+		})
+		// Since mf can no longer grow, this terminates once all of its free
+		// pages are allocated. The allocated pages are never committed.
+		for length := uint64(1 << 30); length >= pageSize; length /= 2 {
+			for {
+				fr, err := mf.Allocate(length, pgalloc.AllocOpts{})
+				if err != nil {
+					break
+				}
+				frs = append(frs, fr)
+			}
+		}
+	}
+	return mm, exhaust
+}
+
+// TestForkCopyFailure tests that if Fork fails to copy pages for the child, it
+// releases the references that it took for the child, leaving the parent's
+// memory unchanged and usable.
+func TestForkCopyFailure(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// eagerForkCopy is memmap.MMapOpts.EagerForkCopy for the second page.
+		eagerForkCopy bool
+		// If pin is true, the second page is pinned.
+		pin bool
+	}{
+		{
+			name:          "EagerForkCopy",
+			eagerForkCopy: true,
+		},
+		{
+			name: "Pinned",
+			pin:  true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			// Used to exhaust memory later.
+			mm, exhaustMemory := testMemoryManagerWithExhaustibleMemory(ctx, t)
+			defer mm.DecUsers(ctx)
+
+			// Map a page that Fork marks COW, followed by a page that
+			// Fork must copy, so that Fork fails after taking a reference on
+			// the first page for the child. Map the pages separately, rather
+			// than replacing part of a larger mapping, since MMap populates
+			// small anonymous mappings, and replacing part of one would free
+			// memory before exhaustMemory.
+			const npages = 2
+			opts := memmap.MMapOpts{
+				Length:   pageSize,
+				Private:  true,
+				Perms:    hostarch.ReadWrite,
+				MaxPerms: hostarch.AnyAccess,
+			}
+			addr, err := mm.MMap(ctx, opts)
+			if err != nil {
+				t.Fatalf("MMap got err %v want nil", err)
+			}
+			copyAR := hostarch.AddrRange{
+				Start: addr + pageSizeAddr,
+				End:   addr + npages*pageSizeAddr,
+			}
+			opts.Addr = copyAR.Start
+			opts.Fixed = true
+			opts.EagerForkCopy = test.eagerForkCopy
+			if _, err := mm.MMap(ctx, opts); err != nil {
+				t.Fatalf("MMap got err %v want nil", err)
+			}
+			if test.pin {
+				prs, err := mm.Pin(ctx, copyAR, hostarch.ReadWrite, false /* ignorePermissions */)
+				if err != nil {
+					t.Fatalf("Pin got err %v want nil", err)
+				}
+				t.Cleanup(func() { Unpin(prs) })
+			}
+			preFork := bytes.Repeat([]byte{'A'}, npages*pageSizeInt)
+			if _, err := mm.CopyOut(ctx, addr, preFork, usermem.IOOpts{}); err != nil {
+				t.Fatalf("CopyOut got err %v want nil", err)
+			}
+
+			// Also map a MappingIdentity, on which Fork takes a reference for
+			// the child.
+			mf := pgalloc.MemoryFileFromContext(ctx)
+			fr, err := mf.Allocate(pageSize, pgalloc.AllocOpts{})
+			if err != nil {
+				t.Fatalf("Allocate got err %v want nil", err)
+			}
+			mappable := NewSpecialMappable("test_mappable", mf, fr)
+			defer mappable.DecRef(ctx)
+			if _, err := mm.MMap(ctx, memmap.MMapOpts{
+				Length:          pageSize,
+				MappingIdentity: mappable,
+				Mappable:        mappable,
+				Private:         true,
+				MaxPerms:        hostarch.AnyAccess,
+			}); err != nil {
+				t.Fatalf("MMap got err %v want nil", err)
+			}
+			wantRefs := mappable.ReadRefs()
+
+			// Prevent Fork from allocating memory to copy pages for the child.
+			exhaustMemory()
+			if mm2, err := mm.Fork(ctx); err == nil {
+				mm2.DecUsers(ctx)
+				t.Fatalf("Fork got err nil want non-nil")
+			}
+
+			if got := mappable.ReadRefs(); got != wantRefs {
+				t.Errorf("MappingIdentity has %d references after failed fork, want %d", got, wantRefs)
+			}
+			off, _ := pmaAt(t, mm, addr)
+			if !mm.mf.HasUniqueRef(memmap.FileRange{Start: off, End: off + pageSize}) {
+				t.Errorf("parent's copy-on-write page is still shared after failed fork")
+			}
+
+			// The parent's memory must be unchanged, and since the parent no
+			// longer shares its pages with the child, writing to them must not
+			// require allocating memory.
+			buf := make([]byte, npages*hostarch.PageSize)
+			if _, err := mm.CopyIn(ctx, addr, buf, usermem.IOOpts{}); err != nil {
+				t.Fatalf("CopyIn got err %v want nil", err)
+			}
+			if !bytes.Equal(buf, preFork) {
+				t.Errorf("parent read %q..., want %q...", buf[:4], preFork[:4])
+			}
+			if _, err := mm.CopyOut(ctx, addr, buf, usermem.IOOpts{}); err != nil {
+				t.Errorf("CopyOut got err %v want nil", err)
+			}
+		})
+	}
+}
+
+// TestEagerForkCopy tests that Fork gives the child a copy of pages in
+// EagerForkCopy mappings immediately, so that later writes by the parent do
+// not break COW, replacing the pages mapped by the parent.
+func TestEagerForkCopy(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	// Mirror the usertrap table: read/execute for the application, but
+	// written by the sentry with IgnorePermissions.
+	const npages = 2
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:        npages * pageSize,
+		Private:       true,
+		Perms:         hostarch.ReadExecute,
+		MaxPerms:      hostarch.AnyAccess,
+		EagerForkCopy: true,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	ignorePerms := usermem.IOOpts{IgnorePermissions: true}
+	preFork := bytes.Repeat([]byte{'A'}, npages*pageSizeInt)
+	if _, err := mm.CopyOut(ctx, addr, preFork, ignorePerms); err != nil {
+		t.Fatalf("CopyOut got err %v want nil", err)
+	}
+
+	offBefore, _ := pmaAt(t, mm, addr)
+
+	// Fork twice to check that the parent's pma remains eligible for eager
+	// copying after the first fork.
+	for i := 0; i < 2; i++ {
+		mm2, err := mm.Fork(ctx)
+		if err != nil {
+			t.Fatalf("Fork got err %v want nil", err)
+		}
+		defer mm2.DecUsers(ctx)
+
+		if _, needCOW := pmaAt(t, mm, addr); needCOW {
+			t.Errorf("parent pma is copy-on-write after fork")
+		}
+		childOff, childNeedCOW := pmaAt(t, mm2, addr)
+		if childNeedCOW {
+			t.Errorf("child pma is copy-on-write after fork")
+		}
+		if childOff == offBefore {
+			t.Errorf("child pma shares memory with the parent at offset %#x", childOff)
+		}
+
+		// The parent's writes must not break COW.
+		postFork := bytes.Repeat([]byte{'B' + byte(i)}, npages*pageSizeInt)
+		if _, err := mm.CopyOut(ctx, addr, postFork, ignorePerms); err != nil {
+			t.Fatalf("CopyOut got err %v want nil", err)
+		}
+		if off, _ := pmaAt(t, mm, addr); off != offBefore {
+			t.Errorf("parent pma moved from offset %#x to %#x after write", offBefore, off)
+		}
+
+		// The child's view must be unchanged.
+		childBuf := make([]byte, npages*hostarch.PageSize)
+		if _, err := mm2.CopyIn(ctx, addr, childBuf, usermem.IOOpts{}); err != nil {
+			t.Fatalf("CopyIn got err %v want nil", err)
+		}
+		if !bytes.Equal(childBuf, preFork) {
+			t.Errorf("child read %q..., want %q...", childBuf[:4], preFork[:4])
+		}
+		preFork = postFork
+	}
+}
+
+// TestEagerForkCopyAdjacentMappings tests that Fork only copies pages in
+// EagerForkCopy mappings for the child, and still makes pages in adjacent
+// mappings marked COW.
+func TestEagerForkCopyAdjacentMappings(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	// Map an EagerForkCopy mapping between two mappings with otherwise
+	// identical options, so that only EagerForkCopy distinguishes them.
+	const npages = 4
+	opts := memmap.MMapOpts{
+		Length:   npages * pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	}
+	addr, err := mm.MMap(ctx, opts)
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	eagerAR := hostarch.AddrRange{
+		Start: addr + pageSizeAddr,
+		End:   addr + (npages-1)*pageSizeAddr,
+	}
+	opts.Length = uint64(eagerAR.Length())
+	opts.Addr = eagerAR.Start
+	opts.Fixed = true
+	opts.Unmap = true
+	opts.EagerForkCopy = true
+	if _, err := mm.MMap(ctx, opts); err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	preFork := bytes.Repeat([]byte{'A'}, npages*pageSizeInt)
+	if _, err := mm.CopyOut(ctx, addr, preFork, usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyOut got err %v want nil", err)
+	}
+
+	mm2, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatalf("Fork got err %v want nil", err)
+	}
+	defer mm2.DecUsers(ctx)
+
+	// Only the parent's pages outside of the EagerForkCopy mapping should
+	// have been made copy-on-write.
+	for i := 0; i < npages; i++ {
+		pageAddr := addr + hostarch.Addr(i)*pageSizeAddr
+		wantCOW := !eagerAR.Contains(pageAddr)
+		if _, needCOW := pmaAt(t, mm, pageAddr); needCOW != wantCOW {
+			t.Errorf("parent pma for page %d: got needCOW %t want %t", i, needCOW, wantCOW)
+		}
+	}
+
+	// The child must see the pre-fork contents of all pages, and not the
+	// parent's post-fork writes.
+	postFork := bytes.Repeat([]byte{'B'}, npages*pageSizeInt)
+	if _, err := mm.CopyOut(ctx, addr, postFork, usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyOut got err %v want nil", err)
+	}
+	childBuf := make([]byte, npages*hostarch.PageSize)
+	if _, err := mm2.CopyIn(ctx, addr, childBuf, usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyIn got err %v want nil", err)
+	}
+	if !bytes.Equal(childBuf, preFork) {
+		t.Errorf("child read %q..., want %q...", childBuf[:4], preFork[:4])
+	}
+}
+
+// wantError reports a test error if err is not want. op describes the
+// operation that returned err.
+func wantError(t *testing.T, want *errors.Error, op string, err error) {
+	t.Helper()
+	if !linuxerr.Equals(want, err) {
+		t.Errorf("%s got err %v want %v", op, err, want)
+	}
+}
+
+// TestSealedMapping tests that application operations that would
+// modify a sealed vma fail with EPERM, without modifying other vmas in the
+// same range.
+func TestSealedMapping(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	// Map three unsealed pages, then replace the middle page with a sealed
+	// mapping.
+	base, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   3 * pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	sealedAddr := base + pageSizeAddr
+	if _, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   pageSize,
+		Addr:     sealedAddr,
+		Fixed:    true,
+		Unmap:    true,
+		Private:  true,
+		Perms:    hostarch.ReadExecute,
+		MaxPerms: hostarch.AnyAccess,
+		Sealed:   true,
+	}); err != nil {
+		t.Fatalf("MMap(Sealed) got err %v want nil", err)
+	}
+	all := 3 * pageSize
+
+	wantError(t, linuxerr.EPERM, "MUnmap(sealed)", mm.MUnmap(ctx, sealedAddr, pageSize))
+	wantError(t, linuxerr.EPERM, "MUnmap(all)", mm.MUnmap(ctx, base, all))
+	wantError(t, linuxerr.EPERM, "MProtect(sealed)", mm.MProtect(sealedAddr, pageSize, hostarch.ReadWrite, false))
+	wantError(t, linuxerr.EPERM, "MProtect(all)", mm.MProtect(base, all, hostarch.Read, false))
+	wantError(t, linuxerr.EPERM, "Decommit(sealed)", mm.Decommit(sealedAddr, pageSize))
+	wantError(t, linuxerr.EPERM, "SetDontFork(all)", mm.SetDontFork(base, all, true))
+	_, err = mm.MRemap(ctx, sealedAddr, pageSize, 2*pageSize, MRemapOpts{Move: MRemapMayMove})
+	wantError(t, linuxerr.EPERM, "MRemap(grow sealed)", err)
+	_, err = mm.MRemap(ctx, sealedAddr, 0, pageSize, MRemapOpts{Move: MRemapMayMove})
+	wantError(t, linuxerr.EPERM, "MRemap(copy sealed)", err)
+	_, err = mm.MRemap(ctx, base, pageSize, pageSize, MRemapOpts{Move: MRemapMustMove, NewAddr: sealedAddr})
+	wantError(t, linuxerr.EPERM, "MRemap(move onto sealed)", err)
+	_, err = mm.MMap(ctx, memmap.MMapOpts{
+		Length:   pageSize,
+		Addr:     sealedAddr,
+		Fixed:    true,
+		Unmap:    true,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	wantError(t, linuxerr.EPERM, "MMap(MAP_FIXED over sealed)", err)
+
+	// None of the above should have modified the unsealed neighbors.
+	b := []byte{'x'}
+	for _, addr := range []hostarch.Addr{base, base + 2*pageSizeAddr} {
+		if _, err := mm.CopyOut(ctx, addr, b, usermem.IOOpts{}); err != nil {
+			t.Errorf("CopyOut(%#x) got err %v want nil", addr, err)
+		}
+	}
+	mm.mappingMu.RLock()
+	dontfork := mm.vmas.FindSegment(base).ValuePtr().dontfork
+	mm.mappingMu.RUnlock()
+	if dontfork {
+		t.Errorf("unsealed vma became MADV_DONTFORK after failed SetDontFork")
+	}
+
+	// madvise operations are refused on sealed vmas, even ones that
+	// would be no-ops.
+	wantError(t, linuxerr.EPERM, "SetDontFork(sealed, false)", mm.SetDontFork(sealedAddr, pageSize, false))
+	wantError(t, linuxerr.EPERM, "SetVMAAnonName(sealed)", mm.SetVMAAnonName(sealedAddr, pageSize, "x", false))
+
+	// Operations that don't touch the sealed vma still work.
+	if err := mm.MUnmap(ctx, base, pageSize); err != nil {
+		t.Errorf("MUnmap(unsealed neighbor) got err %v want nil", err)
+	}
+
+	// Seals are inherited across fork.
+	mm2, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatalf("Fork got err %v want nil", err)
+	}
+	defer mm2.DecUsers(ctx)
+	wantError(t, linuxerr.EPERM, "child MUnmap(sealed)", mm2.MUnmap(ctx, sealedAddr, pageSize))
+}
+
+// gatedReaderAt blocks reads past offset from until `gate` is closed.
+type gatedReaderAt struct {
+	io.ReaderAt
+	from int64
+	gate chan struct{}
+}
+
+// ReadAt implements `io.ReaderAt.ReadAt`.
+func (g *gatedReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off+int64(len(p)) > g.from {
+		<-g.gate
+	}
+	return g.ReaderAt.ReadAt(p, off)
+}
+
+func newTestMemoryFile(t *testing.T) *pgalloc.MemoryFile {
+	memfd, err := memutil.CreateMemFD("mm-test-memory", 0)
+	if err != nil {
+		t.Fatalf("CreateMemFD: got err %v, want nil", err)
+	}
+	memfile := os.NewFile(uintptr(memfd), "mm-test-memory")
+	mf, err := pgalloc.NewMemoryFile(memfile, pgalloc.MemoryFileOpts{
+		DisableMemoryAccounting: true,
+	})
+	if err != nil {
+		memfile.Close()
+		t.Fatalf("NewMemoryFile: got err %v, want nil", err)
+	}
+	t.Cleanup(mf.Destroy)
+	return mf
+}
+
+// TestIODuringAsyncPageLoad tests that I/O to part of a pma whose pages are
+// being loaded asynchronously does not wait for the rest of the pma to load.
+func TestIODuringAsyncPageLoad(t *testing.T) {
+	const (
+		size  = 2 * asyncLoadMapUnit
+		gated = asyncLoadMapUnit
+	)
+	ctx := contexttest.Context(t)
+
+	src := newTestMemoryFile(t)
+	fr, err := src.Allocate(size, pgalloc.AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatalf("Allocate got err %v want nil", err)
+	}
+	if _, err := unix.Pwrite(src.FD(), bytes.Repeat([]byte{1}, size), int64(fr.Start)); err != nil {
+		t.Fatalf("Pwrite got err %v want nil", err)
+	}
+	var metadata, pages bytes.Buffer
+	saveDone := make(chan error, 1)
+	apfs, err := pgalloc.StartAsyncPagesFileSave(stateio.NewIOWriter(&pages, 1<<20, 1, 1), func(err error) { saveDone <- err })
+	if err != nil {
+		t.Fatalf("StartAsyncPagesFileSave got err %v want nil", err)
+	}
+	if err := src.SaveTo(ctx, &metadata, &pgalloc.SaveOpts{PagesFile: apfs}); err != nil {
+		t.Fatalf("SaveTo got err %v want nil", err)
+	}
+	apfs.MemoryFilesDone()
+	if err := <-saveDone; err != nil {
+		t.Fatalf("async page save got err %v want nil", err)
+	}
+
+	mf := newTestMemoryFile(t)
+	gate := make(chan struct{})
+	loadDone := make(chan error, 1)
+	apfl, err := pgalloc.StartAsyncPagesFileLoad(stateio.NewIOReader(&gatedReaderAt{bytes.NewReader(pages.Bytes()), gated, gate}, 1<<20, 1, 2), func(err error) { loadDone <- err }, nil, pgalloc.AsyncPagesFileLoadOpts{})
+	if err != nil {
+		t.Fatalf("StartAsyncPagesFileLoad got err %v want nil", err)
+	}
+	if err := mf.LoadFrom(ctx, &metadata, &pgalloc.LoadOpts{PagesFile: apfl}); err != nil {
+		t.Fatalf("LoadFrom got err %v want nil", err)
+	}
+	apfl.MemoryFilesDone()
+
+	// Map the restored pages with a single pma.
+	mm := testMemoryManager(ctx, t)
+	mm.mf = mf // mm has no mappings yet.
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   size,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	ar := hostarch.AddrRange{addr, addr + size}
+	mm.activeMu.Lock()
+	mm.pmas.Insert(mm.pmas.FindGap(ar.Start), ar, pma{
+		file:           mf,
+		off:            fr.Start,
+		translatePerms: hostarch.AnyAccess,
+		effectivePerms: hostarch.ReadWrite,
+		maxPerms:       hostarch.AnyAccess,
+		private:        true,
+	})
+	mm.addRSSLocked(ar)
+	mm.activeMu.Unlock()
+
+	// I/O to pages past offset gated waits until gate is closed, but should
+	// not block concurrent I/O to other pages.
+	gatedErr := make(chan error, 1)
+	go func() {
+		_, err := mm.CopyIn(ctx, addr+gated+pageSizeAddr, make([]byte, 8), usermem.IOOpts{})
+		gatedErr <- err
+	}()
+	timer := time.AfterFunc(10*time.Second, func() {
+		t.Errorf("CopyIn waited for pages past offset %#x", gated)
+		close(gate)
+	})
+	b := make([]byte, 8)
+	for end := time.Now().Add(100 * time.Millisecond); time.Now().Before(end); {
+		if _, err = mm.CopyIn(ctx, addr+pageSizeAddr, b, usermem.IOOpts{}); err != nil {
+			break
+		}
+	}
+	if timer.Stop() {
+		close(gate)
+	}
+	if err := <-gatedErr; err != nil {
+		t.Errorf("CopyIn past offset %#x got err %v want nil", gated, err)
+	}
+	if err := <-loadDone; err != nil {
+		t.Errorf("async page load got err %v want nil", err)
+	}
+	if err != nil {
+		t.Fatalf("CopyIn got err %v want nil", err)
+	}
+	if want := bytes.Repeat([]byte{1}, len(b)); !bytes.Equal(b, want) {
+		t.Errorf("CopyIn got %v want %v", b, want)
+	}
+}
+
+type bufferedIOFallbackFile struct {
+	*pgalloc.MemoryFile
+}
+
+func (f *bufferedIOFallbackFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
+	return safemem.BlockSeq{}, memmap.BufferedIOFallbackErr{}
+}
+
+func (f *bufferedIOFallbackFile) BufferReadAt(off uint64, dst []byte) (uint64, error) {
+	ims, err := f.MemoryFile.MapInternal(memmap.FileRange{Start: off, End: off + uint64(len(dst))}, hostarch.Read)
+	if err != nil {
+		return 0, err
+	}
+	return safemem.CopySeq(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(dst)), ims)
+}
+
+func (f *bufferedIOFallbackFile) BufferWriteAt(off uint64, src []byte) (uint64, error) {
+	ims, err := f.MemoryFile.MapInternal(memmap.FileRange{Start: off, End: off + uint64(len(src))}, hostarch.Write)
+	if err != nil {
+		return 0, err
+	}
+	return safemem.CopySeq(ims, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(src)))
+}
+
+type bufferedIOFallbackMappable struct {
+	*SpecialMappable
+	file *bufferedIOFallbackFile
+}
+
+func (m *bufferedIOFallbackMappable) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
+	ts, err := m.SpecialMappable.Translate(ctx, required, optional, at)
+	for i := range ts {
+		ts[i].File = m.file
+	}
+	return ts, err
+}
+
+// TestEnsurePMAsExistBufferedIOFallback tests that EnsurePMAsExist doesn't
+// modify the contents of a mapping whose memmap.File requires buffered I/O.
+func TestEnsurePMAsExistBufferedIOFallback(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	fr, err := mf.Allocate(pageSize, pgalloc.AllocOpts{})
+	if err != nil {
+		t.Fatalf("failed to allocate memory file range: %v", err)
+	}
+	want := bytes.Repeat([]byte{0xa5}, pageSizeInt)
+	ims, err := mf.MapInternal(fr, hostarch.Write)
+	if err != nil {
+		t.Fatalf("MapInternal got err %v want nil", err)
+	}
+	if _, err := safemem.CopySeq(ims, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(want))); err != nil {
+		t.Fatalf("failed to fill memory file range: %v", err)
+	}
+
+	mappable := &bufferedIOFallbackMappable{
+		SpecialMappable: NewSpecialMappable("buffered_fallback", mf, fr),
+		file:            &bufferedIOFallbackFile{MemoryFile: mf},
+	}
+	defer mappable.DecRef(ctx)
+
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:          pageSize,
+		MappingIdentity: mappable,
+		Mappable:        mappable,
+		Private:         false,
+		Perms:           hostarch.ReadWrite,
+		MaxPerms:        hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+
+	n, err := mm.EnsurePMAsExist(ctx, addr, int64(pageSize), usermem.IOOpts{})
+	if err != nil || n != int64(pageSize) {
+		t.Fatalf("EnsurePMAsExist(%d) got (%d, %v), want (%d, nil)", pageSize, n, err, pageSize)
+	}
+
+	got := make([]byte, pageSizeInt)
+	ims, err = mf.MapInternal(fr, hostarch.Read)
+	if err != nil {
+		t.Fatalf("MapInternal got err %v want nil", err)
+	}
+	if _, err := safemem.CopySeq(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(got)), ims); err != nil {
+		t.Fatalf("failed to read memory file range: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("EnsurePMAsExist modified mapped file contents: got %#x..., want %#x...", got[:4], want[:4])
+	}
+}
+
+// TestGetByteSlicePtrZeroed tests that getByteSlicePtr returns zero-filled
+// slices, including when it recycles a slice passed to putByteSlicePtr.
+//
+// sync.Pool doesn't guarantee that Get returns a slice that was just Put (for
+// example, it randomly drops items when the race detector is enabled), so this
+// test may not exercise recycling on every iteration. It never fails spuriously.
+func TestGetByteSlicePtrZeroed(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		dirty := getByteSlicePtr(pageSizeInt)
+		for j := range *dirty {
+			(*dirty)[j] = 0xfe
+		}
+		putByteSlicePtr(dirty)
+
+		s := getByteSlicePtr(pageSizeInt)
+		for j, b := range *s {
+			if b != 0 {
+				putByteSlicePtr(s)
+				t.Fatalf("getByteSlicePtr returned non-zero byte %#x at index %d", b, j)
+			}
+		}
+		putByteSlicePtr(s)
 	}
 }

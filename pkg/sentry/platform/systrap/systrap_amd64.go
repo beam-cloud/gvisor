@@ -14,13 +14,9 @@
 
 package systrap
 
-import (
-	"gvisor.dev/gvisor/pkg/sentry/arch"
-)
-
-func stackPointer(r *arch.Registers) uintptr {
-	return uintptr(r.Rsp)
-}
+// initStubArchGlobals initializes arch-specific stub globals. On amd64, the
+// stub layout is fixed at build time.
+func initStubArchGlobals(stubSysmsg []byte) {}
 
 // nominalTSCFreq is the assumed frequency in Hz of the x86 TSC read by
 // cputicks(). The TSC is invariant (it ticks at a fixed reference rate
@@ -33,17 +29,8 @@ func cputicksFreq() uint64 {
 	return nominalTSCFreq
 }
 
-// x86 use the fs_base register to store the TLS pointer which can be
-// get/set in "func (t *thread) get/setRegs(regs *arch.Registers)".
-// So both of the get/setTLS() operations are noop here.
-
-// getTLS gets the thread local storage register.
-func (t *thread) getTLS(tls *uint64) error {
-	return nil
-}
-
-// setTLS sets the thread local storage register.
-func (t *thread) setTLS(tls *uint64) error {
+// disablePointerAuth has no effect on amd64.
+func (t *thread) disablePointerAuth() error {
 	return nil
 }
 

@@ -18,11 +18,11 @@
 //
 //	EpollInstance.interestMu
 //		FileDescription.epollMu
-//		  Locks acquired by FilesystemImpl/DentryImpl/FileDescriptionImpl methods (except FilesystemImpl.PrependPath, FilesystemImpl.IsDescendant, DentryImpl.InotifyWithParent)
+//		  Locks acquired by FilesystemImpl/DentryImpl/FileDescriptionImpl methods (except FilesystemImpl.PrependPath, FilesystemImpl.IsDescendant, FilesystemImpl.WalkAncestors, DentryImpl.InotifyWithParent)
 //		    VirtualFilesystem.mountMu
 //		      Dentry.mu
 //		        Locks acquired by FilesystemImpls between Prepare{Delete,Rename}Dentry and Commit{Delete,Rename*}Dentry
-//		          Locks acquired by FilesystemImpl.PrependPath, FilesystemImpl.IsDescendant, DentryImpl.InotifyWithParent (typically genericfstree.Filesystem.ancestryMu)
+//		          Locks acquired by FilesystemImpl.PrependPath, FilesystemImpl.IsDescendant, FilesystemImpl.WalkAncestors, DentryImpl.InotifyWithParent (typically genericfstree.Filesystem.ancestryMu)
 //		      VirtualFilesystem.filesystemsMu
 //		    fdnotifier.notifier.mu
 //		      EpollInstance.readyMu
@@ -39,6 +39,7 @@ package vfs
 import (
 	"fmt"
 	"path"
+	"strings"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -100,6 +101,17 @@ type VirtualFilesystem struct {
 	// lastMountNamespaceID is accessed using atomic memory operations.
 	lastMountNamespaceID atomicbitops.Uint64
 
+	// MountMax is the maximum number of mounts allowed in a mount namespace.
+	// Configurable by userspace via /proc/sys/fs/mount-max.
+	MountMax atomicbitops.Int32
+
+	// numFiles is the number of live file descriptions: those for which
+	// FileDescription.Init has succeeded and whose last reference has not been
+	// dropped. numFiles is accessed using atomic memory operations.
+	//
+	// numFiles is analogous to Linux's nr_files (fs/file_table.c).
+	numFiles atomicbitops.Int64
+
 	// anonMount is a Mount, not included in mounts or mountpoints,
 	// representing an anonFilesystem. anonMount is used to back
 	// VirtualDentries returned by VirtualFilesystem.NewAnonVirtualDentry().
@@ -115,8 +127,13 @@ type VirtualFilesystem struct {
 
 	// dynCharDevMajorUsed contains all allocated dynamic character device
 	// major numbers. dynCharDevMajor is protected by dynCharDevMajorMu.
-	dynCharDevMajorMu   sync.Mutex `state:"nosave"`
-	dynCharDevMajorUsed map[uint32]struct{}
+	//
+	// dynCharDevMajorShared maps keys passed to
+	// GetSharedDynamicCharDevMajor() to the major number allocated for that
+	// key. dynCharDevMajorShared is protected by dynCharDevMajorMu.
+	dynCharDevMajorMu     sync.Mutex `state:"nosave"`
+	dynCharDevMajorUsed   map[uint32]struct{}
+	dynCharDevMajorShared map[SharedDynamicCharDevMajorKey]uint32
 
 	// anonBlockDevMinor contains all allocated anonymous block device minor
 	// numbers. anonBlockDevMinorNext is a lower bound for the smallest
@@ -148,6 +165,26 @@ type VirtualFilesystem struct {
 	//
 	// +checklocks:mountMu
 	toDecRef map[refs.RefCounter]int
+
+	// renameState tracks rename operations anywhere in the VFS tree.
+	//
+	// The high 32 bits store a sequence counter that is incremented
+	// whenever a rename operation begins, successful or not.
+	// The low 32 bits store the number of currently in-progress renames
+	// VFS-wide.
+	renameState atomicbitops.Uint64
+}
+
+const renameInProgressMask = 1<<32 - 1
+
+func packRenameState(seq, inProgress uint32) uint64 {
+	return (uint64(seq) << 32) | uint64(inProgress)
+}
+
+func unpackRenameState(state uint64) (seq, inProgress uint32) {
+	seq = uint32(state >> 32)
+	inProgress = uint32(state & renameInProgressMask)
+	return
 }
 
 // Init initializes a new VirtualFilesystem with no mounts or FilesystemTypes.
@@ -158,12 +195,14 @@ func (vfs *VirtualFilesystem) Init(ctx context.Context) error {
 	vfs.mountpoints = make(map[*Dentry]map[*Mount]struct{})
 	vfs.devices = make(map[devTuple]*registeredDevice)
 	vfs.dynCharDevMajorUsed = make(map[uint32]struct{})
+	vfs.dynCharDevMajorShared = make(map[SharedDynamicCharDevMajorKey]uint32)
 	vfs.anonBlockDevMinorNext = 1
 	vfs.anonBlockDevMinor = make(map[uint32]struct{})
 	vfs.fsTypes = make(map[string]*registeredFilesystemType)
 	vfs.filesystems = make(map[*Filesystem]struct{})
 	vfs.mounts.Init()
 	vfs.groupIDBitmap = bitmap.New(1024)
+	vfs.MountMax.Store(DefaultMountMax)
 	vfs.mountMu.Lock()
 	vfs.toDecRef = make(map[refs.RefCounter]int)
 	vfs.mountMu.Unlock()
@@ -180,7 +219,7 @@ func (vfs *VirtualFilesystem) Init(ctx context.Context) error {
 	}
 	anonfs.vfsfs.Init(vfs, &anonFilesystemType{}, &anonfs)
 	defer anonfs.vfsfs.DecRef(ctx)
-	anonMount := vfs.NewDisconnectedMount(&anonfs.vfsfs, nil, &MountOptions{})
+	anonMount := vfs.NewDisconnectedMount(&anonfs.vfsfs, nil, &MountOptions{Internal: true})
 	vfs.anonMount = anonMount
 
 	return nil
@@ -207,14 +246,16 @@ type PathOperation struct {
 	// Root is the VFS root. References on Root are borrowed from the provider
 	// of the PathOperation.
 	//
-	// Invariants: Root.Ok().
+	// Invariants: Root.Ok(). If ResolveFlags contains RESOLVE_BENEATH,
+	// then !Path.Absolute.
 	Root VirtualDentry
 
 	// Start is the starting point for the path traversal. References on Start
 	// are borrowed from the provider of the PathOperation (i.e. the caller of
 	// the VFS method to which the PathOperation was passed).
 	//
-	// Invariants: Start.Ok(). If Path.Absolute, then Start == Root.
+	// Invariants: Start.Ok(). If Path.Absolute and ResolveFlags does not contain
+	// RESOLVE_IN_ROOT, then Start == Root.
 	Start VirtualDentry
 
 	// Path is the pathname traversed by this operation.
@@ -224,11 +265,24 @@ type PathOperation struct {
 	// path component represents a symbolic link, the symbolic link should be
 	// followed.
 	FollowFinalSymlink bool
+
+	// ResolveFlags specifies extra RESOLVE_* flags for the traversal.
+	ResolveFlags uint64
+}
+
+// scoped indicates whether pop represents a scoped path operation.
+func (pop *PathOperation) scoped() bool {
+	return pop.ResolveFlags&(linux.RESOLVE_BENEATH|linux.RESOLVE_IN_ROOT) != 0
 }
 
 // AccessAt checks whether a user with creds has access to the file at
 // the given path.
 func (vfs *VirtualFilesystem) AccessAt(ctx context.Context, creds *auth.Credentials, ats AccessTypes, pop *PathOperation) error {
+	if pop.scoped() {
+		// This method does not support scoped path resolution.
+		return linuxerr.EINVAL
+	}
+
 	rp := vfs.getResolvingPath(creds, pop)
 	defer rp.Release(ctx)
 	for {
@@ -260,6 +314,10 @@ func (vfs *VirtualFilesystem) GetDentryAt(ctx context.Context, creds *auth.Crede
 				mount:  rp.mount,
 				dentry: d,
 			}
+			if err := rp.finalizeScoped(ctx, vd); err != nil {
+				d.DecRef(ctx)
+				return VirtualDentry{}, err
+			}
 			rp.mount.IncRef()
 			return vd, nil
 		}
@@ -271,6 +329,11 @@ func (vfs *VirtualFilesystem) GetDentryAt(ctx context.Context, creds *auth.Crede
 
 // Preconditions: pop.Path.Begin.Ok().
 func (vfs *VirtualFilesystem) getParentDirAndName(ctx context.Context, creds *auth.Credentials, pop *PathOperation) (VirtualDentry, string, error) {
+	if pop.scoped() {
+		// This method does not support scoped path resolution.
+		return VirtualDentry{}, "", linuxerr.EINVAL
+	}
+
 	rp := vfs.getResolvingPath(creds, pop)
 	defer rp.Release(ctx)
 	for {
@@ -301,6 +364,11 @@ func (vfs *VirtualFilesystem) getParentDirAndName(ctx context.Context, creds *au
 // LinkAt creates a hard link at newpop representing the existing file at
 // oldpop.
 func (vfs *VirtualFilesystem) LinkAt(ctx context.Context, creds *auth.Credentials, oldpop, newpop *PathOperation) error {
+	if oldpop.scoped() || newpop.scoped() {
+		// This method does not support scoped path resolution.
+		return linuxerr.EINVAL
+	}
+
 	oldVD, err := vfs.GetDentryAt(ctx, creds, oldpop, &GetDentryOptions{})
 	if err != nil {
 		return err
@@ -325,8 +393,14 @@ func (vfs *VirtualFilesystem) LinkAt(ctx context.Context, creds *auth.Credential
 		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
 			return err
 		}
+		if err := rp.checkLandlockGate(LandlockOpLink, landlockMakeAccessFS); err != nil {
+			oldVD.DecRef(ctx)
+			return err
+		}
+		rp.flags &^= rpflagsLandlockChecked
 		err := rp.mount.fs.impl.LinkAt(ctx, rp, oldVD)
 		if err == nil {
+			rp.warnIfLandlockUnchecked(ctx, "LinkAt")
 			oldVD.DecRef(ctx)
 			return nil
 		}
@@ -344,6 +418,11 @@ func (vfs *VirtualFilesystem) LinkAt(ctx context.Context, creds *auth.Credential
 
 // MkdirAt creates a directory at the given path.
 func (vfs *VirtualFilesystem) MkdirAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *MkdirOptions) error {
+	if pop.scoped() {
+		// This method does not support scoped path resolution.
+		return linuxerr.EINVAL
+	}
+
 	if !pop.Path.Begin.Ok() {
 		// pop.Path should not be empty in operations that create/delete files.
 		// This is consistent with mkdirat(dirfd, "", mode).
@@ -366,8 +445,13 @@ func (vfs *VirtualFilesystem) MkdirAt(ctx context.Context, creds *auth.Credentia
 		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
 			return err
 		}
+		if err := rp.checkLandlockGate(LandlockOpMkdir, linux.LANDLOCK_ACCESS_FS_MAKE_DIR); err != nil {
+			return err
+		}
+		rp.flags &^= rpflagsLandlockChecked
 		err := rp.mount.fs.impl.MkdirAt(ctx, rp, *opts)
 		if err == nil {
+			rp.warnIfLandlockUnchecked(ctx, "MkdirAt")
 			return nil
 		}
 		if checkInvariants {
@@ -383,7 +467,17 @@ func (vfs *VirtualFilesystem) MkdirAt(ctx context.Context, creds *auth.Credentia
 
 // MknodAt creates a file of the given mode at the given path. It returns an
 // error from the linuxerr package.
+//
+// The caller checks CheckMknodCapability for creds without a Landlock domain.
+// For creds with a domain, the FilesystemImpl checks it, in
+// ResolvingPath.CheckLandlockMknod; MknodAt fails with EPERM, without calling
+// a FilesystemImpl that makes no such check, if creds lack the capability.
 func (vfs *VirtualFilesystem) MknodAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *MknodOptions) error {
+	if pop.scoped() {
+		// This method does not support scoped path resolution.
+		return linuxerr.EINVAL
+	}
+
 	if !pop.Path.Begin.Ok() {
 		// pop.Path should not be empty in operations that create/delete files.
 		// This is consistent with mknodat(dirfd, "", mode, dev).
@@ -397,14 +491,31 @@ func (vfs *VirtualFilesystem) MknodAt(ctx context.Context, creds *auth.Credentia
 		return linuxerr.EINVAL
 	}
 
+	// capErr is the capability error of a caller with a Landlock domain, which
+	// the FilesystemImpl reports in ResolvingPath.CheckLandlockMknod.
+	var capErr error
+	if LandlockDomainOf(creds) != nil {
+		capErr = CheckMknodCapability(creds, opts)
+	}
 	rp := vfs.getResolvingPath(creds, pop)
 	defer rp.Release(ctx)
 	for {
 		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
 			return err
 		}
+		if err := rp.checkLandlockGate(LandlockOpMknod, landlockAccessFSForCreate(LandlockFileType(opts.Mode, opts.DevMajor, opts.DevMinor))); err != nil {
+			return err
+		}
+		if capErr != nil && !rp.landlockChecksOp(LandlockOpMknod) {
+			return capErr
+		}
+		rp.flags &^= rpflagsLandlockChecked
 		err := rp.mount.fs.impl.MknodAt(ctx, rp, *opts)
 		if err == nil {
+			rp.warnIfLandlockUnchecked(ctx, "MknodAt")
+			if capErr != nil {
+				rp.warnLandlock(ctx, fmt.Sprintf("%T.MknodAt created a file without the caller's capability: %v", rp.mount.fs.impl, capErr))
+			}
 			return nil
 		}
 		if checkInvariants {
@@ -420,6 +531,11 @@ func (vfs *VirtualFilesystem) MknodAt(ctx context.Context, creds *auth.Credentia
 
 // OpenAt returns a FileDescription providing access to the file at the given
 // path. A reference is taken on the returned FileDescription.
+//
+// If creds have a Landlock domain, OpenAt fails with EACCES, and closes the
+// new file, when the FilesystemImpl opens a file without checking the open
+// against the domain (see ResolvingPath.CheckLandlockOpen and
+// ResolvingPath.CheckLandlockCreateOpen).
 func (vfs *VirtualFilesystem) OpenAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *OpenOptions) (*FileDescription, error) {
 	fsmetric.Opens.Increment()
 
@@ -429,7 +545,8 @@ func (vfs *VirtualFilesystem) OpenAt(ctx context.Context, creds *auth.Credential
 	//		handled outside of VFS.
 	//
 	//	- Unknown flags.
-	opts.Flags &= linux.O_ACCMODE | linux.O_CREAT | linux.O_EXCL | linux.O_NOCTTY | linux.O_TRUNC | linux.O_APPEND | linux.O_NONBLOCK | linux.O_DSYNC | linux.O_ASYNC | linux.O_DIRECT | linux.O_LARGEFILE | linux.O_DIRECTORY | linux.O_NOFOLLOW | linux.O_NOATIME | linux.O_SYNC | linux.O_PATH | linux.O_TMPFILE
+	opts.Flags &^= linux.O_CLOEXEC
+	opts.Flags &= linux.ValidOpenFlags
 	// Linux's __O_SYNC (which we call linux.O_SYNC) implies O_DSYNC.
 	if opts.Flags&linux.O_SYNC != 0 {
 		opts.Flags |= linux.O_DSYNC
@@ -450,7 +567,7 @@ func (vfs *VirtualFilesystem) OpenAt(ctx context.Context, creds *auth.Credential
 	}
 	// O_PATH causes most other flags to be ignored.
 	if opts.Flags&linux.O_PATH != 0 {
-		opts.Flags &= linux.O_DIRECTORY | linux.O_NOFOLLOW | linux.O_PATH
+		opts.Flags &= linux.ValidOPathFlags
 	}
 	// "On Linux, the following bits are also honored in mode: [S_ISUID,
 	// S_ISGID, S_ISVTX]" - open(2)
@@ -471,8 +588,26 @@ func (vfs *VirtualFilesystem) OpenAt(ctx context.Context, creds *auth.Credential
 		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
 			return nil, err
 		}
+		if err := rp.checkLandlockGate(LandlockOpOpen, landlockOpenAccessFS); err != nil {
+			return nil, err
+		}
+		rp.flags &^= rpflagsLandlockChecked
 		fd, err := rp.mount.fs.impl.OpenAt(ctx, rp, *opts)
 		if err == nil {
+			if rp.flags&rpflagsLandlockChecked == 0 && LandlockDomainOf(creds) != nil {
+				ctx.Warningf("%T.OpenAt opened a file without checking it against the caller's Landlock domain", rp.mount.fs.impl)
+				fd.DecRef(ctx)
+				return nil, linuxerr.EACCES
+			}
+			// fd is released on each failure below rather than by a deferred
+			// call: a defer in this loop would be allocated on the heap for
+			// every open, and would keep the compiler from inlining the
+			// deferred release of rp above.
+			if err := rp.finalizeScoped(ctx, fd.VirtualDentry()); err != nil {
+				fd.DecRef(ctx)
+				return nil, err
+			}
+
 			if opts.FileExec {
 				if fd.Mount().Options().Flags.NoExec {
 					fd.DecRef(ctx)
@@ -510,6 +645,11 @@ func (vfs *VirtualFilesystem) OpenAt(ctx context.Context, creds *auth.Credential
 
 // ReadlinkAt returns the target of the symbolic link at the given path.
 func (vfs *VirtualFilesystem) ReadlinkAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation) (string, error) {
+	if pop.scoped() {
+		// This method does not support scoped path resolution.
+		return "", linuxerr.EINVAL
+	}
+
 	rp := vfs.getResolvingPath(creds, pop)
 	defer rp.Release(ctx)
 	for {
@@ -528,6 +668,11 @@ func (vfs *VirtualFilesystem) ReadlinkAt(ctx context.Context, creds *auth.Creden
 
 // RenameAt renames the file at oldpop to newpop.
 func (vfs *VirtualFilesystem) RenameAt(ctx context.Context, creds *auth.Credentials, oldpop, newpop *PathOperation, opts *RenameOptions) error {
+	if oldpop.scoped() || newpop.scoped() {
+		// This method does not support scoped path resolution.
+		return linuxerr.EINVAL
+	}
+
 	if !oldpop.Path.Begin.Ok() {
 		if oldpop.Path.Absolute {
 			return linuxerr.EBUSY
@@ -571,8 +716,14 @@ func (vfs *VirtualFilesystem) RenameAt(ctx context.Context, creds *auth.Credenti
 		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
 			return err
 		}
+		if err := rp.checkLandlockGate(LandlockOpRename, landlockMakeAccessFS|landlockRemoveAccessFS); err != nil {
+			oldParentVD.DecRef(ctx)
+			return err
+		}
+		rp.flags &^= rpflagsLandlockChecked
 		err := rp.mount.fs.impl.RenameAt(ctx, rp, oldParentVD, oldName, renameOpts)
 		if err == nil {
+			rp.warnIfLandlockUnchecked(ctx, "RenameAt")
 			oldParentVD.DecRef(ctx)
 			return nil
 		}
@@ -590,6 +741,11 @@ func (vfs *VirtualFilesystem) RenameAt(ctx context.Context, creds *auth.Credenti
 
 // RmdirAt removes the directory at the given path.
 func (vfs *VirtualFilesystem) RmdirAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation) error {
+	if pop.scoped() {
+		// This method does not support scoped path resolution.
+		return linuxerr.EINVAL
+	}
+
 	if !pop.Path.Begin.Ok() {
 		// pop.Path should not be empty in operations that create/delete files.
 		// This is consistent with unlinkat(dirfd, "", AT_REMOVEDIR).
@@ -609,8 +765,13 @@ func (vfs *VirtualFilesystem) RmdirAt(ctx context.Context, creds *auth.Credentia
 		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
 			return err
 		}
+		if err := rp.checkLandlockGate(LandlockOpRmdir, linux.LANDLOCK_ACCESS_FS_REMOVE_DIR); err != nil {
+			return err
+		}
+		rp.flags &^= rpflagsLandlockChecked
 		err := rp.mount.fs.impl.RmdirAt(ctx, rp)
 		if err == nil {
+			rp.warnIfLandlockUnchecked(ctx, "RmdirAt")
 			return nil
 		}
 		if checkInvariants {
@@ -626,6 +787,11 @@ func (vfs *VirtualFilesystem) RmdirAt(ctx context.Context, creds *auth.Credentia
 
 // SetStatAt changes metadata for the file at the given path.
 func (vfs *VirtualFilesystem) SetStatAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *SetStatOptions) error {
+	if pop.scoped() {
+		// This method does not support scoped path resolution.
+		return linuxerr.EINVAL
+	}
+
 	rp := vfs.getResolvingPath(creds, pop)
 	defer rp.Release(ctx)
 	for {
@@ -644,6 +810,11 @@ func (vfs *VirtualFilesystem) SetStatAt(ctx context.Context, creds *auth.Credent
 
 // StatAt returns metadata for the file at the given path.
 func (vfs *VirtualFilesystem) StatAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *StatOptions) (linux.Statx, error) {
+	if pop.scoped() {
+		// This method does not support scoped path resolution.
+		return linux.Statx{}, linuxerr.EINVAL
+	}
+
 	rp := vfs.getResolvingPath(creds, pop)
 	defer rp.Release(ctx)
 	for {
@@ -667,6 +838,11 @@ func (vfs *VirtualFilesystem) StatAt(ctx context.Context, creds *auth.Credential
 // StatFSAt returns metadata for the filesystem containing the file at the
 // given path.
 func (vfs *VirtualFilesystem) StatFSAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation) (linux.Statfs, error) {
+	if pop.scoped() {
+		// This method does not support scoped path resolution.
+		return linux.Statfs{}, linuxerr.EINVAL
+	}
+
 	rp := vfs.getResolvingPath(creds, pop)
 	defer rp.Release(ctx)
 	for {
@@ -686,6 +862,11 @@ func (vfs *VirtualFilesystem) StatFSAt(ctx context.Context, creds *auth.Credenti
 
 // SymlinkAt creates a symbolic link at the given path with the given target.
 func (vfs *VirtualFilesystem) SymlinkAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, target string) error {
+	if pop.scoped() {
+		// This method does not support scoped path resolution.
+		return linuxerr.EINVAL
+	}
+
 	if !pop.Path.Begin.Ok() {
 		// pop.Path should not be empty in operations that create/delete files.
 		// This is consistent with symlinkat(oldpath, newdirfd, "").
@@ -705,8 +886,13 @@ func (vfs *VirtualFilesystem) SymlinkAt(ctx context.Context, creds *auth.Credent
 		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
 			return err
 		}
+		if err := rp.checkLandlockGate(LandlockOpSymlink, linux.LANDLOCK_ACCESS_FS_MAKE_SYM); err != nil {
+			return err
+		}
+		rp.flags &^= rpflagsLandlockChecked
 		err := rp.mount.fs.impl.SymlinkAt(ctx, rp, target)
 		if err == nil {
+			rp.warnIfLandlockUnchecked(ctx, "SymlinkAt")
 			return nil
 		}
 		if checkInvariants {
@@ -722,6 +908,11 @@ func (vfs *VirtualFilesystem) SymlinkAt(ctx context.Context, creds *auth.Credent
 
 // UnlinkAt deletes the non-directory file at the given path.
 func (vfs *VirtualFilesystem) UnlinkAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation) error {
+	if pop.scoped() {
+		// This method does not support scoped path resolution.
+		return linuxerr.EINVAL
+	}
+
 	if !pop.Path.Begin.Ok() {
 		// pop.Path should not be empty in operations that create/delete files.
 		// This is consistent with unlinkat(dirfd, "", 0).
@@ -741,8 +932,13 @@ func (vfs *VirtualFilesystem) UnlinkAt(ctx context.Context, creds *auth.Credenti
 		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
 			return err
 		}
+		if err := rp.checkLandlockGate(LandlockOpUnlink, linux.LANDLOCK_ACCESS_FS_REMOVE_FILE); err != nil {
+			return err
+		}
+		rp.flags &^= rpflagsLandlockChecked
 		err := rp.mount.fs.impl.UnlinkAt(ctx, rp)
 		if err == nil {
+			rp.warnIfLandlockUnchecked(ctx, "UnlinkAt")
 			return nil
 		}
 		if checkInvariants {
@@ -758,6 +954,11 @@ func (vfs *VirtualFilesystem) UnlinkAt(ctx context.Context, creds *auth.Credenti
 
 // BoundEndpointAt gets the bound endpoint at the given path, if one exists.
 func (vfs *VirtualFilesystem) BoundEndpointAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *BoundEndpointOptions) (transport.BoundEndpoint, error) {
+	if pop.scoped() {
+		// This method does not support scoped path resolution.
+		return nil, linuxerr.EINVAL
+	}
+
 	rp := vfs.getResolvingPath(creds, pop)
 	defer rp.Release(ctx)
 	for {
@@ -782,6 +983,11 @@ func (vfs *VirtualFilesystem) BoundEndpointAt(ctx context.Context, creds *auth.C
 // ListXattrAt returns all extended attribute names for the file at the given
 // path.
 func (vfs *VirtualFilesystem) ListXattrAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, size uint64) ([]string, error) {
+	if pop.scoped() {
+		// This method does not support scoped path resolution.
+		return nil, linuxerr.EINVAL
+	}
+
 	rp := vfs.getResolvingPath(creds, pop)
 	defer rp.Release(ctx)
 	for {
@@ -808,6 +1014,11 @@ func (vfs *VirtualFilesystem) ListXattrAt(ctx context.Context, creds *auth.Crede
 // GetXattrAt returns the value associated with the given extended attribute
 // for the file at the given path.
 func (vfs *VirtualFilesystem) GetXattrAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *GetXattrOptions) (string, error) {
+	if pop.scoped() {
+		// This method does not support scoped path resolution.
+		return "", linuxerr.EINVAL
+	}
+
 	rp := vfs.getResolvingPath(creds, pop)
 	defer rp.Release(ctx)
 	for {
@@ -827,6 +1038,11 @@ func (vfs *VirtualFilesystem) GetXattrAt(ctx context.Context, creds *auth.Creden
 // SetXattrAt changes the value associated with the given extended attribute
 // for the file at the given path.
 func (vfs *VirtualFilesystem) SetXattrAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *SetXattrOptions) error {
+	if pop.scoped() {
+		// This method does not support scoped path resolution.
+		return linuxerr.EINVAL
+	}
+
 	rp := vfs.getResolvingPath(creds, pop)
 	defer rp.Release(ctx)
 	for {
@@ -845,6 +1061,11 @@ func (vfs *VirtualFilesystem) SetXattrAt(ctx context.Context, creds *auth.Creden
 
 // RemoveXattrAt removes the given extended attribute from the file at rp.
 func (vfs *VirtualFilesystem) RemoveXattrAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, name string) error {
+	if pop.scoped() {
+		// This method does not support scoped path resolution.
+		return linuxerr.EINVAL
+	}
+
 	rp := vfs.getResolvingPath(creds, pop)
 	defer rp.Release(ctx)
 	for {
@@ -859,6 +1080,72 @@ func (vfs *VirtualFilesystem) RemoveXattrAt(ctx context.Context, creds *auth.Cre
 			return err
 		}
 	}
+}
+
+// GetPosixACLAt fetches the POSIX ACL from the file at rp.
+// No permission checks are performed.
+func (vfs *VirtualFilesystem) GetPosixACLAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, t ACLType) (*PosixACL, error) {
+	if pop.scoped() {
+		// This method does not support scoped path resolution.
+		return nil, linuxerr.EINVAL
+	}
+
+	rp := vfs.getResolvingPath(creds, pop)
+	defer rp.Release(ctx)
+	for {
+		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
+			return nil, err
+		}
+		acl, err := rp.mount.fs.impl.GetPosixACLAt(ctx, rp, t)
+		if err == nil {
+			return acl, nil
+		}
+		if !rp.handleError(ctx, err) {
+			return nil, err
+		}
+	}
+}
+
+// SetPosixACLAt sets the POSIX ACL for the file at rp.
+// No permission checks are performed.
+//
+// The resulting ACL (which may be nil) and mode are returned.
+func (vfs *VirtualFilesystem) SetPosixACLAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, t ACLType, acl *PosixACL, clearSGID bool) (*PosixACL, linux.FileMode, error) {
+	if pop.scoped() {
+		// This method does not support scoped path resolution.
+		return nil, 0, linuxerr.EINVAL
+	}
+
+	rp := vfs.getResolvingPath(creds, pop)
+	defer rp.Release(ctx)
+	for {
+		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
+			return nil, 0, err
+		}
+		acl, mode, err := rp.mount.fs.impl.SetPosixACLAt(ctx, rp, t, acl, clearSGID)
+		if err == nil {
+			return acl, mode, nil
+		}
+		if !rp.handleError(ctx, err) {
+			return nil, 0, err
+		}
+	}
+}
+
+// DrainDentryCache resolves pop and drains unused cached dentries from the
+// containing filesystem, including dentries outside the subtree at pop.
+func (vfs *VirtualFilesystem) DrainDentryCache(ctx context.Context, creds *auth.Credentials, pop *PathOperation) error {
+	vd, err := vfs.GetDentryAt(ctx, creds, pop, &GetDentryOptions{})
+	if err != nil {
+		return err
+	}
+	fs := vd.Mount().Filesystem()
+	fs.IncRef()
+	// Keep the filesystem alive without pinning the resolved dentry. Releasing
+	// it after the drain could put it back into the cache.
+	vd.DecRef(ctx)
+	defer fs.DecRef(ctx)
+	return fs.impl.DrainDentryCache(ctx)
 }
 
 // SyncAllFilesystems has the semantics of Linux's sync(2).
@@ -891,6 +1178,9 @@ func (vfs *VirtualFilesystem) GetFilesystems() []*Filesystem {
 // MkdirAllAt recursively creates non-existent directories on the given path
 // (including the last component).
 func (vfs *VirtualFilesystem) MkdirAllAt(ctx context.Context, currentPath string, root VirtualDentry, creds *auth.Credentials, mkdirOpts *MkdirOptions, mustBeDir bool) error {
+	if len(currentPath) >= linux.PATH_MAX {
+		return linuxerr.ENAMETOOLONG
+	}
 	pop := &PathOperation{
 		Root:  root,
 		Start: root,
@@ -919,11 +1209,20 @@ func (vfs *VirtualFilesystem) MkdirAllAt(ctx context.Context, currentPath string
 		return fmt.Errorf("stat failed for %q during directory creation: %w", currentPath, err)
 	}
 
-	// Recurse to ensure parent is created and then create the final directory.
-	if err := vfs.MkdirAllAt(ctx, path.Dir(currentPath), root, creds, mkdirOpts, true /* mustBeDir */); err != nil {
-		return err
+	// Like os.MkdirAll, split the parent without cleaning the path so that
+	// the filesystem resolves symlinks and ".." in traversal order.
+	parent := strings.TrimRight(currentPath, "/")
+	if i := strings.LastIndexByte(parent, '/'); i > 0 {
+		if err := vfs.MkdirAllAt(ctx, parent[:i], root, creds, mkdirOpts, true /* mustBeDir */); err != nil {
+			return err
+		}
 	}
 	if err := vfs.MkdirAt(ctx, creds, pop, mkdirOpts); err != nil {
+		// Parent traversal can create the final directory for paths ending
+		// in "/." or "/..". Recheck without following a final symlink.
+		if stat, statErr := vfs.StatAt(ctx, creds, pop, &StatOptions{Mask: linux.STATX_TYPE}); statErr == nil && stat.Mask&linux.STATX_TYPE != 0 && stat.Mode&linux.FileTypeMask == linux.ModeDirectory {
+			return nil
+		}
 		return fmt.Errorf("failed to create directory %q: %w", currentPath, err)
 	}
 	return nil
@@ -1000,6 +1299,42 @@ func (vfs *VirtualFilesystem) unlockMounts(ctx context.Context) {
 			rc.DecRef(ctx)
 		}
 	}
+}
+
+// DeferredDecRefs holds references that the holder drops after it releases
+// its filesystem locks. Dropping the last reference on a Mount or Dentry may
+// acquire filesystem locks, so code that may hold such locks hands references
+// to a DeferredDecRefs instead of dropping them.
+//
+// The zero value of DeferredDecRefs is empty.
+type DeferredDecRefs struct {
+	refs []refs.RefCounter
+}
+
+// add hands one reference on rc to d.
+func (d *DeferredDecRefs) add(rc refs.RefCounter) {
+	d.refs = append(d.refs, rc)
+}
+
+// decRef hands one reference on rc to d. If d is nil, decRef drops the
+// reference at once.
+func (d *DeferredDecRefs) decRef(ctx context.Context, rc refs.RefCounter) {
+	if d == nil {
+		rc.DecRef(ctx)
+		return
+	}
+	d.add(rc)
+}
+
+// Release drops all references held by d.
+//
+// Preconditions: The caller holds no filesystem locks.
+func (d *DeferredDecRefs) Release(ctx context.Context) {
+	for i, rc := range d.refs {
+		rc.DecRef(ctx)
+		d.refs[i] = nil
+	}
+	d.refs = d.refs[:0]
 }
 
 // A VirtualDentry represents a node in a VFS tree, by combining a Dentry

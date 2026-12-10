@@ -29,9 +29,19 @@ import (
 	systemdDbus "github.com/coreos/go-systemd/v22/dbus"
 	dbus "github.com/godbus/dbus/v5"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/log"
 )
+
+// compatDirControllers are the v2 controllers populated on the compat cgroup
+// directory created by installCompatDir for cAdvisor's container_spec_*
+// series. Limited to controllers whose interface files cAdvisor reads as
+// spec values (memory.max, cpu.max / cpu.weight, pids.max). Other controllers
+// (cpuset, io, hugetlb) are intentionally excluded: they don't surface as
+// container_spec_* and writing them widens the failure surface on hosts where
+// they aren't enabled in the parent slice's cgroup.subtree_control.
+var compatDirControllers = []string{"cpu", "memory", "pids"}
 
 var (
 	// ErrBadResourceSpec indicates that a cgroupSystemd function was
@@ -52,6 +62,10 @@ type cgroupSystemd struct {
 	Parent string
 	// ScopePrefix is the prefix for the scope name.
 	ScopePrefix string
+
+	// initialResources is retained from Install until a successful Join.
+	// It is not serialized; Update receives the current resources explicitly.
+	initialResources *specs.LinuxResources
 
 	properties []systemdDbus.Property
 	dbusConn   *systemdDbus.Conn
@@ -81,15 +95,72 @@ func newCgroupV2Systemd(cgv2 *cgroupV2) (*cgroupSystemd, error) {
 	if err != nil {
 		return nil, err
 	}
-	var version int
-	if version, err = systemdVersion(conn); err != nil {
-		return nil, fmt.Errorf("error parsing systemd version: %v", err)
+	version, err := systemdVersion(conn)
+	if err != nil {
+		return nil, fmt.Errorf("reading systemd version: %w", err)
 	}
 	if version < 244 {
 		return nil, fmt.Errorf("systemd version %d not supported, please upgrade to at least 244", version)
 	}
 	cg.dbusConn = conn
 	return cg, err
+}
+
+// installCompatDir creates the compat cgroup directory under the parent slice
+// (tracked in c.Own so cgroupV2.Uninstall removes it at container destroy)
+// and, when res is non-nil, best-effort populates the spec-limit files
+// cAdvisor reads as container_spec_*. Used in place of Install for systemd v2,
+// where Install only stages dbus properties and the directory is otherwise
+// created by Join() via StartTransientUnit -- inappropriate for a
+// process-less compat cgroup.
+func (c *cgroupSystemd) installCompatDir(res *specs.LinuxResources) error {
+	path := c.MakePath("")
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		return fmt.Errorf("creating compat cgroup dir %q: %w", path, err)
+	}
+	alreadyTracked := false
+	for _, owned := range c.Own {
+		if owned == path {
+			alreadyTracked = true
+			break
+		}
+	}
+	if !alreadyTracked {
+		c.Own = append(c.Own, path)
+	}
+
+	// Best-effort spec-file population. Controllers that aren't enabled in
+	// the parent slice's cgroup.subtree_control don't have leaf interface
+	// files; setValue then returns ENOENT, which we swallow. The compat dir
+	// must always succeed at directory level (#6657 precedent: the compat
+	// path must never block container start).
+	if res == nil {
+		return nil
+	}
+	for _, name := range compatDirControllers {
+		ctrlr, ok := controllers2[name]
+		if !ok {
+			continue
+		}
+		if err := ctrlr.set(res, path); err != nil {
+			if isCompatDirIgnorableErr(err) {
+				log.Debugf("Skipping %q spec-file population for compat cgroup %q: %v", name, path, err)
+				continue
+			}
+			return fmt.Errorf("populating %q spec files for compat cgroup %q: %w", name, path, err)
+		}
+	}
+	return nil
+}
+
+// isCompatDirIgnorableErr reports whether err from a best-effort spec-file
+// write is safe to swallow: the interface file may not exist (controller not
+// in subtree_control), the mount may be read-only, or we may lack permission.
+// None of these should block container start.
+func isCompatDirIgnorableErr(err error) bool {
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, unix.EROFS)
 }
 
 // Install configures the properties for a scope unit but does not start the
@@ -111,13 +182,20 @@ func (c *cgroupSystemd) Install(res *specs.LinuxResources) error {
 	// For compatibility with runc.
 	c.addProp("DefaultDependencies", false)
 
-	return c.updateControllersProps(res)
+	props, err := c.resourceProps(res)
+	if err != nil {
+		return err
+	}
+	c.properties = append(c.properties, props...)
+	c.initialResources = res
+	return nil
 }
 
 // Update updates the cgroup resources of an existing systemd unit.
 func (c *cgroupSystemd) Update(res *specs.LinuxResources) error {
 	log.Debugf("Updating systemd cgroup resource controller under %v", c.Parent)
-	if err := c.updateControllersProps(res); err != nil {
+	props, err := c.resourceProps(res)
+	if err != nil {
 		return err
 	}
 
@@ -128,10 +206,10 @@ func (c *cgroupSystemd) Update(res *specs.LinuxResources) error {
 	}
 	c.dbusConn = conn
 	// Our systemd units are transient, hence runtime=true.
-	if err := c.dbusConn.SetUnitPropertiesContext(ctx, c.unitName(), true /* runtime */, c.properties...); err != nil {
+	if err := c.dbusConn.SetUnitPropertiesContext(ctx, c.unitName(), true /* runtime */, props...); err != nil {
 		return fmt.Errorf("error setting systemd unit properties: %v", err)
 	}
-	return nil
+	return (&io2{}).set(res, c.MakePath(""))
 }
 
 func (c *cgroupSystemd) unitName() string {
@@ -143,6 +221,13 @@ func (c *cgroupSystemd) MakePath(string) string {
 	fullSlicePath := expandSlice(c.Parent)
 	path := filepath.Join(c.Mountpoint, fullSlicePath, c.unitName())
 	return path
+}
+
+// CloneIntoCgroup implements Cgroup.CloneIntoCgroup.
+func (c *cgroupSystemd) CloneIntoCgroup() (*os.File, error) {
+	// Can't use CLONE_INTO_CGROUP here because systemd is the thing doing the
+	// process migration, not us.
+	return nil, fmt.Errorf("CLONE_INTO_CGROUP cannot be used with systemd cgroup %q", c.unitName())
 }
 
 // Join implements Cgroup.Join.
@@ -181,6 +266,7 @@ func (c *cgroupSystemd) Join() (func(), error) {
 		if err := c.dbusConn.AttachProcessesToUnit(timedCtx, unitName, "" /* subcgroup */, []uint32{uint32(os.Getpid())}); err != nil {
 			return nil, fmt.Errorf("error joining systemd unit `%s`: %w", unitName, err)
 		}
+		c.initialResources = nil
 		return clean.Release(), nil
 	} else {
 		return nil, fmt.Errorf("systemd error: %v", err)
@@ -188,6 +274,10 @@ func (c *cgroupSystemd) Join() (func(), error) {
 	if _, err = c.createCgroupPaths(); err != nil {
 		return nil, err
 	}
+	if err := (&io2{}).set(c.initialResources, c.MakePath("")); err != nil {
+		return nil, err
+	}
+	c.initialResources = nil
 	return clean.Release(), nil
 }
 
@@ -264,7 +354,7 @@ func isRunningSystemd() bool {
 func systemdVersion(conn *systemdDbus.Conn) (int, error) {
 	vStr, err := conn.GetManagerProperty("Version")
 	if err != nil {
-		return -1, errors.New("unable to get systemd version")
+		return -1, err
 	}
 	// vStr should be of the form:
 	// "v245.4-1.fc32", "245", "v245-1.fc32", "245-1.fc32" (without quotes).
@@ -283,14 +373,6 @@ func systemdVersion(conn *systemdDbus.Conn) (int, error) {
 	return version, nil
 }
 
-func addIOProps(props []systemdDbus.Property, name string, devs []specs.LinuxThrottleDevice) []systemdDbus.Property {
-	for _, dev := range devs {
-		val := fmt.Sprintf("%d:%d %d", dev.Major, dev.Minor, dev.Rate)
-		props = append(props, newProp(name, val))
-	}
-	return props
-}
-
 func (c *cgroupSystemd) addProp(name string, value any) {
 	if value == nil {
 		return
@@ -305,7 +387,9 @@ func newProp(name string, units any) systemdDbus.Property {
 	}
 }
 
-func (c *cgroupSystemd) updateControllersProps(res *specs.LinuxResources) error {
+// resourceProps returns the unit properties that apply `res`.
+func (c *cgroupSystemd) resourceProps(res *specs.LinuxResources) ([]systemdDbus.Property, error) {
+	var resProps []systemdDbus.Property
 	for controllerName, ctrlr := range controllers2 {
 		// First check if our controller is found in the system.
 		found := false
@@ -318,20 +402,20 @@ func (c *cgroupSystemd) updateControllersProps(res *specs.LinuxResources) error 
 		if found {
 			props, err := ctrlr.generateProperties(res)
 			if err != nil {
-				return err
+				return nil, err
 			}
-			c.properties = append(c.properties, props...)
+			resProps = append(resProps, props...)
 			continue
 		}
 		if ctrlr.optional() {
 			if err := ctrlr.skip(res); err != nil {
-				return err
+				return nil, err
 			}
 		} else {
-			return fmt.Errorf("mandatory cgroup controller %q is missing for %q", controllerName, c.Path)
+			return nil, fmt.Errorf("mandatory cgroup controller %q is missing for %q", controllerName, c.Path)
 		}
 	}
-	return nil
+	return resProps, nil
 }
 
 // CreateMockSystemdCgroup returns a mock Cgroup configured for systemd. This

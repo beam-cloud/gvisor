@@ -17,7 +17,9 @@
 #include <linux/capability.h>
 #include <linux/magic.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -28,24 +30,21 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/types.h>
 #include <sys/un.h>
 #include <sys/vfs.h>
-#include <sys/xattr.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
-#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
-#include <iostream>
-#include <memory>
-#include <ostream>
 #include <string>
-#include <tuple>
-#include <utility>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -54,13 +53,10 @@
 #include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
-#include "absl/strings/str_format.h"
-#include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
-#include "test/util/capability_util.h"
 #include "test/util/cleanup.h"
 #include "test/util/eventfd_util.h"
 #include "test/util/file_descriptor.h"
@@ -76,6 +72,56 @@
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
 
+#ifndef SYS_fsopen
+#if defined(__x86_64__) || defined(__aarch64__)
+#define SYS_fsopen 430
+#define SYS_fsconfig 431
+#define SYS_fsmount 432
+#else
+#error "Unknown architecture"
+#endif
+#endif
+
+#ifndef SYS_move_mount
+#define SYS_move_mount 429
+#endif
+
+#ifndef SYS_open_tree
+#define SYS_open_tree 428
+#endif
+
+#ifndef OPEN_TREE_CLONE
+#define OPEN_TREE_CLONE 1
+#endif
+
+#ifndef AT_RECURSIVE
+#define AT_RECURSIVE 0x8000
+#endif
+
+#ifndef MOVE_MOUNT_F_EMPTY_PATH
+#define MOVE_MOUNT_F_EMPTY_PATH 0x4
+#endif
+
+#ifndef FSCONFIG_CMD_CREATE
+#define FSCONFIG_CMD_CREATE 0x6
+#endif
+
+#ifndef MOUNT_ATTR_RDONLY
+#define MOUNT_ATTR_RDONLY 0x1
+#endif
+
+#ifndef MOUNT_ATTR_NOEXEC
+#define MOUNT_ATTR_NOEXEC 0x8
+#endif
+
+#ifndef MOUNT_ATTR_NOATIME
+#define MOUNT_ATTR_NOATIME 0x10
+#endif
+
+#ifndef MOUNT_ATTR_STRICTATIME
+#define MOUNT_ATTR_STRICTATIME 0x20
+#endif
+
 namespace gvisor {
 namespace testing {
 
@@ -83,6 +129,7 @@ namespace {
 
 using ::testing::AnyOf;
 using ::testing::Contains;
+using ::testing::IsSupersetOf;
 using ::testing::Pair;
 
 constexpr char kTmpfs[] = "tmpfs";
@@ -546,6 +593,72 @@ TEST(MountTest, DeviceFileWritableOnReadonlyMount) {
   EXPECT_THAT(write(dev_fd.get(), "x", 1), SyscallSucceedsWithValue(1));
 }
 
+TEST(MountTest, ReadOnlyBindMountAllowsWriteOpenOfCharDevice) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  std::string const nullPath = JoinPath(dir.path(), "null");
+  FileDescriptor create_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(nullPath, O_CREAT | O_RDWR, 0666));
+  create_fd.reset();
+
+  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("/dev/null", nullPath, "", MS_BIND, "", 0));
+  ASSERT_THAT(mount("/dev/null", nullPath.c_str(), nullptr,
+                    MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+
+  FileDescriptor wfd = ASSERT_NO_ERRNO_AND_VALUE(Open(nullPath, O_WRONLY));
+  char msg[] = "hello";
+  EXPECT_THAT(write(wfd.get(), msg, sizeof(msg)),
+              SyscallSucceedsWithValue(sizeof(msg)));
+
+  FileDescriptor rwfd = ASSERT_NO_ERRNO_AND_VALUE(Open(nullPath, O_RDWR));
+  EXPECT_THAT(write(rwfd.get(), msg, sizeof(msg)),
+              SyscallSucceedsWithValue(sizeof(msg)));
+}
+
+// A bind mount of a file has a file as its root, which O_DIRECTORY and a
+// trailing slash refuse like any other file.
+TEST(MountTest, OpenDirectoryOnFileBindMount) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  auto const target = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount(file.path(), target.path(), "", MS_BIND, "", 0));
+
+  EXPECT_THAT(open(target.path().c_str(), O_RDONLY | O_DIRECTORY),
+              SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_THAT(open((target.path() + "/").c_str(), O_RDONLY),
+              SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_NO_ERRNO(Open(target.path(), O_RDONLY));
+}
+
+TEST(MountTest, ReadOnlyBindMountAllowsWriteOpenOfFIFO) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  std::string const fifoPath = JoinPath(dir.path(), "fifo");
+  ASSERT_THAT(mkfifo(fifoPath.c_str(), 0666), SyscallSucceeds());
+
+  auto const bindDir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount(dir.path(), bindDir.path(), "", MS_BIND, "", 0));
+  ASSERT_THAT(mount(dir.path().c_str(), bindDir.path().c_str(), nullptr,
+                    MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+
+  std::string const boundFifoPath = JoinPath(bindDir.path(), "fifo");
+  FileDescriptor rfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(boundFifoPath, O_RDONLY | O_NONBLOCK));
+  FileDescriptor wfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(boundFifoPath, O_WRONLY | O_NONBLOCK));
+  char msg[] = "hello";
+  EXPECT_THAT(write(wfd.get(), msg, sizeof(msg)),
+              SyscallSucceedsWithValue(sizeof(msg)));
+}
+
 // Test that bind mounting a directory onto a regular file fails with ENOTDIR.
 TEST(MountTest, BindMountDirectoryOntoFileFails) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
@@ -771,6 +884,44 @@ TEST(MountTest, MountInfo) {
                                Contains(Pair("mode", "123"))));
     }
   }
+}
+
+TEST(MountTest, MountFlagsShownInProcMounts) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs,
+            MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME, "", 0));
+
+  // The per-mount flags must be reflected in both /proc/self/mounts and
+  // /proc/self/mountinfo: userspace (e.g. systemd) reads them back to
+  // preserve locked flags across bind-remounts in user namespaces.
+  bool found_mounts = false;
+  const std::vector<ProcMountsEntry> mounts =
+      ASSERT_NO_ERRNO_AND_VALUE(ProcSelfMountsEntries());
+  for (const auto& e : mounts) {
+    if (e.mount_point != dir.path()) continue;
+    found_mounts = true;
+    auto mopts = ParseMountOptions(e.mount_opts);
+    EXPECT_THAT(mopts, IsSupersetOf({Pair("nosuid", ""), Pair("nodev", ""),
+                                     Pair("noexec", ""), Pair("noatime", "")}))
+        << "/proc/self/mounts options: " << e.mount_opts;
+  }
+  EXPECT_TRUE(found_mounts);
+
+  bool found_mountinfo = false;
+  const std::vector<ProcMountInfoEntry> mountinfo =
+      ASSERT_NO_ERRNO_AND_VALUE(ProcSelfMountInfoEntries());
+  for (auto const& e : mountinfo) {
+    if (e.mount_point != dir.path()) continue;
+    found_mountinfo = true;
+    auto mopts = ParseMountOptions(e.mount_opts);
+    EXPECT_THAT(mopts, IsSupersetOf({Pair("nosuid", ""), Pair("nodev", ""),
+                                     Pair("noexec", ""), Pair("noatime", "")}))
+        << "/proc/self/mountinfo options: " << e.mount_opts;
+  }
+  EXPECT_TRUE(found_mountinfo);
 }
 
 TEST(MountTest, TmpfsSizeRoundUpSinglePageSize) {
@@ -1784,6 +1935,152 @@ TEST(MountTest, MakeSlave) {
   ASSERT_NE(optionals[dir2.path()][0].master, 0);
 }
 
+// Regression test: a bind mount that fails midway through attachment (e.g.
+// because the mount namespace is at its mount limit) must not leave its
+// half-constructed clone linked into the source's peer group. If it does, the
+// dead clone can later be selected as a slave's master, silently breaking
+// mount propagation to that slave.
+TEST(MountTest, FailedBindDoesNotBreakPropagation) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  // Mount A: a shared tmpfs.
+  auto const dir_a = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const mnt_a = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir_a.path(), kTmpfs, 0, "", MNT_DETACH));
+  ASSERT_THAT(mount("", dir_a.path().c_str(), "", MS_SHARED, 0),
+              SyscallSucceeds());
+  // Create the future mountpoint inside A so that it exists in all of A's
+  // peers.
+  std::string const sub_a = JoinPath(dir_a.path(), "sub");
+  ASSERT_THAT(mkdir(sub_a.c_str(), 0755), SyscallSucceeds());
+
+  // Mount B: a bind of A, and its peer.
+  auto const dir_b = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const mnt_b = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount(dir_a.path(), dir_b.path(), "", MS_BIND, "", MNT_DETACH));
+
+  // The default mount limits (100k on Linux, 10k on gVisor) can make this test
+  // slow. Try and lower it if we're allowed to.
+  constexpr char kMountMax[] = "/proc/sys/fs/mount-max";
+  bool changed_mount_max = false;
+  int lower_mount_max = 100;
+  Cleanup restore_mount_max;
+  if (access(kMountMax, W_OK) == 0) {
+    auto const mounts = ASSERT_NO_ERRNO_AND_VALUE(ProcSelfMountsEntries());
+    lower_mount_max += mounts.size();
+    std::string const old_max =
+        ASSERT_NO_ERRNO_AND_VALUE(GetContents(kMountMax));
+    ASSERT_NO_ERRNO(SetContents(kMountMax, absl::StrCat(lower_mount_max)));
+    changed_mount_max = true;
+    restore_mount_max = Cleanup([old_max, &kMountMax]() {
+      EXPECT_NO_ERRNO(SetContents(kMountMax, old_max));
+    });
+  }
+
+  // Fill the mount namespace up to its mount limit with private bind mounts,
+  // each on its own directory in the outer tmpfs. All of them are children of
+  // the outer mount, so detaching outer releases all of them with a single
+  // umount2() call.
+  auto const outer = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  ASSERT_THAT(mount("", outer.path().c_str(), kTmpfs, 0, 0), SyscallSucceeds());
+  auto outer_cleanup = Cleanup([&outer]() {
+    EXPECT_THAT(umount2(outer.path().c_str(), MNT_DETACH), SyscallSucceeds());
+  });
+  if (!changed_mount_max) {
+    // Repeatedly double the mounts in outer via recursive bind mounts of outer
+    // onto subdirectories within outer. Each successful step doubles the total
+    // number of mounts in outer.
+    std::vector<std::string> subdirs;
+    while (true) {
+      std::string const d = absl::StrCat(outer.path(), "/d", subdirs.size());
+      ASSERT_THAT(mkdir(d.c_str(), 0755), SyscallSucceeds());
+      if (mount(outer.path().c_str(), d.c_str(), nullptr, MS_BIND | MS_REC,
+                nullptr) != 0) {
+        break;
+      }
+      subdirs.push_back(d);
+    }
+
+    // Binary fill: try adding powers of 2 from largest to smallest to top off
+    // the namespace without exceeding the limit.
+    for (int i = static_cast<int>(subdirs.size()) - 1; i >= 0; i--) {
+      std::string const d = absl::StrCat(outer.path(), "/fill", i);
+      ASSERT_THAT(mkdir(d.c_str(), 0755), SyscallSucceeds());
+      mount(subdirs[i].c_str(), d.c_str(), nullptr, MS_BIND | MS_REC, nullptr);
+    }
+  }
+
+  bool full = false;
+  for (int i = 0; i < lower_mount_max; i++) {
+    std::string const d = absl::StrCat(outer.path(), "/single", i);
+    ASSERT_THAT(mkdir(d.c_str(), 0755), SyscallSucceeds());
+    if (mount(d.c_str(), d.c_str(), nullptr, MS_BIND, nullptr) != 0) {
+      const int err = errno;
+      ASSERT_EQ(err, ENOSPC) << strerror(err);
+      full = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(full) << "couldn't fill up the mount namespace";
+
+  // Binding A while the namespace is at its mount limit must fail, and must
+  // not leave any trace of the aborted mount in A's peer group.
+  auto const dir_c = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  ASSERT_THAT(mount(dir_a.path().c_str(), dir_c.path().c_str(), nullptr,
+                    MS_BIND, nullptr),
+              SyscallFailsWithErrno(ENOSPC));
+
+  // Release the mount budget again.
+  outer_cleanup.Release()();
+
+  // Make A a slave. Its new master must be B, its only remaining peer.
+  ASSERT_THAT(mount("", dir_a.path().c_str(), 0, MS_SLAVE, 0),
+              SyscallSucceeds());
+
+  // A mount under the shared peer B must propagate to the slave A.
+  std::string const sub_b = JoinPath(dir_b.path(), "sub");
+  ASSERT_THAT(mount("", sub_b.c_str(), kTmpfs, 0, 0), SyscallSucceeds());
+  auto sub_cleanup = Cleanup([&sub_b, &sub_a]() {
+    EXPECT_THAT(umount2(sub_b.c_str(), MNT_DETACH), SyscallSucceeds());
+    // The umount of sub_b may or may not have propagated to sub_a depending
+    // on whether the mount propagated there in the first place.
+    umount2(sub_a.c_str(), MNT_DETACH);
+  });
+
+  struct stat st_a, st_b;
+  ASSERT_THAT(stat(sub_b.c_str(), &st_b), SyscallSucceeds());
+  ASSERT_THAT(stat(sub_a.c_str(), &st_a), SyscallSucceeds());
+  EXPECT_EQ(st_a.st_dev, st_b.st_dev)
+      << "mount under shared peer B did not propagate to slave A";
+}
+
+TEST(MountTest, MountMax) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  constexpr char kMountMax[] = "/proc/sys/fs/mount-max";
+  SKIP_IF(access(kMountMax, W_OK) != 0);
+
+  std::string const old_max = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kMountMax));
+  auto const restore =
+      Cleanup([&]() { EXPECT_NO_ERRNO(SetContents(kMountMax, old_max)); });
+
+  // The limit must be at least 1 (Linux: proc_dointvec_minmax with
+  // extra1 == SYSCTL_ONE).
+  EXPECT_THAT(SetContents(kMountMax, "0"), PosixErrorIs(EINVAL));
+
+  // Lower the limit to the current number of mounts; any new mount must then
+  // fail with ENOSPC.
+  auto const mounts = ASSERT_NO_ERRNO_AND_VALUE(ProcSelfMountsEntries());
+  ASSERT_NO_ERRNO(SetContents(kMountMax, absl::StrCat(mounts.size())));
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  EXPECT_THAT(mount("", dir.path().c_str(), kTmpfs, 0, 0),
+              SyscallFailsWithErrno(ENOSPC));
+
+  // Mounting works again once the limit is restored.
+  ASSERT_NO_ERRNO(SetContents(kMountMax, old_max));
+  auto const mnt =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("", dir.path(), kTmpfs, 0, "", 0));
+}
+
 TEST(MountTest, MakeSharedSlave) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
 
@@ -1986,7 +2283,7 @@ TEST(MountTest, SlavePropagationEvent) {
   auto const child =
       ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(dst_master.path()));
 
-  const std::string master_child_path =
+  [[maybe_unused]] const std::string master_child_path =
       JoinPath(dst_master.path(), Basename(child.path()));
   const std::string slave_child_path =
       JoinPath(dst.path(), Basename(child.path()));
@@ -2393,6 +2690,298 @@ TEST(MountTest, MountNamespaceSetns) {
   ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+// A mount namespace file can be bind mounted only in an older mount namespace,
+// so that mount namespaces can't hold references to each other in a cycle.
+TEST(MountTest, BindMountNamespaceFile) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  // Mounts of mount namespace files are not propagated, so the mount point is
+  // on a private mount.
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "mode=0700", MNT_DETACH));
+  ASSERT_THAT(mount(nullptr, dir.path().c_str(), nullptr, MS_PRIVATE, nullptr),
+              SyscallSucceeds());
+  auto const file_path = JoinPath(dir.path(), "ns");
+  ASSERT_NO_ERRNO(Open(file_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600));
+
+  auto const shared_dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const shared_mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", shared_dir.path(), kTmpfs, 0, "mode=0700", MNT_DETACH));
+  ASSERT_THAT(
+      mount(nullptr, shared_dir.path().c_str(), nullptr, MS_SHARED, nullptr),
+      SyscallSucceeds());
+  auto const shared_file_path = JoinPath(shared_dir.path(), "ns");
+  ASSERT_NO_ERRNO(Open(shared_file_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600));
+
+  // The caller's mount namespace.
+  EXPECT_THAT(mount("/proc/thread-self/ns/mnt", file_path.c_str(), nullptr,
+                    MS_BIND, nullptr),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(mount("/proc/thread-self/ns/mnt", file_path.c_str(), nullptr,
+                    MS_BIND | MS_REC, nullptr),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(mount("/proc/thread-self/ns/mnt", dir.path().c_str(), nullptr,
+                    MS_BIND, nullptr),
+              SyscallFailsWithErrno(EINVAL));
+
+  // Non-mount namespace files are not rejected by the mount namespace loop
+  // check.
+  EXPECT_THAT(mount("/proc/thread-self/ns/uts", dir.path().c_str(), nullptr,
+                    MS_BIND, nullptr),
+              SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_NO_ERRNO(Mount("/proc/thread-self/ns/uts", file_path, "", MS_BIND, "",
+                        MNT_DETACH));
+  EXPECT_NO_ERRNO(Mount("/proc/thread-self/ns/uts", file_path, "",
+                        MS_BIND | MS_REC, "", MNT_DETACH));
+
+  const FileDescriptor nsfd = ASSERT_NO_ERRNO_AND_VALUE(
+      Open("/proc/thread-self/ns/mnt", O_RDONLY | O_CLOEXEC));
+  const std::string parent_ns_path = absl::StrCat("/proc/self/fd/", nsfd.get());
+  int pipe_fds[2];
+  ASSERT_THAT(pipe2(pipe_fds, O_CLOEXEC), SyscallSucceeds());
+  FileDescriptor child_ready_rfd(pipe_fds[0]);
+  FileDescriptor child_ready_wfd(pipe_fds[1]);
+  ASSERT_THAT(pipe2(pipe_fds, O_CLOEXEC), SyscallSucceeds());
+  FileDescriptor child_exit_rfd(pipe_fds[0]);
+  FileDescriptor child_exit_wfd(pipe_fds[1]);
+
+  pid_t child = fork();
+  if (child == 0) {
+    child_ready_rfd.reset();
+    child_exit_wfd.reset();
+    TEST_CHECK_SUCCESS(unshare(CLONE_NEWNS));
+    // An older mount namespace.
+    TEST_CHECK_ERRNO(mount(parent_ns_path.c_str(), file_path.c_str(), nullptr,
+                           MS_BIND, nullptr),
+                     EINVAL);
+    TEST_CHECK_ERRNO(mount(parent_ns_path.c_str(), file_path.c_str(), nullptr,
+                           MS_BIND | MS_REC, nullptr),
+                     EINVAL);
+    char c = 0;
+    TEST_PCHECK(write(child_ready_wfd.get(), &c, 1) == 1);
+    // Stay in the new mount namespace until the parent is done.
+    TEST_PCHECK(read(child_exit_rfd.get(), &c, 1) == 0);
+    _exit(0);
+  }
+  ASSERT_THAT(child, SyscallSucceeds());
+  child_ready_wfd.reset();
+  child_exit_rfd.reset();
+  auto cleanup_child = Cleanup([&] {
+    child_exit_wfd.reset();
+    int status = 0;
+    EXPECT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  });
+
+  char c = 0;
+  ASSERT_THAT(read(child_ready_rfd.get(), &c, 1), SyscallSucceedsWithValue(1));
+
+  // A newer mount namespace.
+  const std::string child_ns_path = absl::StrCat("/proc/", child, "/ns/mnt");
+  struct stat child_ns_st;
+  ASSERT_THAT(stat(child_ns_path.c_str(), &child_ns_st), SyscallSucceeds());
+
+  EXPECT_THAT(mount(child_ns_path.c_str(), dir.path().c_str(), nullptr, MS_BIND,
+                    nullptr),
+              SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_THAT(mount(child_ns_path.c_str(), shared_file_path.c_str(), nullptr,
+                    MS_BIND, nullptr),
+              SyscallFailsWithErrno(EINVAL));
+
+  for (const int flags : {static_cast<int>(MS_BIND), MS_BIND | MS_REC}) {
+    auto const bind_mnt = ASSERT_NO_ERRNO_AND_VALUE(
+        Mount(child_ns_path, file_path, "", flags, "", MNT_DETACH));
+    struct stat bind_st;
+    ASSERT_THAT(stat(file_path.c_str(), &bind_st), SyscallSucceeds());
+    EXPECT_EQ(bind_st.st_dev, child_ns_st.st_dev);
+    EXPECT_EQ(bind_st.st_ino, child_ns_st.st_ino);
+  }
+}
+
+// A mount of a mount namespace file is copied by a recursive bind mount and by
+// a recursive open_tree(2) clone. It is not copied to a new mount namespace or
+// to the peers of the target mount.
+TEST(MountTest, BindMountNamespaceFileInTree) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  // All mounts of this test are in the tree of mnt.
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "mode=0700", MNT_DETACH));
+  ASSERT_THAT(mount(nullptr, dir.path().c_str(), nullptr, MS_PRIVATE, nullptr),
+              SyscallSucceeds());
+  auto const src = JoinPath(dir.path(), "src");
+  auto const dst = JoinPath(dir.path(), "dst");
+  auto const shared = JoinPath(dir.path(), "shared");
+  auto const peer = JoinPath(dir.path(), "peer");
+  for (auto const& path : {src, dst, shared, peer}) {
+    ASSERT_THAT(mkdir(path.c_str(), 0700), SyscallSucceeds());
+  }
+  auto const src_file = JoinPath(src, "ns");
+  auto const dst_file = JoinPath(dst, "ns");
+  ASSERT_NO_ERRNO(Open(src_file, O_CREAT | O_RDWR | O_CLOEXEC, 0600));
+
+  int pipe_fds[2];
+  ASSERT_THAT(pipe2(pipe_fds, O_CLOEXEC), SyscallSucceeds());
+  FileDescriptor child_ready_rfd(pipe_fds[0]);
+  FileDescriptor child_ready_wfd(pipe_fds[1]);
+  ASSERT_THAT(pipe2(pipe_fds, O_CLOEXEC), SyscallSucceeds());
+  FileDescriptor child_exit_rfd(pipe_fds[0]);
+  FileDescriptor child_exit_wfd(pipe_fds[1]);
+
+  pid_t child = fork();
+  if (child == 0) {
+    child_ready_rfd.reset();
+    child_exit_wfd.reset();
+    TEST_CHECK_SUCCESS(unshare(CLONE_NEWNS));
+    char c = 0;
+    TEST_PCHECK(write(child_ready_wfd.get(), &c, 1) == 1);
+    // Stay in the new mount namespace until the parent is done.
+    TEST_PCHECK(read(child_exit_rfd.get(), &c, 1) == 0);
+    _exit(0);
+  }
+  ASSERT_THAT(child, SyscallSucceeds());
+  child_ready_wfd.reset();
+  child_exit_rfd.reset();
+  auto cleanup_child = Cleanup([&] {
+    child_exit_wfd.reset();
+    int status = 0;
+    EXPECT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  });
+  char c = 0;
+  ASSERT_THAT(read(child_ready_rfd.get(), &c, 1), SyscallSucceedsWithValue(1));
+
+  // A newer mount namespace.
+  const std::string child_ns_path = absl::StrCat("/proc/", child, "/ns/mnt");
+  struct stat ns_st;
+  ASSERT_THAT(stat(child_ns_path.c_str(), &ns_st), SyscallSucceeds());
+  auto is_ns_file = [&ns_st](const struct stat& st) {
+    return st.st_dev == ns_st.st_dev && st.st_ino == ns_st.st_ino;
+  };
+  ASSERT_THAT(
+      mount(child_ns_path.c_str(), src_file.c_str(), nullptr, MS_BIND, nullptr),
+      SyscallSucceeds());
+
+  // A recursive bind mount copies the mount.
+  struct stat st;
+  ASSERT_THAT(
+      mount(src.c_str(), dst.c_str(), nullptr, MS_BIND | MS_REC, nullptr),
+      SyscallSucceeds());
+  ASSERT_THAT(stat(dst_file.c_str(), &st), SyscallSucceeds());
+  EXPECT_TRUE(is_ns_file(st));
+
+  // A recursive open_tree(2) clone copies the mount.
+  {
+    int raw_treefd = syscall(SYS_open_tree, AT_FDCWD, src.c_str(),
+                             OPEN_TREE_CLONE | O_CLOEXEC | AT_RECURSIVE);
+    ASSERT_THAT(raw_treefd, SyscallSucceeds());
+    FileDescriptor treefd(raw_treefd);
+    ASSERT_THAT(fstatat(treefd.get(), "ns", &st, 0), SyscallSucceeds());
+    EXPECT_TRUE(is_ns_file(st));
+  }
+
+  // A new mount namespace does not get the mounts.
+  pid_t unshare_child = fork();
+  if (unshare_child == 0) {
+    TEST_CHECK_SUCCESS(unshare(CLONE_NEWNS));
+    struct stat child_st;
+    TEST_CHECK_SUCCESS(stat(src_file.c_str(), &child_st));
+    TEST_CHECK(!is_ns_file(child_st));
+    TEST_CHECK_SUCCESS(stat(dst_file.c_str(), &child_st));
+    TEST_CHECK(!is_ns_file(child_st));
+    _exit(0);
+  }
+  ASSERT_THAT(unshare_child, SyscallSucceeds());
+  int status = 0;
+  ASSERT_THAT(waitpid(unshare_child, &status, 0),
+              SyscallSucceedsWithValue(unshare_child));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+  // A recursive bind mount on a shared mount copies the mount. The copy of
+  // the tree that the peer receives does not have the mount.
+  ASSERT_THAT(mount("", shared.c_str(), kTmpfs, 0, "mode=0700"),
+              SyscallSucceeds());
+  ASSERT_THAT(mount(nullptr, shared.c_str(), nullptr, MS_SHARED, nullptr),
+              SyscallSucceeds());
+  ASSERT_THAT(mount(shared.c_str(), peer.c_str(), nullptr, MS_BIND, nullptr),
+              SyscallSucceeds());
+  auto const shared_tree = JoinPath(shared, "tree");
+  ASSERT_THAT(mkdir(shared_tree.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(mount(src.c_str(), shared_tree.c_str(), nullptr, MS_BIND | MS_REC,
+                    nullptr),
+              SyscallSucceeds());
+  ASSERT_THAT(stat(JoinPath(shared_tree, "ns").c_str(), &st),
+              SyscallSucceeds());
+  EXPECT_TRUE(is_ns_file(st));
+  ASSERT_THAT(stat(JoinPath(peer, "tree", "ns").c_str(), &st),
+              SyscallSucceeds());
+  EXPECT_FALSE(is_ns_file(st));
+
+  // The mount cannot move to a shared mount that has a peer.
+  auto const shared_file = JoinPath(shared, "ns");
+  ASSERT_NO_ERRNO(Open(shared_file, O_CREAT | O_RDWR | O_CLOEXEC, 0600));
+  EXPECT_THAT(
+      mount(src_file.c_str(), shared_file.c_str(), nullptr, MS_MOVE, nullptr),
+      SyscallFailsWithErrno(EINVAL));
+
+  // A mount of a file of a different namespace type is copied to the peer.
+  struct stat uts_st;
+  ASSERT_THAT(stat("/proc/thread-self/ns/uts", &uts_st), SyscallSucceeds());
+  ASSERT_THAT(mount("/proc/thread-self/ns/uts", shared_file.c_str(), nullptr,
+                    MS_BIND | MS_REC, nullptr),
+              SyscallSucceeds());
+  ASSERT_THAT(stat(JoinPath(peer, "ns").c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_dev, uts_st.st_dev);
+  EXPECT_EQ(st.st_ino, uts_st.st_ino);
+}
+
+TEST(MountTest, DevtmpfsWithoutCapMknod) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string null_path = JoinPath(dir.path(), "null");
+  const auto rest = [&] {
+    TEST_CHECK_SUCCESS(unshare(CLONE_NEWNS));
+    TEST_CHECK_SUCCESS(mount("", "/", "", MS_REC | MS_PRIVATE, nullptr));
+    TEST_CHECK_NO_ERRNO(SetCapability(CAP_MKNOD, false));
+    TEST_CHECK_SUCCESS(
+        mount("none", dir.path().c_str(), "devtmpfs", 0, nullptr));
+    struct stat st;
+    TEST_CHECK_SUCCESS(stat(null_path.c_str(), &st));
+    TEST_CHECK(S_ISCHR(st.st_mode));
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MountTest, ReadOnlyBindMountAllowsIoctlOnlyOpen) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string file = JoinPath(dir.path(), "file");
+  const std::string target = JoinPath(mnt.path(), "file");
+  const auto rest = [&] {
+    TEST_CHECK_SUCCESS(unshare(CLONE_NEWNS));
+    TEST_CHECK_SUCCESS(mount("", "/", "", MS_REC | MS_PRIVATE, nullptr));
+    TEST_CHECK_SUCCESS(mount("tmpfs", dir.path().c_str(), "tmpfs", 0, nullptr));
+    int created = open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+    TEST_PCHECK(created >= 0);
+    TEST_CHECK_SUCCESS(close(created));
+    TEST_CHECK_SUCCESS(mount(dir.path().c_str(), mnt.path().c_str(), nullptr,
+                             MS_BIND, nullptr));
+    TEST_CHECK_SUCCESS(mount(nullptr, mnt.path().c_str(), nullptr,
+                             MS_REMOUNT | MS_BIND | MS_RDONLY, nullptr));
+    int fd = open(target.c_str(), 3);
+    TEST_PCHECK(fd >= 0);
+    TEST_CHECK_SUCCESS(close(fd));
+    TEST_CHECK(open(target.c_str(), O_WRONLY) < 0 && errno == EROFS);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
 TEST(MountTest, MountNamespacePropagation) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
 
@@ -2608,6 +3197,85 @@ TEST(MountTest, ChangeMountFlags) {
   ASSERT_EQ(st.f_flags & flag, 0);
 }
 
+constexpr int kLockableFlags = MS_RDONLY | MS_NOEXEC | MS_NODEV | MS_NOSUID;
+
+// Sets kLockableFlags on the mount at `path`.
+void SetLockableFlags(const std::string& path) {
+  ASSERT_THAT(mount("", path.c_str(), nullptr,
+                    MS_REMOUNT | MS_BIND | kLockableFlags, ""),
+              SyscallSucceeds());
+}
+
+TEST(MountTest, ChangeMountFlagsOfLockedMount) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const Cleanup mount_cleanup =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("", dir.path(), kTmpfs, 0, "", 0));
+  ASSERT_NO_FATAL_FAILURE(SetLockableFlags(dir.path()));
+  const std::string path = dir.path();
+  const std::string file_path = JoinPath(path, "foo");
+
+  const std::function<void()> child = [&] {
+    // The mount was copied into a new user namespace, so none of its flags may
+    // be cleared.
+    for (const int flag : {MS_RDONLY, MS_NOEXEC, MS_NODEV, MS_NOSUID}) {
+      TEST_CHECK_ERRNO(
+          mount("", path.c_str(), nullptr,
+                MS_REMOUNT | MS_BIND | (kLockableFlags & ~flag), ""),
+          EPERM);
+    }
+    TEST_CHECK_ERRNO(mount("", path.c_str(), nullptr, MS_REMOUNT | MS_BIND, ""),
+                     EPERM);
+    // The mount is still read-only.
+    TEST_CHECK_ERRNO(open(file_path.c_str(), O_CREAT | O_RDWR, 0666), EROFS);
+    // A remount that keeps all of the locked flags set is allowed.
+    TEST_CHECK_SUCCESS(mount("", path.c_str(), nullptr,
+                             MS_REMOUNT | MS_BIND | kLockableFlags, ""));
+  };
+  EXPECT_THAT(InForkedUserMountNamespace([] {}, child),
+              IsPosixErrorOkAndHolds(0));
+
+  // The flags are not locked in the namespace that owns the mount.
+  EXPECT_THAT(mount("", path.c_str(), nullptr, MS_REMOUNT | MS_BIND, ""),
+              SyscallSucceeds());
+  struct statfs st;
+  ASSERT_THAT(statfs(path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.f_flags & kLockableFlags, 0);
+}
+
+TEST(MountTest, LockedMountFlagsAreInheritedByBind) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const Cleanup mount_cleanup =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("", dir.path(), kTmpfs, 0, "", 0));
+  ASSERT_NO_FATAL_FAILURE(SetLockableFlags(dir.path()));
+  const TempPath target = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string path = dir.path();
+  const std::string target_path = target.path();
+
+  const std::function<void()> child = [&] {
+    // Binding the locked mount elsewhere must not result in a mount for which
+    // flags can be cleared.
+    TEST_CHECK_SUCCESS(
+        mount(path.c_str(), target_path.c_str(), "", MS_BIND, ""));
+    for (const int flag : {MS_RDONLY, MS_NOEXEC, MS_NODEV, MS_NOSUID}) {
+      TEST_CHECK_ERRNO(
+          mount("", target_path.c_str(), nullptr,
+                MS_REMOUNT | MS_BIND | (kLockableFlags & ~flag), ""),
+          EPERM);
+    }
+    TEST_CHECK_SUCCESS(mount("", target_path.c_str(), nullptr,
+                             MS_REMOUNT | MS_BIND | kLockableFlags, ""));
+    // The bind mount itself was created in this namespace, so unlike the mount
+    // it was cloned from, it can be unmounted.
+    TEST_CHECK_SUCCESS(umount2(target_path.c_str(), MNT_DETACH));
+  };
+  EXPECT_THAT(InForkedUserMountNamespace([] {}, child),
+              IsPosixErrorOkAndHolds(0));
+}
+
 TEST(MountTest, RemountUnmounted) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
 
@@ -2656,272 +3324,295 @@ TEST(MountTest, MountProc) {
   }
 }
 
-TEST(MountTest, OverlayfsSgidBitIsCopiedUp) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+constexpr uint64_t kUserNamespaceMountFlags = MS_NOSUID | MS_NODEV | MS_NOEXEC;
 
-  auto base_dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  // Overlayfs can not be used as upper layer for another overlayfs mount. If
-  // running in overlayfs, create a tmpfs mount to use as the upper layer.
-  bool in_overlayfs = ASSERT_NO_ERRNO_AND_VALUE(IsOverlayfs(base_dir.path()));
-  if (in_overlayfs) {
-    ASSERT_THAT(
-        mount("tmpfs", base_dir.path().c_str(), "tmpfs", 0, "mode=1777"),
-        SyscallSucceeds());
+uint32_t ProcFsmountAtimeAttr() {
+  struct statvfs st;
+  TEST_PCHECK(statvfs("/proc", &st) == 0);
+  if ((st.f_flag & ST_NOATIME) != 0) {
+    return MOUNT_ATTR_NOATIME;
   }
-  auto tmpfs_cleanup = Cleanup([&base_dir, &in_overlayfs] {
-    if (in_overlayfs) {
-      ASSERT_THAT(umount2(base_dir.path().c_str(), MNT_DETACH),
-                  SyscallSucceeds());
-    }
-  });
-
-  // Create the files under test in `lower` and set the S_ISGID bit on them.
-  auto lower =
-      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base_dir.path()));
-  struct FileUT {
-    absl::string_view name;
-    void (*create)(const std::string& path);
-  };
-  static constexpr std::array kFilesUnderTest = {
-      FileUT{"setgid_dir",
-             [](const std::string& path) {
-               ASSERT_THAT(mkdir(path.c_str(), 0755), SyscallSucceeds());
-             }},
-      FileUT{"setgid_empty_file",
-             [](const std::string& path) {
-               ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_CREAT | O_RDWR, 0755));
-             }},
-      FileUT{"setgid_nonempty_file",
-             [](const std::string& path) {
-               ASSERT_NO_ERRNO(CreateWithContents(path, "junk", 0755));
-             }},
-  };
-  for (const auto& file_ut : kFilesUnderTest) {
-    std::string lower_target = lower.path() + "/" + std::string(file_ut.name);
-    file_ut.create(lower_target);
-
-    struct stat st_lower;
-    ASSERT_THAT(stat(lower_target.c_str(), &st_lower), SyscallSucceeds());
-    ASSERT_THAT(chmod(lower_target.c_str(), st_lower.st_mode | S_ISGID),
-                SyscallSucceeds());
-    ASSERT_THAT(stat(lower_target.c_str(), &st_lower), SyscallSucceeds());
-    ASSERT_TRUE(st_lower.st_mode & S_ISGID);
+  if ((st.f_flag & ST_RELATIME) != 0) {
+    return 0;
   }
-
-  // Mount the overlayfs.
-  auto upper =
-      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base_dir.path()));
-  auto work = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base_dir.path()));
-  auto merged =
-      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base_dir.path()));
-  std::string opts = "lowerdir=" + lower.path() + ",upperdir=" + upper.path() +
-                     ",workdir=" + work.path();
-  ASSERT_THAT(
-      mount("overlay", merged.path().c_str(), "overlay", 0, opts.c_str()),
-      SyscallSucceeds());
-  auto overlayfs_cleanup =
-      Cleanup([&merged] { umount2(merged.path().c_str(), MNT_DETACH); });
-
-  for (const auto& file_ut : kFilesUnderTest) {
-    SCOPED_TRACE(file_ut.name);
-
-    // The S_ISGID bit is visible before any copy-up took place.
-    std::string merged_target = merged.path() + "/" + std::string(file_ut.name);
-    struct stat st_merged;
-    ASSERT_THAT(stat(merged_target.c_str(), &st_merged), SyscallSucceeds());
-    ASSERT_TRUE(st_merged.st_mode & S_ISGID);
-
-    // Touch the target to force a copy-up to `upper`.
-    ASSERT_THAT(utimensat(AT_FDCWD, merged_target.c_str(), nullptr, 0),
-                SyscallSucceeds());
-
-    // The S_ISGID bit must also be copied up.
-    std::string upper_target = upper.path() + "/" + std::string(file_ut.name);
-    struct stat upper_st_after_touch;
-    ASSERT_THAT(stat(upper_target.c_str(), &upper_st_after_touch),
-                SyscallSucceeds());
-    EXPECT_TRUE(upper_st_after_touch.st_mode & S_ISGID);
-    struct stat merged_st_after_touch;
-    ASSERT_THAT(stat(merged_target.c_str(), &merged_st_after_touch),
-                SyscallSucceeds());
-    EXPECT_TRUE(merged_st_after_touch.st_mode & S_ISGID);
-  }
+  return MOUNT_ATTR_STRICTATIME;
 }
 
-// Renaming a directory on an overlay inside a user namespace requires
-// user.overlay.* xattrs to mark the directory opaque.
-TEST(MountTest, OverlayfsDirectoryRenameInUserNamespace) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace()));
-  auto base_dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  bool in_overlayfs = ASSERT_NO_ERRNO_AND_VALUE(IsOverlayfs(base_dir.path()));
-
-  const std::function<void()> parent = [] {};
-  const std::function<void()> child = [&base_dir, &in_overlayfs] {
-    // Overlayfs can not be used as upper layer for another overlayfs mount. If
-    // running in overlayfs, create a tmpfs mount to use as the upper layer.
-    if (in_overlayfs) {
-      TEST_CHECK_SUCCESS(mount("tmpfs", base_dir.path().c_str(), "tmpfs", 0,
-                               "mode=1777,size=10m"));
-    }
-    auto tmpfs_cleanup = Cleanup([&base_dir, &in_overlayfs] {
-      if (in_overlayfs) {
-        TEST_CHECK_SUCCESS(umount2(base_dir.path().c_str(), 0));
+// Runs setup in a private mount namespace, then runs fn in a copy of that
+// mount namespace owned by a child user namespace, after also unsharing
+// unshare_flags.
+PosixErrorOr<int> InUserNamespaceAfterSetup(const std::function<void()>& setup,
+                                            int unshare_flags,
+                                            const std::function<void()>& fn) {
+  const std::string uid_map = absl::StrCat("0 ", geteuid(), " 1");
+  const std::string gid_map = absl::StrCat("0 ", getegid(), " 1");
+  return InForkedProcess([&] {
+    TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
+    TEST_PCHECK(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) ==
+                0);
+    int ready[2];
+    int go[2];
+    TEST_PCHECK(pipe(ready) == 0);
+    TEST_PCHECK(pipe(go) == 0);
+    char c = 0;
+    const pid_t child = fork();
+    TEST_PCHECK(child >= 0);
+    if (child == 0) {
+      TEST_PCHECK(close(ready[0]) == 0);
+      TEST_PCHECK(close(go[1]) == 0);
+      TEST_PCHECK(unshare(CLONE_NEWUSER) == 0);
+      const auto write_file = [](const char* path, const std::string& data) {
+        const int fd = open(path, O_WRONLY);
+        TEST_PCHECK(fd >= 0);
+        TEST_PCHECK(write(fd, data.data(), data.size()) ==
+                    static_cast<ssize_t>(data.size()));
+        TEST_PCHECK(close(fd) == 0);
+      };
+      write_file("/proc/self/uid_map", uid_map);
+      const int setgroups_fd = open("/proc/self/setgroups", O_WRONLY);
+      if (setgroups_fd >= 0) {
+        TEST_PCHECK(write(setgroups_fd, "deny", 4) == 4);
+        TEST_PCHECK(close(setgroups_fd) == 0);
       }
-    });
-
-    auto lower = JoinPath(base_dir.path(), "lower");
-    auto upper = JoinPath(base_dir.path(), "upper");
-    auto work = JoinPath(base_dir.path(), "work");
-    auto merged = JoinPath(base_dir.path(), "merged");
-    TEST_CHECK_SUCCESS(mkdir(lower.c_str(), 0755));
-    TEST_CHECK_SUCCESS(mkdir(upper.c_str(), 0755));
-    TEST_CHECK_SUCCESS(mkdir(work.c_str(), 0755));
-    TEST_CHECK_SUCCESS(mkdir(merged.c_str(), 0755));
-
-    // 1. Create the DESTINATION directory in lower.
-    // (It must be empty so standard POSIX rename allows overwriting it).
-    {
-      auto lower_renamed = JoinPath(lower, "renamed");
-      TEST_CHECK_SUCCESS(mkdir(lower_renamed.c_str(), 0755));
+      write_file("/proc/self/gid_map", gid_map);
+      TEST_PCHECK(write(ready[1], &c, 1) == 1);
+      TEST_PCHECK(read(go[0], &c, 1) == 1);
+      TEST_PCHECK(unshare(CLONE_NEWNS | unshare_flags) == 0);
+      const pid_t grandchild = fork();
+      TEST_PCHECK(grandchild >= 0);
+      if (grandchild == 0) {
+        fn();
+        _exit(0);
+      }
+      int status;
+      TEST_PCHECK(waitpid(grandchild, &status, 0) == grandchild);
+      TEST_CHECK(WIFEXITED(status));
+      _exit(WEXITSTATUS(status));
     }
+    TEST_PCHECK(close(ready[1]) == 0);
+    TEST_PCHECK(close(go[0]) == 0);
+    TEST_PCHECK(read(ready[0], &c, 1) == 1);
+    setup();
+    TEST_PCHECK(write(go[1], &c, 1) == 1);
+    int status;
+    TEST_PCHECK(waitpid(child, &status, 0) == child);
+    TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  });
+}
 
-    std::string opts = "lowerdir=" + lower + ",upperdir=" + upper +
-                       ",workdir=" + work + ",userxattr";
-    TEST_CHECK_SUCCESS(
-        mount("overlay", merged.c_str(), "overlay", 0, opts.c_str()));
-    auto overlayfs_cleanup =
-        Cleanup([&merged] { TEST_CHECK_SUCCESS(umount2(merged.c_str(), 0)); });
+TEST(MountTest, UserNamespaceProcMount) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
 
-    // 2. Create the SOURCE directory directly in merged.
-    // Because it doesn't exist in lower, it is a "pure upper" directory.
-    auto mydir = JoinPath(merged, "mydir");
-    TEST_CHECK_SUCCESS(mkdir(mydir.c_str(), 0755));
-
-    int fd =
-        open(JoinPath(mydir, "file.txt").c_str(), O_WRONLY | O_CREAT, 0644);
-    TEST_CHECK(fd >= 0);
-    TEST_CHECK_SUCCESS(close(fd));
-
-    // 3. Rename the pure upper directory over the existing lower directory.
-    // - This avoids EXDEV on Linux because 'mydir' is pure upper.
-    // - This forces the kernel to apply user.overlay.opaque="y" to 'renamed'
-    //   so that 'lower/renamed' is hidden.
-    auto renamed = JoinPath(merged, "renamed");
-    TEST_CHECK_SUCCESS(rename(mydir.c_str(), renamed.c_str()));
-
-    // 4. Verify the rename succeeded and contents are correct
-    struct stat st;
-    TEST_CHECK_SUCCESS(stat(renamed.c_str(), &st));
-    TEST_CHECK(S_ISDIR(st.st_mode));
-
-    // Original directory should be gone
-    TEST_CHECK(stat(mydir.c_str(), &st) == -1 && errno == ENOENT);
-
-    // File inside should have moved with the directory
-    TEST_CHECK_SUCCESS(stat(JoinPath(renamed, "file.txt").c_str(), &st));
-    TEST_CHECK(S_ISREG(st.st_mode));
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string boot_id =
+      ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/sys/kernel/random/boot_id"));
+  const std::function<void()> fn = [&] {
+    TEST_CHECK_SUCCESS(mount("proc", dir.path().c_str(), "proc",
+                             kUserNamespaceMountFlags, nullptr));
+    const std::string mounted_id = TEST_CHECK_NO_ERRNO_AND_VALUE(
+        GetContents(JoinPath(dir.path(), "sys/kernel/random/boot_id")));
+    TEST_CHECK(mounted_id == boot_id);
   };
-
-  EXPECT_THAT(InForkedUserMountNamespace(parent, child),
+  EXPECT_THAT(InUserNamespaceAfterSetup([] {}, CLONE_NEWPID, fn),
               IsPosixErrorOkAndHolds(0));
 }
 
-// Test that overlay can be mounted with a gofer upper layer. Runs some basic
-// overlayfs tests to confirm basic functionality.
-TEST(MountTest, OverlayfsOnGoferBehavior) {
+TEST(MountTest, UserNamespaceProcMountRevealingLockedMount) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
 
-  auto base_dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  // We only want to test overlayfs on gofer.
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(IsGoferfs(base_dir.path())));
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::function<void()> setup = [] {
+    TEST_CHECK_SUCCESS(mount("tmpfs", "/proc/sys", "tmpfs", 0, nullptr));
+  };
+  const std::function<void()> fn = [&dir] {
+    TEST_CHECK_ERRNO(mount("proc", dir.path().c_str(), "proc",
+                           kUserNamespaceMountFlags, nullptr),
+                     EPERM);
+  };
+  EXPECT_THAT(InUserNamespaceAfterSetup(setup, CLONE_NEWPID, fn),
+              IsPosixErrorOkAndHolds(0));
+}
 
-  // Create directories for overlayfs mount.
-  auto lower =
-      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base_dir.path()));
-  auto upper =
-      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base_dir.path()));
-  auto work = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base_dir.path()));
-  auto merged =
-      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base_dir.path()));
+TEST(MountTest, UserNamespaceSysfsMountRevealingLockedMount) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
 
-  // Set up lower layer with some content.
-  const std::string kTestFile = "testfile";
-  const std::string kTestFileContent = "lower_content";
-  std::string lower_file = JoinPath(lower.path(), kTestFile);
-  ASSERT_NO_ERRNO(CreateWithContents(lower_file, kTestFileContent, 0644));
-  const std::string kTestDirName = "testdir";
-  std::string lower_dir = JoinPath(lower.path(), kTestDirName);
-  ASSERT_THAT(mkdir(lower_dir.c_str(), 0755), SyscallSucceeds());
-  const std::string kCopyUpFile = "copyupfile";
-  std::string lower_copyup_file = JoinPath(lower.path(), kCopyUpFile);
-  ASSERT_NO_ERRNO(CreateWithContents(lower_copyup_file, "initial", 0644));
-  bool xattr_supported = true;
-  if (setxattr(lower_copyup_file.c_str(), "user.test", "value", 5, 0) < 0) {
-    if (errno == EOPNOTSUPP) {
-      xattr_supported = false;
-    } else {
-      ASSERT_NO_ERRNO(PosixError(errno, "setxattr failed"));
-    }
-  }
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::function<void()> setup = [] {
+    TEST_CHECK_SUCCESS(mount("tmpfs", "/sys/kernel", "tmpfs", 0, nullptr));
+  };
+  const std::function<void()> fn = [&dir] {
+    TEST_CHECK_ERRNO(mount("sysfs", dir.path().c_str(), "sysfs",
+                           kUserNamespaceMountFlags, nullptr),
+                     EPERM);
+  };
+  EXPECT_THAT(InUserNamespaceAfterSetup(setup, CLONE_NEWPID | CLONE_NEWNET, fn),
+              IsPosixErrorOkAndHolds(0));
+}
 
-  // Mount the overlay.
-  std::string opts = "lowerdir=" + lower.path() + ",upperdir=" + upper.path() +
-                     ",workdir=" + work.path() + ",userxattr";
-  ASSERT_THAT(
-      mount("overlay", merged.path().c_str(), "overlay", 0, opts.c_str()),
-      SyscallSucceeds());
-  auto cleanup = Cleanup([&merged] { umount2(merged.path().c_str(), 0); });
+TEST(MountTest, UserNamespaceSysfsMountOverEmptyDir) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(Exists("/sys/fs/cgroup")));
 
-  // Read the lower layer file through the overlay.
-  std::string merged_file = JoinPath(merged.path(), kTestFile);
-  std::string merged_content;
-  ASSERT_NO_ERRNO(GetContents(merged_file, &merged_content));
-  EXPECT_EQ(merged_content, kTestFileContent);
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::function<void()> setup = [] {
+    TEST_CHECK_SUCCESS(mount("tmpfs", "/sys/fs/cgroup", "tmpfs", 0, nullptr));
+  };
+  const std::function<void()> fn = [&dir] {
+    TEST_CHECK_SUCCESS(mount("sysfs", dir.path().c_str(), "sysfs",
+                             kUserNamespaceMountFlags, nullptr));
+  };
+  EXPECT_THAT(InUserNamespaceAfterSetup(setup, CLONE_NEWPID | CLONE_NEWNET, fn),
+              IsPosixErrorOkAndHolds(0));
+}
 
-  // Write a new file through the overlay and confirm it appears in the upper.
-  const std::string kNewFile = "newfile";
-  const std::string kNewFileContent = "new";
-  std::string new_file = JoinPath(merged.path(), kNewFile);
-  ASSERT_NO_ERRNO(CreateWithContents(new_file, kNewFileContent, 0644));
-  std::string upper_new_file = JoinPath(upper.path(), kNewFile);
-  std::string upper_new_content;
-  ASSERT_NO_ERRNO(GetContents(upper_new_file, &upper_new_content));
-  EXPECT_EQ(upper_new_content, kNewFileContent);
+TEST(MountTest, UserNamespaceProcMountLockedReadOnly) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
 
-  // Delete the lower layer file through the overlay and confirm it creates a
-  // whiteout in the upper.
-  ASSERT_THAT(unlink(merged_file.c_str()), SyscallSucceeds());
-  std::string whiteout = JoinPath(upper.path(), kTestFile);
-  struct stat st;
-  ASSERT_THAT(stat(whiteout.c_str(), &st), SyscallSucceeds());
-  EXPECT_TRUE(S_ISCHR(st.st_mode));
-  EXPECT_EQ(major(st.st_rdev), 0);
-  EXPECT_EQ(minor(st.st_rdev), 0);
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::function<void()> setup = [] {
+    TEST_CHECK_SUCCESS(mount(
+        nullptr, "/proc", nullptr,
+        MS_REMOUNT | MS_BIND | MS_RDONLY | kUserNamespaceMountFlags, nullptr));
+  };
+  const std::function<void()> fn = [&dir] {
+    TEST_CHECK_ERRNO(mount("proc", dir.path().c_str(), "proc",
+                           kUserNamespaceMountFlags, nullptr),
+                     EPERM);
+    TEST_CHECK_SUCCESS(mount("proc", dir.path().c_str(), "proc",
+                             MS_RDONLY | kUserNamespaceMountFlags, nullptr));
+    TEST_CHECK_ERRNO(
+        mount(nullptr, dir.path().c_str(), nullptr,
+              MS_REMOUNT | MS_BIND | kUserNamespaceMountFlags, nullptr),
+        EPERM);
+  };
+  EXPECT_THAT(InUserNamespaceAfterSetup(setup, CLONE_NEWPID, fn),
+              IsPosixErrorOkAndHolds(0));
+}
 
-  // Delete the lower layer directory through the overlay and recreate it. This
-  // should mark it opaque in the upper layer.
-  std::string merged_dir = JoinPath(merged.path(), kTestDirName);
-  ASSERT_THAT(rmdir(merged_dir.c_str()), SyscallSucceeds());
-  ASSERT_THAT(mkdir(merged_dir.c_str(), 0755), SyscallSucceeds());
+TEST(MountTest, UserNamespaceProcBindMountIsNotVisible) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
 
-  std::string upper_dir = JoinPath(upper.path(), kTestDirName);
-  char opaque_buf[16] = {};
-  ASSERT_THAT(getxattr(upper_dir.c_str(), "user.overlay.opaque", opaque_buf,
-                       sizeof(opaque_buf)),
-              SyscallSucceeds());
-  EXPECT_EQ(opaque_buf[0], 'y');
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath bind_dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::function<void()> setup = [] {
+    TEST_CHECK_SUCCESS(mount("tmpfs", "/proc/sys", "tmpfs", 0, nullptr));
+  };
+  const std::function<void()> fn = [&dir, &bind_dir] {
+    TEST_CHECK_SUCCESS(mount("/proc/self", bind_dir.path().c_str(), nullptr,
+                             MS_BIND, nullptr));
+    TEST_CHECK_ERRNO(mount("proc", dir.path().c_str(), "proc",
+                           kUserNamespaceMountFlags, nullptr),
+                     EPERM);
+  };
+  EXPECT_THAT(InUserNamespaceAfterSetup(setup, CLONE_NEWPID, fn),
+              IsPosixErrorOkAndHolds(0));
+}
 
-  // Test copy up on regular file.
-  std::string merged_copyup_file = JoinPath(merged.path(), kCopyUpFile);
-  ASSERT_NO_ERRNO(SetContents(merged_copyup_file, "modified"));
-  if (xattr_supported) {
-    // Confirm that the xattr is copied up with the file.
-    char xattr_buf[16] = {};
-    ASSERT_THAT(getxattr(merged_copyup_file.c_str(), "user.test", xattr_buf,
-                         sizeof(xattr_buf)),
-                SyscallSucceeds());
-    EXPECT_STREQ(xattr_buf, "value");
-  }
+TEST(MountTest, UserNamespaceProcFsmountRevealingLockedMount) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const int probe = syscall(SYS_fsopen, "proc", 0);
+  SKIP_IF(probe < 0 && errno == ENOSYS);
+  ASSERT_THAT(probe, SyscallSucceeds());
+  ASSERT_THAT(close(probe), SyscallSucceeds());
+
+  const std::function<void()> setup = [] {
+    TEST_CHECK_SUCCESS(mount("tmpfs", "/proc/sys", "tmpfs", 0, nullptr));
+  };
+  const std::function<void()> fn = [] {
+    const int fs_fd = syscall(SYS_fsopen, "proc", 0);
+    TEST_CHECK_SUCCESS(fs_fd);
+    TEST_CHECK_SUCCESS(
+        syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE, nullptr, nullptr, 0));
+    TEST_CHECK_ERRNO(syscall(SYS_fsmount, fs_fd, 0, ProcFsmountAtimeAttr()),
+                     EPERM);
+  };
+  EXPECT_THAT(InUserNamespaceAfterSetup(setup, CLONE_NEWPID, fn),
+              IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MountTest, UserNamespaceProcMountIgnoresUnlockedMount) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::function<void()> fn = [&dir] {
+    TEST_CHECK_SUCCESS(mount("tmpfs", "/proc/sys", "tmpfs",
+                             kUserNamespaceMountFlags, nullptr));
+    TEST_CHECK_SUCCESS(mount("proc", dir.path().c_str(), "proc",
+                             kUserNamespaceMountFlags, nullptr));
+  };
+  EXPECT_THAT(InUserNamespaceAfterSetup([] {}, CLONE_NEWPID, fn),
+              IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MountTest, UserNamespaceProcFsmount) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const int probe = syscall(SYS_fsopen, "proc", 0);
+  SKIP_IF(probe < 0 && errno == ENOSYS);
+  ASSERT_THAT(probe, SyscallSucceeds());
+  ASSERT_THAT(close(probe), SyscallSucceeds());
+
+  const std::function<void()> fn = [] {
+    const int fs_fd = syscall(SYS_fsopen, "proc", 0);
+    TEST_CHECK_SUCCESS(fs_fd);
+    TEST_CHECK_SUCCESS(
+        syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE, nullptr, nullptr, 0));
+    TEST_CHECK_SUCCESS(syscall(SYS_fsmount, fs_fd, 0, ProcFsmountAtimeAttr()));
+  };
+  EXPECT_THAT(InUserNamespaceAfterSetup([] {}, CLONE_NEWPID, fn),
+              IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MountTest, UserNamespaceProcFsmountRetryReadOnly) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const int probe = syscall(SYS_fsopen, "proc", 0);
+  SKIP_IF(probe < 0 && errno == ENOSYS);
+  ASSERT_THAT(probe, SyscallSucceeds());
+  ASSERT_THAT(close(probe), SyscallSucceeds());
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::function<void()> setup = [] {
+    TEST_CHECK_SUCCESS(mount(
+        nullptr, "/proc", nullptr,
+        MS_REMOUNT | MS_BIND | MS_RDONLY | kUserNamespaceMountFlags, nullptr));
+  };
+  const std::function<void()> fn = [&dir] {
+    const uint32_t atime_attr = ProcFsmountAtimeAttr();
+    const int fs_fd = syscall(SYS_fsopen, "proc", 0);
+    TEST_CHECK_SUCCESS(fs_fd);
+    TEST_CHECK_SUCCESS(
+        syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE, nullptr, nullptr, 0));
+    TEST_CHECK_ERRNO(
+        syscall(SYS_fsmount, fs_fd, 0, MOUNT_ATTR_NOEXEC | atime_attr), EPERM);
+    const int mnt_fd =
+        syscall(SYS_fsmount, fs_fd, 0, MOUNT_ATTR_RDONLY | atime_attr);
+    TEST_CHECK_SUCCESS(mnt_fd);
+    struct statvfs st;
+    TEST_CHECK_SUCCESS(fstatvfs(mnt_fd, &st));
+    TEST_CHECK((st.f_flag & ST_NOEXEC) == 0);
+    TEST_CHECK_SUCCESS(syscall(SYS_move_mount, mnt_fd, "", AT_FDCWD,
+                               dir.path().c_str(), MOVE_MOUNT_F_EMPTY_PATH));
+    TEST_CHECK_ERRNO(
+        mount(nullptr, dir.path().c_str(), nullptr,
+              MS_REMOUNT | MS_BIND | kUserNamespaceMountFlags, nullptr),
+        EPERM);
+  };
+  EXPECT_THAT(InUserNamespaceAfterSetup(setup, CLONE_NEWPID, fn),
+              IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MountTest, InitUserNamespaceProcMountWithoutVisibleProc) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::function<void()> fn = [&dir] {
+    TEST_CHECK_SUCCESS(unshare(CLONE_NEWNS));
+    TEST_CHECK_SUCCESS(
+        mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr));
+    TEST_CHECK_SUCCESS(umount2("/proc", MNT_DETACH));
+    TEST_CHECK_SUCCESS(mount("proc", dir.path().c_str(), "proc", 0, nullptr));
+  };
+  EXPECT_THAT(InForkedProcess(fn), IsPosixErrorOkAndHolds(0));
 }
 
 TEST(MountTest, PollMountInfo) {
@@ -3097,6 +3788,72 @@ TEST(MountTest, MountInfoAfterUnshare) {
     ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
     ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
   }
+}
+
+TEST(MountTest, OverlayFailedRemovalDoesNotCopyUpParent) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const auto rest = [&] {
+    TEST_CHECK_SUCCESS(unshare(CLONE_NEWNS));
+    TEST_CHECK_SUCCESS(mount("", "/", "", MS_REC | MS_PRIVATE, nullptr));
+    TEST_CHECK_SUCCESS(
+        mount("tmpfs", root.path().c_str(), "tmpfs", 0, nullptr));
+    const std::string lower = JoinPath(root.path(), "lower");
+    const std::string upper = JoinPath(root.path(), "upper");
+    const std::string work = JoinPath(root.path(), "work");
+    const std::string merged = JoinPath(root.path(), "merged");
+    for (const std::string& dir :
+         {lower, upper, work, merged, JoinPath(lower, "d")}) {
+      TEST_CHECK_SUCCESS(mkdir(dir.c_str(), 0755));
+    }
+    const std::string opts = absl::StrCat(
+        "lowerdir=", lower, ",upperdir=", upper, ",workdir=", work);
+    TEST_CHECK_SUCCESS(
+        mount("overlay", merged.c_str(), "overlay", 0, opts.c_str()));
+    const std::string missing = JoinPath(merged, "d/missing");
+    TEST_CHECK(unlink(missing.c_str()) < 0 && errno == ENOENT);
+    TEST_CHECK(rmdir(missing.c_str()) < 0 && errno == ENOENT);
+    struct stat st;
+    TEST_CHECK(lstat(JoinPath(upper, "d").c_str(), &st) < 0 && errno == ENOENT);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MountTest, OverlayOpenFailingFileTypeCheckDoesNotCopyUp) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const auto rest = [&] {
+    TEST_CHECK_SUCCESS(unshare(CLONE_NEWNS));
+    TEST_CHECK_SUCCESS(mount("", "/", "", MS_REC | MS_PRIVATE, nullptr));
+    TEST_CHECK_SUCCESS(
+        mount("tmpfs", root.path().c_str(), "tmpfs", 0, nullptr));
+    const std::string lower = JoinPath(root.path(), "lower");
+    const std::string upper = JoinPath(root.path(), "upper");
+    const std::string work = JoinPath(root.path(), "work");
+    const std::string merged = JoinPath(root.path(), "merged");
+    for (const std::string& dir :
+         {lower, upper, work, merged, JoinPath(lower, "d")}) {
+      TEST_CHECK_SUCCESS(mkdir(dir.c_str(), 0755));
+    }
+    int fd = open(JoinPath(lower, "f").c_str(), O_WRONLY | O_CREAT, 0644);
+    TEST_PCHECK(fd >= 0);
+    TEST_CHECK_SUCCESS(close(fd));
+    TEST_CHECK_SUCCESS(symlink("f", JoinPath(lower, "s").c_str()));
+    const std::string opts = absl::StrCat(
+        "lowerdir=", lower, ",upperdir=", upper, ",workdir=", work);
+    TEST_CHECK_SUCCESS(
+        mount("overlay", merged.c_str(), "overlay", 0, opts.c_str()));
+    TEST_CHECK(open(JoinPath(merged, "s").c_str(), O_WRONLY | O_NOFOLLOW) < 0 &&
+               errno == ELOOP);
+    TEST_CHECK(open(JoinPath(merged, "d").c_str(), O_WRONLY) < 0 &&
+               errno == EISDIR);
+    struct stat st;
+    TEST_CHECK(lstat(JoinPath(upper, "s").c_str(), &st) < 0 && errno == ENOENT);
+    TEST_CHECK(lstat(JoinPath(upper, "d").c_str(), &st) < 0 && errno == ENOENT);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
 
 }  // namespace

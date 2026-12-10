@@ -18,9 +18,11 @@ import (
 	"fmt"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -99,14 +101,36 @@ const (
 // not support LSMs, we do add additional restrictions based on the commoncap
 // and YAMA LSMs.
 //
-// TODO(gvisor.dev/issue/212): The result of CanTrace is immediately stale (e.g., a
-// racing setuid(2) may change traceability). This may pose a risk when a task
-// changes from traceable to not traceable. This is only problematic across
-// execve, where privileges may increase.
+// TODO(gvisor.dev/issue/212): The result of CanTrace is immediately stale
+// (e.g., a racing setuid(2) or execve(2) may change traceability; in
+// particular, a target exec of a set-user/group-ID or non-readable file
+// replaces its MemoryManager with a non-dumpable one). Linux prevents the
+// execve race by holding signal_struct::exec_update_lock across the check and
+// the use of the target's mm (kernel/fork.c:mm_access()). Callers that go on
+// to access the target's memory should use CanTraceAndGetMM so that the
+// access check applies to the MemoryManager they use.
 //
-// We currently do not implement privileged executables (set-user/group-ID bits
-// and file capabilities), so that case is not reachable.
+// +checklocksexclude:target.mu
 func (t *Task) CanTrace(target *Task, attach bool) bool {
+	targetMM, targetUserDumpable := target.memoryManagerAndUserDumpable()
+	return t.canTraceWithMM(target, attach, targetMM, targetUserDumpable)
+}
+
+// memoryManagerAndUserDumpable returns t's MemoryManager and, for use when it
+// is nil, the dumpability it had when it was released.
+func (t *Task) memoryManagerAndUserDumpable() (*mm.MemoryManager, bool) {
+	var targetMM *mm.MemoryManager
+	var targetUserDumpable bool
+	t.WithMuLocked(func(t *Task) {
+		targetMM = t.MemoryManager()
+		targetUserDumpable = t.userDumpable
+	})
+	return targetMM, targetUserDumpable
+}
+
+// canTraceWithMM implements CanTrace, performing the dumpability check
+// against the given targetMM and targetUserDumpable.
+func (t *Task) canTraceWithMM(target *Task, attach bool, targetMM *mm.MemoryManager, targetUserDumpable bool) bool {
 	// "If the calling thread and the target thread are in the same thread
 	// group, access is always allowed." - ptrace(2)
 	//
@@ -119,7 +143,10 @@ func (t *Task) CanTrace(target *Task, attach bool) bool {
 		return true
 	}
 
-	if !t.canTraceStandard(target, attach) {
+	if !t.canTraceStandardWithMM(target, attach, targetMM, targetUserDumpable) {
+		return false
+	}
+	if !t.landlockMayTrace(target) {
 		return false
 	}
 
@@ -133,14 +160,47 @@ func (t *Task) CanTrace(target *Task, attach bool) bool {
 	return true
 }
 
+// CanTraceAndGetMM is the equivalent of Linux's kernel/fork.c:mm_access():
+// it performs the CanTrace check and, on success, returns target's
+// MemoryManager with a user reference held (which the caller must drop with
+// DecUsers). The access check is performed against the returned
+// MemoryManager, so a concurrent execve cannot substitute a different
+// (possibly non-dumpable) mm between the check and the caller's use of it;
+// Linux prevents the same race by holding signal_struct::exec_update_lock.
+// As in Linux, it returns ESRCH if target has no MemoryManager and EACCES if
+// the access check fails.
+//
+// +checklocksexclude:target.mu
+func (t *Task) CanTraceAndGetMM(target *Task, attach bool) (*mm.MemoryManager, error) {
+	targetMM, targetUserDumpable := target.memoryManagerAndUserDumpable()
+	if targetMM == nil {
+		return nil, linuxerr.ESRCH
+	}
+	if !targetMM.IncUsers() {
+		return nil, linuxerr.EFAULT
+	}
+	if !t.canTraceWithMM(target, attach, targetMM, targetUserDumpable) {
+		// canTraceWithMM holds no locks on return, so dropping what may be
+		// the last reference to the MemoryManager is safe here.
+		targetMM.DecUsers(t)
+		return nil, linuxerr.EACCES
+	}
+	return targetMM, nil
+}
+
 // canTraceLocked is the same as CanTrace, except the caller must already hold
 // the TaskSet mutex (for reading or writing).
+//
+// +checklocksexclude:target.mu
 func (t *Task) canTraceLocked(target *Task, attach bool) bool {
 	if t.tg == target.tg {
 		return true
 	}
 
 	if !t.canTraceStandard(target, attach) {
+		return false
+	}
+	if !t.landlockMayTrace(target) {
 		return false
 	}
 
@@ -156,6 +216,8 @@ func (t *Task) canTraceLocked(target *Task, attach bool) bool {
 // kernel/ptrace.c:__ptrace_may_access as well as the commoncap LSM
 // implementation of the security_ptrace_access_check() interface, which is
 // always invoked.
+//
+// +checklocksexclude:target.mu
 func (t *Task) canTraceStandard(target *Task, attach bool) bool {
 	// """
 	// TODO(gvisor.dev/issue/260): 1. If the access mode specifies
@@ -200,25 +262,32 @@ func (t *Task) canTraceStandard(target *Task, attach bool) bool {
 	// PTRACE_MODE_READ and PTRACE_MODE_ATTACH. (ED: From earlier in this
 	// section: "the commoncap LSM ... is always invoked".)
 	// """
+	targetMM, targetUserDumpable := target.memoryManagerAndUserDumpable()
+	return t.canTraceStandardWithMM(target, attach, targetMM, targetUserDumpable)
+}
+
+// canTraceStandardWithMM is the same as canTraceStandard, but performs the
+// dumpability check against the given targetMM and targetUserDumpable rather
+// than fetching them from target.
+func (t *Task) canTraceStandardWithMM(target *Task, attach bool, targetMM *mm.MemoryManager, targetUserDumpable bool) bool {
 	callerCreds := t.Credentials()
 	targetCreds := target.Credentials()
-	if callerCreds.HasCapabilityIn(linux.CAP_SYS_PTRACE, targetCreds.UserNamespace) {
-		return true
+	hasPtraceCapInTargetNS := callerCreds.HasCapabilityIn(linux.CAP_SYS_PTRACE, targetCreds.UserNamespace)
+	if !hasPtraceCapInTargetNS {
+		if cuid := callerCreds.RealKUID; cuid != targetCreds.RealKUID || cuid != targetCreds.EffectiveKUID || cuid != targetCreds.SavedKUID {
+			return false
+		}
+		if cgid := callerCreds.RealKGID; cgid != targetCreds.RealKGID || cgid != targetCreds.EffectiveKGID || cgid != targetCreds.SavedKGID {
+			return false
+		}
 	}
-	if cuid := callerCreds.RealKUID; cuid != targetCreds.RealKUID || cuid != targetCreds.EffectiveKUID || cuid != targetCreds.SavedKUID {
-		return false
-	}
-	if cgid := callerCreds.RealKGID; cgid != targetCreds.RealKGID || cgid != targetCreds.EffectiveKGID || cgid != targetCreds.SavedKGID {
-		return false
-	}
-	var targetMM *mm.MemoryManager
-	var targetUserDumpable bool
-	target.WithMuLocked(func(t *Task) {
-		targetMM = t.MemoryManager()
-		targetUserDumpable = t.userDumpable
-	})
 	if targetMM != nil {
-		if targetMM.Dumpability() != mm.UserDumpable {
+		// The capability against non-dumpable targets must be held in the
+		// MemoryManager's user namespace (Linux: mm_struct::user_ns), which
+		// fs/exec.c:would_dump() may have lowered to an ancestor of the
+		// target's namespace at execve.
+		if targetMM.Dumpability() != mm.UserDumpable &&
+			!callerCreds.HasCapabilityIn(linux.CAP_SYS_PTRACE, mmUserNamespace(targetMM)) {
 			return false
 		}
 	} else {
@@ -226,13 +295,52 @@ func (t *Task) canTraceStandard(target *Task, attach bool) bool {
 			return false
 		}
 	}
-	if callerCreds.UserNamespace != targetCreds.UserNamespace {
-		return false
-	}
-	if targetCreds.PermittedCaps&^callerCreds.PermittedCaps != 0 {
-		return false
+	if !hasPtraceCapInTargetNS {
+		if callerCreds.UserNamespace != targetCreds.UserNamespace {
+			return false
+		}
+		if targetCreds.PermittedCaps&^callerCreds.PermittedCaps != 0 {
+			return false
+		}
 	}
 	return true
+}
+
+// mmUserNamespace returns m's user namespace, which the loader sets on every
+// MemoryManager before it becomes reachable by other tasks.
+func mmUserNamespace(m *mm.MemoryManager) *auth.UserNamespace {
+	ns := m.UserNamespace()
+	if ns == nil {
+		panic("MemoryManager has no user namespace")
+	}
+	return ns
+}
+
+// ptraceAccessVM returns whether t, which must be target's tracer, may access
+// target's memory via ptrace requests such as PTRACE_PEEKDATA, per Linux's
+// kernel/ptrace.c:ptrace_access_vm().
+func (t *Task) ptraceAccessVM(target *Task) bool {
+	var targetMM *mm.MemoryManager
+	var tracerCreds *auth.Credentials
+	ts := t.tg.pidns.owner
+	ts.mu.RLock()
+	tracerCreds = target.ptracerCreds
+	target.WithMuLocked(func(t *Task) {
+		targetMM = t.MemoryManager()
+	})
+	ts.mu.RUnlock()
+	if targetMM == nil {
+		return false
+	}
+	if targetMM.Dumpability() == mm.UserDumpable {
+		return true
+	}
+	if tracerCreds == nil {
+		// Every path that establishes a tracing relationship snapshots the
+		// tracer credentials, and saved states preserve them.
+		panic("traced task has no tracer credential snapshot")
+	}
+	return tracerCreds.HasCapabilityIn(linux.CAP_SYS_PTRACE, mmUserNamespace(targetMM))
 }
 
 // canTraceYAMALocked performs ptrace access checks as defined by the YAMA LSM
@@ -383,7 +491,7 @@ func (t *Task) beginPtraceStopLocked() bool {
 	return true
 }
 
-// Preconditions: The TaskSet mutex must be locked.
+// +checklocksread:t.tg.pidns.owner.mu
 func (t *Task) ptraceTrapLocked(code int32) {
 	// This is unconditional in ptrace_stop().
 	t.tg.signalHandlers.mu.Lock()
@@ -439,9 +547,9 @@ func (t *Task) ptraceUnfreeze() {
 	t.ptraceUnfreezeLocked()
 }
 
-// Preconditions:
-//   - t must be in a frozen ptraceStop.
-//   - t's signal mutex must be locked.
+// Preconditions: t must be in a frozen ptraceStop.
+//
+// +checklocks:t.tg.signalHandlers.mu
 func (t *Task) ptraceUnfreezeLocked() {
 	// Do this even if the task has been killed to ensure a panic if t.stop is
 	// nil or not a ptraceStop.
@@ -474,6 +582,48 @@ func (t *Task) ptraceUnstop(mode ptraceSyscallMode, singlestep bool, sig linux.S
 	return nil
 }
 
+// landlockMayTrace returns true if Landlock allows t to access target in the
+// ptrace sense: if t has no Landlock domain, or if t's domain is target's
+// domain or one of the domains that target's domain was stacked onto. For
+// example, a landlocked task may trace a child that restricted itself further
+// after fork, but not its parent, a sibling that restricted itself
+// separately, or a task without a domain. Callers that allow access within
+// the thread group do so before they call landlockMayTrace.
+func (t *Task) landlockMayTrace(target *Task) bool {
+	return auth.LandlockCanPtrace(t.Credentials().LandlockDomain, target.Credentials().LandlockDomain)
+}
+
+// CheckLandlockTaskAccess returns EACCES if the Landlock domain of ctx's task
+// does not allow it to access target in the ptrace sense, and nil otherwise.
+// Access within the task's thread group, and access with no calling task, are
+// always allowed. procfs checks it for entries that it does not otherwise
+// guard with the ptrace access check, such as /proc/[pid]/ns/*.
+func CheckLandlockTaskAccess(ctx context.Context, target *Task) error {
+	t := TaskFromContext(ctx)
+	if t == nil || t.tg == target.tg || t.landlockMayTrace(target) {
+		return nil
+	}
+	return linuxerr.EACCES
+}
+
+// canTracemeLocked returns true if t's parent may trace t via PTRACE_TRACEME.
+// Unlike attachment, Linux's kernel/ptrace.c:ptrace_traceme() performs no
+// __ptrace_may_access() check (so the target's dumpability is irrelevant);
+// authorization is security_ptrace_traceme(), implemented by
+// security/commoncap.c:cap_ptrace_traceme().
+//
+// Preconditions: t.parent != nil. The TaskSet mutex must be locked.
+func (t *Task) canTracemeLocked() bool {
+	parentCreds := t.parent.Credentials()
+	childCreds := t.Credentials()
+	if parentCreds.UserNamespace == childCreds.UserNamespace &&
+		childCreds.PermittedCaps&^parentCreds.PermittedCaps == 0 {
+		return true
+	}
+	return parentCreds.HasCapabilityIn(linux.CAP_SYS_PTRACE, childCreds.UserNamespace)
+}
+
+// +checklocksexclude:t.mu
 func (t *Task) ptraceTraceme() error {
 	t.tg.pidns.owner.mu.Lock()
 	defer t.tg.pidns.owner.mu.Unlock()
@@ -493,7 +643,10 @@ func (t *Task) ptraceTraceme() error {
 		// returning nil here is correct.
 		return nil
 	}
-	if !t.parent.canTraceLocked(t, true) {
+	if !t.parent.landlockMayTrace(t) {
+		return linuxerr.EPERM
+	}
+	if !t.canTracemeLocked() {
 		return linuxerr.EPERM
 	}
 	if t.parent.exitStateLocked() != TaskExitNone {
@@ -502,55 +655,103 @@ func (t *Task) ptraceTraceme() error {
 		return nil
 	}
 	t.ptraceTracer.Store(t.parent)
+	// Linux's ptrace_traceme() => ptrace_link() snapshots the caller's (i.e.
+	// the tracee's own) credentials.
+	t.ptracerCreds = t.Credentials()
 	t.parent.ptraceTracees[t] = struct{}{}
 	return nil
 }
 
+// prepareForPtrace prepares t's current address space for tracing. It is safe
+// to call after t has released its MemoryManager or after the address space has
+// already been prepared.
+func (t *Task) prepareForPtrace(ctx context.Context) error {
+	targetMM, _ := t.memoryManagerAndUserDumpable()
+	if targetMM == nil || !targetMM.IncUsers() {
+		return nil
+	}
+	defer targetMM.DecUsers(ctx)
+	return targetMM.PrepareForPtrace(ctx)
+}
+
 // ptraceAttach implements ptrace(PTRACE_ATTACH, target) if seize is false, and
 // ptrace(PTRACE_SEIZE, target, 0, opts) if seize is true. t is the caller.
+//
+// +checklocksexclude:target.mu
 func (t *Task) ptraceAttach(target *Task, seize bool, opts uintptr) error {
-	t.tg.pidns.owner.mu.Lock()
-	defer t.tg.pidns.owner.mu.Unlock()
+	ts := t.tg.pidns.owner
+	ts.mu.Lock()
 	if !t.canTraceLocked(target, true) {
+		ts.mu.Unlock()
 		return linuxerr.EPERM
 	}
 	if target.hasTracer() {
+		ts.mu.Unlock()
 		return linuxerr.EPERM
 	}
 	// Attaching to zombies and dead tasks is not permitted; the exit
 	// notification logic relies on this. Linux allows attaching to PF_EXITING
 	// tasks, though.
 	if target.exitStateLocked() >= TaskExitZombie {
+		ts.mu.Unlock()
 		return linuxerr.EPERM
 	}
 	if seize {
 		if err := target.ptraceSetOptionsLocked(opts); err != nil {
+			ts.mu.Unlock()
 			return linuxerr.EIO
 		}
 	}
 	target.ptraceTracer.Store(t)
+	target.ptracerCreds = t.Credentials()
 	t.ptraceTracees[target] = struct{}{}
 	target.tg.signalHandlers.mu.Lock()
 	target.ptraceSeized = seize
+	target.tg.signalHandlers.mu.Unlock()
+	ts.mu.Unlock()
+
+	if err := target.prepareForPtrace(t); err != nil {
+		t.Warningf("Unable to prepare address space for ptrace: %v", err)
+		target.detachPtraceRelationship(t)
+		return linuxerr.EIO
+	}
+
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if target.Tracer() != t || target.exitStateLocked() >= TaskExitZombie {
+		return nil
+	}
+	target.tg.signalHandlers.mu.Lock()
+	defer target.tg.signalHandlers.mu.Unlock()
 	// "Unlike PTRACE_ATTACH, PTRACE_SEIZE does not stop the process." -
 	// ptrace(2)
 	if !seize {
-		target.sendSignalLocked(&linux.SignalInfo{
+		target.sendForcedSignalLocked(&linux.SignalInfo{
 			Signo: int32(linux.SIGSTOP),
 			Code:  linux.SI_USER,
 		}, false /* group */)
 	}
-	// Undocumented Linux feature: If the tracee is already group-stopped (and
-	// consequently will not report the SIGSTOP just sent), force it to leave
-	// and re-enter the stop so that it will switch to a ptrace-stop.
+	// For both requests, report an existing group-stop to the new tracer.
+	// Leave and re-enter the stop so that it becomes a waitable ptrace-stop.
 	if target.stop == (*groupStop)(nil) {
 		target.trapStopPending = true
 		target.endInternalStopLocked()
 		// TODO(jamieliu): Linux blocks ptrace_attach() until the task has
 		// entered the ptrace-stop (or exited) via JOBCTL_TRAPPING.
 	}
-	target.tg.signalHandlers.mu.Unlock()
 	return nil
+}
+
+// detachPtraceRelationship detaches t if tracer still owns its ptrace
+// relationship.
+func (t *Task) detachPtraceRelationship(tracer *Task) {
+	t.tg.pidns.owner.mu.Lock()
+	defer t.tg.pidns.owner.mu.Unlock()
+	if t.Tracer() != tracer {
+		return
+	}
+	t.forgetTracerLocked()
+	delete(tracer.ptraceTracees, t)
 }
 
 // ptraceDetach implements ptrace(PTRACE_DETACH, target, 0, sig). t is the
@@ -567,19 +768,21 @@ func (t *Task) ptraceDetach(target *Task, sig linux.Signal) error {
 	t.tg.pidns.owner.mu.Lock()
 	defer t.tg.pidns.owner.mu.Unlock()
 	target.ptraceCode = int32(sig)
-	target.forgetTracerLocked()
+	// A tracee belongs to its tracer's TaskSet, whose mutex is held here;
+	// checklocks cannot relate target to t through that relationship.
+	target.forgetTracerLocked() // +checklocksignore
 	delete(t.ptraceTracees, target)
 	return nil
 }
 
 // exitPtraceLocked is called in the exit path to detach all of t's tracees.
 //
-// Preconditions: The TaskSet mutex must be locked for writing.
+// +checklocks:t.tg.pidns.owner.mu
 func (t *Task) exitPtraceLocked() {
 	for target := range t.ptraceTracees {
 		if target.ptraceOpts.ExitKill {
 			target.tg.signalHandlers.mu.Lock()
-			target.sendSignalLocked(&linux.SignalInfo{
+			target.sendForcedSignalLocked(&linux.SignalInfo{
 				Signo: int32(linux.SIGKILL),
 			}, false /* group */)
 			target.tg.signalHandlers.mu.Unlock()
@@ -587,7 +790,9 @@ func (t *Task) exitPtraceLocked() {
 		// Leave ptraceCode unchanged so that if the task is ptrace-stopped, it
 		// observes the ptraceCode it set before it entered the stop. I believe
 		// this is consistent with Linux.
-		target.forgetTracerLocked()
+		// Map members belong to t's locked TaskSet; checklocks cannot
+		// follow that relationship to target.
+		target.forgetTracerLocked() // +checklocksignore
 	}
 	clear(t.ptraceTracees) // nil maps cannot be saved
 
@@ -604,12 +809,13 @@ func (t *Task) exitPtraceLocked() {
 // forgetTracerLocked detaches t's tracer and ensures that t is no longer
 // ptrace-stopped.
 //
-// Preconditions: The TaskSet mutex must be locked for writing.
+// +checklocks:t.tg.pidns.owner.mu
 func (t *Task) forgetTracerLocked() {
 	t.ptraceOpts = ptraceOptions{}
 	t.ptraceSyscallMode = ptraceSyscallNone
 	t.ptraceSinglestep = false
 	t.ptraceTracer.Store(nil)
+	t.ptracerCreds = nil
 	if t.exitTracerNotified && !t.exitTracerAcked {
 		t.exitTracerAcked = true
 		// Don't hold signalHandlers.mu while calling exitNotifyLocked,
@@ -735,7 +941,7 @@ func (t *Task) ptraceSyscallExit() {
 	t.ptraceSyscallStopLocked()
 }
 
-// Preconditions: The TaskSet mutex must be locked.
+// +checklocksread:t.tg.pidns.owner.mu
 func (t *Task) ptraceSyscallStopLocked() {
 	code := int32(linux.SIGTRAP)
 	if t.ptraceOpts.SysGood {
@@ -767,9 +973,10 @@ func (t *Task) ptraceClone(kind ptraceCloneKind, child *Task, args *linux.CloneA
 	if !t.hasTracer() {
 		return false
 	}
-	t.tg.pidns.owner.mu.Lock()
-	defer t.tg.pidns.owner.mu.Unlock()
+	ts := t.tg.pidns.owner
+	ts.mu.Lock()
 	event := false
+	autoAttached := false
 	if args.Flags&linux.CLONE_UNTRACED == 0 {
 		switch kind {
 		case ptraceCloneKindClone:
@@ -808,7 +1015,12 @@ func (t *Task) ptraceClone(kind ptraceCloneKind, child *Task, args *linux.CloneA
 	if event || args.Flags&linux.CLONE_PTRACE != 0 {
 		tracer := t.Tracer()
 		if tracer != nil {
+			autoAttached = true
 			child.ptraceTracer.Store(tracer)
+			// Automatically attached children inherit the forking tracee's
+			// tracer credential snapshot, as in Linux's
+			// include/linux/ptrace.h:ptrace_init_task().
+			child.ptracerCreds = t.ptracerCreds
 			tracer.ptraceTracees[child] = struct{}{}
 			child.tg.signalHandlers.mu.Lock()
 			// "The "seized" behavior ... is inherited by children that are
@@ -832,6 +1044,12 @@ func (t *Task) ptraceClone(kind ptraceCloneKind, child *Task, args *linux.CloneA
 			// The child will self-interrupt() when its task goroutine starts
 			// running, so we don't have to.
 			child.tg.signalHandlers.mu.Unlock()
+		}
+	}
+	ts.mu.Unlock()
+	if autoAttached {
+		if err := child.prepareForPtrace(t); err != nil {
+			t.Warningf("Unable to prepare auto-attached child for ptrace: %v", err)
 		}
 	}
 	return event
@@ -860,6 +1078,10 @@ func (t *Task) ptraceVforkDone(child ThreadID) bool {
 // oldTID was read, oldTID may be 0. This is consistent with Linux.)
 func (t *Task) ptraceExec(oldTID ThreadID) {
 	if !t.hasTracer() {
+		return
+	}
+	if err := t.prepareForPtrace(t); err != nil {
+		t.Warningf("Unable to prepare exec address space for ptrace: %v", err)
 		return
 	}
 	t.tg.pidns.owner.mu.RLock()
@@ -913,7 +1135,7 @@ func (t *Task) ptraceExit() {
 	t.ptraceEventLocked(linux.PTRACE_EVENT_EXIT, uint64(status))
 }
 
-// Preconditions: The TaskSet mutex must be locked.
+// +checklocksread:t.tg.pidns.owner.mu
 func (t *Task) ptraceEventLocked(event int32, msg uint64) {
 	t.ptraceEventMsg = msg
 	// """
@@ -1042,6 +1264,10 @@ type runPtraceAfterExecveCredsLock struct {
 	data   hostarch.Addr
 }
 
+// The task run loop calls this state without r.target.mu held; the
+// taskRunState interface does not expose the target task.
+//
+// +checklocksexclude:r.target.mu
 func (r *runPtraceAfterExecveCredsLock) execute(t *Task) taskRunState {
 	if t.killed() {
 		// execveCredsMutexUnlock() will not pass us the lock after we were killed, so there is no
@@ -1061,10 +1287,24 @@ func (r *runPtraceAfterExecveCredsLock) execute(t *Task) taskRunState {
 }
 
 // Ptrace implements ptrace(2) excluding PTRACE_ATTACH and PTRACE_SEIZE.
+//
+// +checklocksexclude:t.mu
 func (t *Task) Ptrace(req int64, pid ThreadID, addr, data hostarch.Addr) error {
 	// PTRACE_TRACEME ignores all other arguments.
 	if req == linux.PTRACE_TRACEME {
-		return t.ptraceTraceme()
+		if err := t.ptraceTraceme(); err != nil {
+			return err
+		}
+		tracer := t.Tracer()
+		if tracer == nil {
+			return nil
+		}
+		if err := t.prepareForPtrace(t); err != nil {
+			t.Warningf("Unable to prepare address space for ptrace: %v", err)
+			t.detachPtraceRelationship(tracer)
+			return linuxerr.EIO
+		}
+		return nil
 	}
 	// All other ptrace requests operate on a current or future tracee
 	// specified by pid.
@@ -1178,6 +1418,9 @@ func (t *Task) Ptrace(req int64, pid ThreadID, addr, data hostarch.Addr) error {
 
 	switch req {
 	case linux.PTRACE_PEEKTEXT, linux.PTRACE_PEEKDATA:
+		if !t.ptraceAccessVM(target) {
+			return linuxerr.EIO
+		}
 		// "At the system call level, the PTRACE_PEEKTEXT, PTRACE_PEEKDATA, and
 		// PTRACE_PEEKUSER requests have a different API: they store the result
 		// at the address specified by the data parameter, and the return value
@@ -1190,6 +1433,9 @@ func (t *Task) Ptrace(req int64, pid ThreadID, addr, data hostarch.Addr) error {
 		return err
 
 	case linux.PTRACE_POKETEXT, linux.PTRACE_POKEDATA:
+		if !t.ptraceAccessVM(target) {
+			return linuxerr.EIO
+		}
 		word := t.Arch().Native(uintptr(data))
 		_, err := word.CopyOut(target.CopyContext(t, usermem.IOOpts{IgnorePermissions: true}), addr)
 		return err

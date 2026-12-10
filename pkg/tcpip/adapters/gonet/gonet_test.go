@@ -19,13 +19,14 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/net/nettest"
-	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
@@ -139,12 +140,12 @@ func TestCloseReader(t *testing.T) {
 
 	addr := tcpip.FullAddress{
 		NIC:  NICID,
-		Addr: tcpip.AddrFromSlice(net.IPv4(169, 254, 10, 1).To4()),
+		Addr: netip.AddrFrom4([4]byte{169, 254, 10, 1}),
 		Port: 11211,
 	}
 	protocolAddr := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: addr.Addr.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(addr.Addr),
 	}
 	if err := s.AddProtocolAddress(NICID, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", NICID, protocolAddr, err)
@@ -202,12 +203,12 @@ func TestCloseReaderWithForwarder(t *testing.T) {
 
 	addr := tcpip.FullAddress{
 		NIC:  NICID,
-		Addr: tcpip.AddrFromSlice(net.IPv4(169, 254, 10, 1).To4()),
+		Addr: netip.AddrFrom4([4]byte{169, 254, 10, 1}),
 		Port: 11211,
 	}
 	protocolAddr := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: addr.Addr.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(addr.Addr),
 	}
 	if err := s.AddProtocolAddress(NICID, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", NICID, protocolAddr, err)
@@ -266,12 +267,12 @@ func TestCloseRead(t *testing.T) {
 
 	addr := tcpip.FullAddress{
 		NIC:  NICID,
-		Addr: tcpip.AddrFromSlice(net.IPv4(169, 254, 10, 1).To4()),
+		Addr: netip.AddrFrom4([4]byte{169, 254, 10, 1}),
 		Port: 11211,
 	}
 	protocolAddr := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: addr.Addr.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(addr.Addr),
 	}
 	if err := s.AddProtocolAddress(NICID, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", NICID, protocolAddr, err)
@@ -328,12 +329,12 @@ func TestCloseWrite(t *testing.T) {
 
 	addr := tcpip.FullAddress{
 		NIC:  NICID,
-		Addr: tcpip.AddrFromSlice(net.IPv4(169, 254, 10, 1).To4()),
+		Addr: netip.AddrFrom4([4]byte{169, 254, 10, 1}),
 		Port: 11211,
 	}
 	protocolAddr := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: addr.Addr.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(addr.Addr),
 	}
 	if err := s.AddProtocolAddress(NICID, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", NICID, protocolAddr, err)
@@ -396,12 +397,12 @@ func TestCloseStack(t *testing.T) {
 
 	addr := tcpip.FullAddress{
 		NIC:  NICID,
-		Addr: tcpip.AddrFromSlice(net.IPv4(169, 254, 10, 1).To4()),
+		Addr: netip.AddrFrom4([4]byte{169, 254, 10, 1}),
 		Port: 11211,
 	}
 	protocolAddr := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: addr.Addr.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(addr.Addr),
 	}
 	if err := s.AddProtocolAddress(NICID, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", NICID, protocolAddr, err)
@@ -460,20 +461,20 @@ func TestUDPForwarder(t *testing.T) {
 		s.Wait()
 	}()
 
-	ip1 := tcpip.AddrFromSlice(net.IPv4(169, 254, 10, 1).To4())
+	ip1 := netip.AddrFrom4([4]byte{169, 254, 10, 1})
 	addr1 := tcpip.FullAddress{NIC: NICID, Addr: ip1, Port: 11211}
 	protocolAddr1 := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: ip1.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(ip1),
 	}
 	if err := s.AddProtocolAddress(NICID, protocolAddr1, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", NICID, protocolAddr1, err)
 	}
-	ip2 := tcpip.AddrFromSlice(net.IPv4(169, 254, 10, 2).To4())
+	ip2 := netip.AddrFrom4([4]byte{169, 254, 10, 2})
 	addr2 := tcpip.FullAddress{NIC: NICID, Addr: ip2, Port: 11311}
 	protocolAddr2 := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: ip2.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(ip2),
 	}
 	if err := s.AddProtocolAddress(NICID, protocolAddr2, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", NICID, protocolAddr2, err)
@@ -539,13 +540,13 @@ func TestDeadlineChange(t *testing.T) {
 
 	addr := tcpip.FullAddress{
 		NIC:  NICID,
-		Addr: tcpip.AddrFromSlice(net.IPv4(169, 254, 10, 1).To4()),
+		Addr: netip.AddrFrom4([4]byte{169, 254, 10, 1}),
 		Port: 11211,
 	}
 
 	protocolAddr := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: addr.Addr.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(addr.Addr),
 	}
 	if err := s.AddProtocolAddress(NICID, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", NICID, protocolAddr, err)
@@ -602,20 +603,20 @@ func TestPacketConnTransfer(t *testing.T) {
 		s.Wait()
 	}()
 
-	ip1 := tcpip.AddrFromSlice(net.IPv4(169, 254, 10, 1).To4())
+	ip1 := netip.AddrFrom4([4]byte{169, 254, 10, 1})
 	addr1 := tcpip.FullAddress{NIC: NICID, Addr: ip1, Port: 11211}
 	protocolAddr1 := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: ip1.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(ip1),
 	}
 	if err := s.AddProtocolAddress(NICID, protocolAddr1, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", NICID, protocolAddr1, err)
 	}
-	ip2 := tcpip.AddrFromSlice(net.IPv4(169, 254, 10, 2).To4())
+	ip2 := netip.AddrFrom4([4]byte{169, 254, 10, 2})
 	addr2 := tcpip.FullAddress{NIC: NICID, Addr: ip2, Port: 11311}
 	protocolAddr2 := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: ip2.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(ip2),
 	}
 	if err := s.AddProtocolAddress(NICID, protocolAddr2, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", NICID, protocolAddr2, err)
@@ -670,11 +671,11 @@ func TestConnectedPacketConnTransfer(t *testing.T) {
 		s.Wait()
 	}()
 
-	ip := tcpip.AddrFromSlice(net.IPv4(169, 254, 10, 1).To4())
+	ip := netip.AddrFrom4([4]byte{169, 254, 10, 1})
 	addr := tcpip.FullAddress{NIC: NICID, Addr: ip, Port: 11211}
 	protocolAddr := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: ip.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(ip),
 	}
 	if err := s.AddProtocolAddress(NICID, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", NICID, protocolAddr, err)
@@ -720,11 +721,11 @@ func makePipe() (c1, c2 net.Conn, stop func(), err error) {
 		return nil, nil, nil, fmt.Errorf("newLoopbackStack() = %v", e)
 	}
 
-	ip := tcpip.AddrFromSlice(net.IPv4(169, 254, 10, 1).To4())
+	ip := netip.AddrFrom4([4]byte{169, 254, 10, 1})
 	addr := tcpip.FullAddress{NIC: NICID, Addr: ip, Port: 11211}
 	protocolAddr := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: ip.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(ip),
 	}
 	if err := s.AddProtocolAddress(NICID, protocolAddr, stack.AddressProperties{}); err != nil {
 		return nil, nil, nil, fmt.Errorf("AddProtocolAddress(%d, %+v, {}): %s", NICID, protocolAddr, err)
@@ -764,18 +765,11 @@ func makePipe() (c1, c2 net.Conn, stop func(), err error) {
 }
 
 func TestTCPConnTransfer(t *testing.T) {
-	c1, c2, _, err := makePipe()
+	c1, c2, stop, err := makePipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		if err := c1.Close(); err != nil {
-			t.Error("c1.Close():", err)
-		}
-		if err := c2.Close(); err != nil {
-			t.Error("c2.Close():", err)
-		}
-	}()
+	t.Cleanup(stop)
 
 	c1.SetDeadline(time.Now().Add(time.Second))
 	c2.SetDeadline(time.Now().Add(time.Second))
@@ -820,7 +814,7 @@ func TestTCPDialError(t *testing.T) {
 		s.Wait()
 	}()
 
-	ip := tcpip.AddrFromSlice(net.IPv4(169, 254, 10, 1).To4())
+	ip := netip.AddrFrom4([4]byte{169, 254, 10, 1})
 	addr := tcpip.FullAddress{NIC: NICID, Addr: ip, Port: 11211}
 
 	switch _, err := DialTCP(s, addr, ipv4.ProtocolNumber); err := err.(type) {
@@ -845,12 +839,12 @@ func TestDialContextTCPCanceled(t *testing.T) {
 
 	addr := tcpip.FullAddress{
 		NIC:  NICID,
-		Addr: tcpip.AddrFromSlice(net.IPv4(169, 254, 10, 1).To4()),
+		Addr: netip.AddrFrom4([4]byte{169, 254, 10, 1}),
 		Port: 11211,
 	}
 	protocolAddr := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: addr.Addr.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(addr.Addr),
 	}
 	if err := s.AddProtocolAddress(NICID, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", NICID, protocolAddr, err)
@@ -877,12 +871,12 @@ func TestDialContextTCPTimeout(t *testing.T) {
 
 	addr := tcpip.FullAddress{
 		NIC:  NICID,
-		Addr: tcpip.AddrFromSlice(net.IPv4(169, 254, 10, 1).To4()),
+		Addr: netip.AddrFrom4([4]byte{169, 254, 10, 1}),
 		Port: 11211,
 	}
 	protocolAddr := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: addr.Addr.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(addr.Addr),
 	}
 	if err := s.AddProtocolAddress(NICID, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", NICID, protocolAddr, err)
@@ -941,12 +935,12 @@ func TestInterruptListender(t *testing.T) {
 
 			addr := tcpip.FullAddress{
 				NIC:  NICID,
-				Addr: tcpip.AddrFromSlice(net.IPv4(169, 254, 10, 1).To4()),
+				Addr: netip.AddrFrom4([4]byte{169, 254, 10, 1}),
 				Port: 11211,
 			}
 			protocolAddr := tcpip.ProtocolAddress{
 				Protocol:          ipv4.ProtocolNumber,
-				AddressWithPrefix: addr.Addr.WithPrefix(),
+				AddressWithPrefix: tcpip.FullPrefix(addr.Addr),
 			}
 			if err := s.AddProtocolAddress(NICID, protocolAddr, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", NICID, protocolAddr, err)
@@ -1011,22 +1005,19 @@ func TestNetTest(t *testing.T) {
 
 // NOTE(gvisor.dev/issue/9885): Regression test.
 func TestDeadlineTimerAfterZeroValue(t *testing.T) {
-	timer := &deadlineTimer{}
-	timer.init()
-
-	wg := sync.WaitGroup{}
-	ch := timer.readCancel()
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	synctest.Test(t, func(t *testing.T) {
+		timer := newDeadlineTimer()
+		ch := timer.readCancel()
+		// Keep the future timer pending even if the host deschedules this test.
+		for _, deadline := range []time.Time{time.Now().Add(10 * time.Second), {}, time.Unix(1, 0)} {
+			if err := timer.SetReadDeadline(deadline); err != nil {
+				t.Fatalf("SetReadDeadline(%v): %v", deadline, err)
+			}
+		}
 		select {
 		case <-ch:
-		case <-time.After(1 * time.Second):
-			t.Fail()
+		default:
+			t.Fatal("original cancellation channel was not closed")
 		}
-	}()
-	timer.SetReadDeadline(time.Now().Add(10 * time.Second))
-	timer.SetReadDeadline(time.Time{})
-	timer.SetReadDeadline(time.Unix(1, 0))
-	wg.Wait()
+	})
 }

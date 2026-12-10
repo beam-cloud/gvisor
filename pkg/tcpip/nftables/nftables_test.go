@@ -19,13 +19,16 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"net/netip"
 	"reflect"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/rand"
@@ -35,6 +38,9 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
@@ -139,6 +145,9 @@ const (
 
 	// Arbitrary Packet Type
 	arbitraryPktType = tcpip.PacketOutgoing
+
+	// Arbitrary Packet Mark
+	arbitraryMark = 0x2a
 )
 
 var (
@@ -175,8 +184,8 @@ var (
 			TTL:            arbitraryTimeToLive,
 			Protocol:       uint8(tcpTransportProtocol),
 			Checksum:       0,
-			SrcAddr:        tcpip.AddrFrom4(arbitraryIPv4AddrB),
-			DstAddr:        tcpip.AddrFrom4(arbitraryIPv4AddrB2),
+			SrcAddr:        netip.AddrFrom4(arbitraryIPv4AddrB),
+			DstAddr:        netip.AddrFrom4(arbitraryIPv4AddrB2),
 			Options:        nil,
 		}
 	}
@@ -194,8 +203,8 @@ var (
 			PayloadLength:     uint16(ipv6MinPayloadLength),
 			TransportProtocol: tcpTransportProtocol,
 			HopLimit:          arbitraryTimeToLive,
-			SrcAddr:           tcpip.AddrFrom16(arbitraryIPv6AddrB),
-			DstAddr:           tcpip.AddrFrom16(arbitraryIPv6AddrB2),
+			SrcAddr:           netip.AddrFrom16(arbitraryIPv6AddrB),
+			DstAddr:           netip.AddrFrom16(arbitraryIPv6AddrB2),
 		}
 	}
 
@@ -336,10 +345,8 @@ func makeIPv6TCPPacket(reserved int, ipv6Fields *header.IPv6Fields, tcpFields *h
 
 	// Calculates the TCP checksum using the pseudo-header and sets it in the TCP header.
 	tcpHdr.SetChecksum(^tcpHdr.CalculateChecksum(header.PseudoHeaderChecksum(
-		// Next header is supposed to be in pseudo-header calculation for IPv6
-		// transport protocol checksum, not the transport protocol number according
-		// to RFC 2460 (https://www.rfc-editor.org/rfc/rfc2460.html#section-8.1).
-		header.IPv6(pkt.NetworkHeader().Slice()).TransportProtocol(),
+		// No extension headers separate the IPv6 and TCP headers here.
+		tcpip.TransportProtocolNumber(header.IPv6(pkt.NetworkHeader().Slice()).NextHeader()),
 		ipv6Fields.SrcAddr,
 		ipv6Fields.DstAddr,
 		uint16(ipv6Fields.PayloadLength),
@@ -379,7 +386,7 @@ func TestUnsupportedAddressFamily(t *testing.T) {
 	for _, unsupportedFamily := range []stack.AddressFamily{stack.AddressFamily(stack.NumAFs), stack.AddressFamily(-1)} {
 		// Note: the Prerouting hook is arbitrary (any hook would work).
 		pkt := makeArbitraryPacket(arbitraryReservedHeaderBytes)
-		v, err := nf.EvaluateHook(unsupportedFamily, arbitraryHook, pkt, nil /* route */)
+		v, err := nf.EvaluateHook(unsupportedFamily, arbitraryHook, pkt, nil /* route */, 0 /* outNICID */)
 		if err == nil {
 			t.Fatalf("expecting error for EvaluateHook with unsupported address family %d; got %v verdict, %s packet, and error %v",
 				int(unsupportedFamily),
@@ -411,7 +418,7 @@ func TestAcceptAllForSupportedHooks(t *testing.T) {
 					pkt = makeArbitraryPacket(arbitraryReservedHeaderBytes)
 				}
 				cmpPkt := pkt.Clone()
-				v, err := nf.EvaluateHook(pktFamily, hook, pkt, nil /* route */)
+				v, err := nf.EvaluateHook(pktFamily, hook, pkt, nil /* route */, 0 /* outNICID */)
 
 				supported := supportedHooks[family][hook]
 				if supported {
@@ -440,131 +447,131 @@ func TestEvaluateImmediateVerdict(t *testing.T) {
 		baseOp1  operation // will be nil if unused
 		baseOp2  operation // will be nil if unused
 		targetOp operation // will be nil if unused
-		verdict  stack.NFVerdict
+		verdict  Verdict
 	}{
 		{
 			tname:   "no operations",
-			verdict: stack.NFVerdict{Code: VC(linux.NF_ACCEPT)}, // from base chain policy
+			verdict: Verdict{Code: VC(linux.NF_ACCEPT)}, // from base chain policy
 		},
 		{
 			tname:   "immediately accept",
-			baseOp1: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_ACCEPT)}),
-			verdict: stack.NFVerdict{Code: VC(linux.NF_ACCEPT)},
+			baseOp1: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_ACCEPT)}),
+			verdict: Verdict{Code: VC(linux.NF_ACCEPT)},
 		},
 		{
 			tname:   "immediately drop",
-			baseOp1: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}),
-			verdict: stack.NFVerdict{Code: VC(linux.NF_DROP)},
+			baseOp1: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}),
+			verdict: Verdict{Code: VC(linux.NF_DROP)},
 		},
 		{
 			tname:   "immediately continue with base chain policy accept",
-			baseOp1: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_CONTINUE)}),
-			verdict: stack.NFVerdict{Code: VC(linux.NF_ACCEPT)}, // from base chain policy
+			baseOp1: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NFT_CONTINUE)}),
+			verdict: Verdict{Code: VC(linux.NF_ACCEPT)}, // from base chain policy
 		},
 		{
 			tname:   "immediately return with base chain policy accept",
-			baseOp1: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_RETURN)}),
-			verdict: stack.NFVerdict{Code: VC(linux.NF_ACCEPT)}, // from base chain policy
+			baseOp1: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NFT_RETURN)}),
+			verdict: Verdict{Code: VC(linux.NF_ACCEPT)}, // from base chain policy
 		},
 		{
 			tname:    "immediately jump to target chain that accepts",
-			baseOp1:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: arbitraryTargetChain}),
-			targetOp: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_ACCEPT)}),
-			verdict:  stack.NFVerdict{Code: VC(linux.NF_ACCEPT)},
+			baseOp1:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NFT_JUMP)}),
+			targetOp: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_ACCEPT)}),
+			verdict:  Verdict{Code: VC(linux.NF_ACCEPT)},
 		},
 		{
 			tname:    "immediately jump to target chain that drops",
-			baseOp1:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: arbitraryTargetChain}),
-			targetOp: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}),
-			verdict:  stack.NFVerdict{Code: VC(linux.NF_DROP)},
+			baseOp1:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NFT_JUMP)}),
+			targetOp: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}),
+			verdict:  Verdict{Code: VC(linux.NF_DROP)},
 		},
 		{
 			tname:    "immediately jump to target chain that continues with second rule that accepts",
-			baseOp1:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: arbitraryTargetChain}),
-			targetOp: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_CONTINUE)}),
-			baseOp2:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_ACCEPT)}),
-			verdict:  stack.NFVerdict{Code: VC(linux.NF_ACCEPT)},
+			baseOp1:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NFT_JUMP)}),
+			targetOp: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NFT_CONTINUE)}),
+			baseOp2:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_ACCEPT)}),
+			verdict:  Verdict{Code: VC(linux.NF_ACCEPT)},
 		},
 		{
 			tname:    "immediately jump to target chain that continues with second rule that drops",
-			baseOp1:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: arbitraryTargetChain}),
-			targetOp: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_CONTINUE)}),
-			baseOp2:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}),
-			verdict:  stack.NFVerdict{Code: VC(linux.NF_DROP)},
+			baseOp1:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NFT_JUMP)}),
+			targetOp: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NFT_CONTINUE)}),
+			baseOp2:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}),
+			verdict:  Verdict{Code: VC(linux.NF_DROP)},
 		},
 		{
 			tname:    "immediately goto to target chain that accepts",
-			baseOp1:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_GOTO), ChainName: arbitraryTargetChain}),
-			targetOp: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_ACCEPT)}),
-			verdict:  stack.NFVerdict{Code: VC(linux.NF_ACCEPT)},
+			baseOp1:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NFT_GOTO)}),
+			targetOp: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_ACCEPT)}),
+			verdict:  Verdict{Code: VC(linux.NF_ACCEPT)},
 		},
 		{
 			tname:    "immediately goto to target chain that drops",
-			baseOp1:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_GOTO), ChainName: arbitraryTargetChain}),
-			targetOp: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}),
-			verdict:  stack.NFVerdict{Code: VC(linux.NF_DROP)},
+			baseOp1:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NFT_GOTO)}),
+			targetOp: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}),
+			verdict:  Verdict{Code: VC(linux.NF_DROP)},
 		},
 		{
 			tname:    "immediately goto to target chain that continues with second rule that accepts",
-			baseOp1:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_GOTO), ChainName: arbitraryTargetChain}),
-			targetOp: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_CONTINUE)}),
-			baseOp2:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_ACCEPT)}),
-			verdict:  stack.NFVerdict{Code: VC(linux.NF_ACCEPT)}, // from base chain policy
+			baseOp1:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NFT_GOTO)}),
+			targetOp: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NFT_CONTINUE)}),
+			baseOp2:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_ACCEPT)}),
+			verdict:  Verdict{Code: VC(linux.NF_ACCEPT)}, // from base chain policy
 		},
 		{
 			tname:    "immediately goto to target chain that continues with second rule that drops",
-			baseOp1:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_GOTO), ChainName: arbitraryTargetChain}),
-			targetOp: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_CONTINUE)}),
-			baseOp2:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}),
-			verdict:  stack.NFVerdict{Code: VC(linux.NF_ACCEPT)}, // from base chain policy
+			baseOp1:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NFT_GOTO)}),
+			targetOp: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NFT_CONTINUE)}),
+			baseOp2:  mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}),
+			verdict:  Verdict{Code: VC(linux.NF_ACCEPT)}, // from base chain policy
 		},
 		{
 			tname:   "add data to register then accept",
-			baseOp1: mustCreateImmediate(t, linux.NFT_REG32_13, []byte{0, 1, 2, 3}, stack.NFVerdict{}),
-			baseOp2: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_ACCEPT)}),
-			verdict: stack.NFVerdict{Code: VC(linux.NF_ACCEPT)},
+			baseOp1: mustCreateImmediate(t, linux.NFT_REG32_13, []byte{0, 1, 2, 3}, Verdict{}),
+			baseOp2: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_ACCEPT)}),
+			verdict: Verdict{Code: VC(linux.NF_ACCEPT)},
 		},
 		{
 			tname:   "add data to register then drop",
-			baseOp1: mustCreateImmediate(t, linux.NFT_REG32_15, []byte{0, 1, 2, 3}, stack.NFVerdict{}),
-			baseOp2: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}),
-			verdict: stack.NFVerdict{Code: VC(linux.NF_DROP)},
+			baseOp1: mustCreateImmediate(t, linux.NFT_REG32_15, []byte{0, 1, 2, 3}, Verdict{}),
+			baseOp2: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}),
+			verdict: Verdict{Code: VC(linux.NF_DROP)},
 		},
 		{
 			tname:   "add data to register then continue",
-			baseOp1: mustCreateImmediate(t, linux.NFT_REG_4, []byte{0, 1, 2, 3}, stack.NFVerdict{}),
-			baseOp2: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_CONTINUE)}),
-			verdict: stack.NFVerdict{Code: VC(linux.NF_ACCEPT)}, // from base chain policy
+			baseOp1: mustCreateImmediate(t, linux.NFT_REG_4, []byte{0, 1, 2, 3}, Verdict{}),
+			baseOp2: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NFT_CONTINUE)}),
+			verdict: Verdict{Code: VC(linux.NF_ACCEPT)}, // from base chain policy
 		},
 		{
 			tname:   "multiple accepts",
-			baseOp1: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_ACCEPT)}),
-			baseOp2: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_ACCEPT)}),
-			verdict: stack.NFVerdict{Code: VC(linux.NF_ACCEPT)},
+			baseOp1: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_ACCEPT)}),
+			baseOp2: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_ACCEPT)}),
+			verdict: Verdict{Code: VC(linux.NF_ACCEPT)},
 		},
 		{
 			tname:   "multiple drops",
-			baseOp1: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}),
-			baseOp2: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}),
-			verdict: stack.NFVerdict{Code: VC(linux.NF_DROP)},
+			baseOp1: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}),
+			baseOp2: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}),
+			verdict: Verdict{Code: VC(linux.NF_DROP)},
 		},
 		{
 			tname:   "immediately accept then drop",
-			baseOp1: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_ACCEPT)}),
-			baseOp2: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}),
-			verdict: stack.NFVerdict{Code: VC(linux.NF_ACCEPT)},
+			baseOp1: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_ACCEPT)}),
+			baseOp2: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}),
+			verdict: Verdict{Code: VC(linux.NF_ACCEPT)},
 		},
 		{
 			tname:   "immediately drop then accept",
-			baseOp1: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}),
-			baseOp2: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_ACCEPT)}),
-			verdict: stack.NFVerdict{Code: VC(linux.NF_DROP)},
+			baseOp1: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}),
+			baseOp2: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_ACCEPT)}),
+			verdict: Verdict{Code: VC(linux.NF_DROP)},
 		},
 		{
 			tname:   "immediate load register",
-			baseOp1: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}),
-			baseOp2: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_ACCEPT)}),
-			verdict: stack.NFVerdict{Code: VC(linux.NF_DROP)},
+			baseOp1: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}),
+			baseOp2: mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_ACCEPT)}),
+			verdict: Verdict{Code: VC(linux.NF_DROP)},
 		},
 	} {
 		t.Run(test.tname, func(t *testing.T) {
@@ -586,6 +593,7 @@ func TestEvaluateImmediateVerdict(t *testing.T) {
 
 			// Adds testing rules and operations.
 			if test.baseOp1 != nil {
+				setVerdictChainIfJumpGoto(test.baseOp1, tc)
 				rule1 := &Rule{}
 				rule1.addOperation(test.baseOp1)
 				if err := bc.RegisterRule(rule1, -1); err != nil {
@@ -593,6 +601,7 @@ func TestEvaluateImmediateVerdict(t *testing.T) {
 				}
 			}
 			if test.baseOp2 != nil {
+				setVerdictChainIfJumpGoto(test.baseOp2, tc)
 				rule2 := &Rule{}
 				rule2.addOperation(test.baseOp2)
 				if err := bc.RegisterRule(rule2, -1); err != nil {
@@ -609,7 +618,7 @@ func TestEvaluateImmediateVerdict(t *testing.T) {
 
 			// Runs evaluation and checks verdict.
 			pkt := makeArbitraryIPv4Packet()
-			v, err := nf.EvaluateHook(stack.IP, arbitraryHook, pkt, nil /* route */)
+			v, err := nf.EvaluateHook(stack.IP, arbitraryHook, pkt, nil /* route */, 0 /* outNICID */)
 
 			if err != nil {
 				t.Fatalf("unexpected error for EvaluateHook: %v", err)
@@ -648,7 +657,7 @@ func TestEvaluateImmediateBytesData(t *testing.T) {
 				case linux.NFT_REG32_SIZE:
 					for reg := linux.NFT_REG32_00; reg <= linux.NFT_REG32_15; reg++ {
 						rule := &Rule{}
-						rule.addOperation(mustCreateImmediate(t, uint8(reg), bytes[:blen], stack.NFVerdict{}))
+						rule.addOperation(mustCreateImmediate(t, uint8(reg), bytes[:blen], Verdict{}))
 						if err := bc.RegisterRule(rule, -1); err != nil {
 							t.Fatalf("unexpected error for RegisterRule for rule %d: %v", reg-linux.NFT_REG32_00, err)
 						}
@@ -656,7 +665,7 @@ func TestEvaluateImmediateBytesData(t *testing.T) {
 				case linux.NFT_REG_SIZE:
 					for reg := linux.NFT_REG_1; reg <= linux.NFT_REG_4; reg++ {
 						rule := &Rule{}
-						rule.addOperation(mustCreateImmediate(t, uint8(reg), bytes[:blen], stack.NFVerdict{}))
+						rule.addOperation(mustCreateImmediate(t, uint8(reg), bytes[:blen], Verdict{}))
 						if err := bc.RegisterRule(rule, -1); err != nil {
 							t.Fatalf("unexpected error for RegisterRule for rule %d: %v", reg-linux.NFT_REG_1, err)
 						}
@@ -664,7 +673,7 @@ func TestEvaluateImmediateBytesData(t *testing.T) {
 				}
 				// Runs evaluation and checks for default policy verdict accept
 				pkt := makeArbitraryIPv4Packet()
-				v, err := nf.EvaluateHook(stack.IP, arbitraryHook, pkt, nil /* route */)
+				v, err := nf.EvaluateHook(stack.IP, arbitraryHook, pkt, nil /* route */, 0 /* outNICID */)
 				if err != nil {
 					t.Fatalf("unexpected error for EvaluateHook: %v", err)
 				}
@@ -689,388 +698,388 @@ func TestEvaluateComparison(t *testing.T) {
 		// 4-byte data comparisons, alternates between 4-byte and 16-byte registers.
 		{
 			tname: "compare register == 4-byte data, true",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_EQ, []byte{0, 0, 0, 0}),
 			res:   true,
 		},
 		{
 			tname: "compare register == 4-byte data, false",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_11, []byte{1, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_11, []byte{1, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG32_11, linux.NFT_CMP_EQ, []byte{0, 0, 0, 0}),
 			res:   false,
 		},
 		{
 			tname: "compare register != 4-byte data, true",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_03, []byte{1, 7, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_03, []byte{1, 7, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG32_03, linux.NFT_CMP_NEQ, []byte{1, 98, 0, 56}),
 			res:   true,
 		},
 		{
 			tname: "compare register != 4-byte data, false",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{1, 98, 0, 56}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{1, 98, 0, 56}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_3, linux.NFT_CMP_NEQ, []byte{1, 98, 0, 56}),
 			res:   false,
 		},
 		{
 			tname: "compare register < 4-byte data, true",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{29, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{29, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_LT, []byte{100, 0, 0, 0}),
 			res:   true,
 		},
 		{
 			tname: "compare register < 4-byte data, false eq",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_04, []byte{100, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_04, []byte{100, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG32_04, linux.NFT_CMP_LT, []byte{100, 0, 0, 0}),
 			res:   false,
 		},
 		{
 			tname: "compare register < 4-byte data, false gt",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_14, []byte{200, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_14, []byte{200, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG32_14, linux.NFT_CMP_LT, []byte{100, 0, 0, 0}),
 			res:   false,
 		},
 		{
 			tname: "compare register > 4-byte data, true",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_15, []byte{29, 76, 230, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_15, []byte{29, 76, 230, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG32_15, linux.NFT_CMP_GT, []byte{0, 0, 0, 1}),
 			res:   true,
 		},
 		{
 			tname: "compare register > 4-byte data, false eq",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_07, []byte{29, 76, 230, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_07, []byte{29, 76, 230, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG32_07, linux.NFT_CMP_GT, []byte{29, 76, 230, 0}),
 			res:   false,
 		},
 		{
 			tname: "compare register > 4-byte data, false lt",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_05, []byte{28, 76, 230, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_05, []byte{28, 76, 230, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG32_05, linux.NFT_CMP_GT, []byte{29, 76, 230, 0}),
 			res:   false,
 		},
 		{
 			tname: "compare register <= 4-byte data, true lt",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{29, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{29, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_LTE, []byte{100, 0, 0, 0}),
 			res:   true,
 		},
 		{
 			tname: "compare register <= 4-byte data, true eq",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_09, []byte{100, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_09, []byte{100, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG32_09, linux.NFT_CMP_LTE, []byte{100, 0, 0, 0}),
 			res:   true,
 		},
 		{
 			tname: "compare register <= 4-byte data, false",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_06, []byte{200, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_06, []byte{200, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG32_06, linux.NFT_CMP_LTE, []byte{100, 0, 0, 0}),
 			res:   false,
 		},
 		{
 			tname: "compare register >= 4-byte data, true gt",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_12, []byte{29, 76, 230, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_12, []byte{29, 76, 230, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG32_12, linux.NFT_CMP_GTE, []byte{0, 0, 0, 1}),
 			res:   true,
 		},
 		{
 			tname: "compare register >= 4-byte data, true eq",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{29, 76, 230, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{29, 76, 230, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_GTE, []byte{29, 76, 230, 0}),
 			res:   true,
 		},
 		{
 			tname: "compare register >= 4-byte data, false",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{28, 76, 230, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{28, 76, 230, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_3, linux.NFT_CMP_GTE, []byte{29, 76, 230, 0}),
 			res:   false,
 		},
 		// 8-byte data comparisons.
 		{
 			tname: "compare register == 8-byte data, true",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{0, 0, 0, 0, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{0, 0, 0, 0, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_EQ, []byte{0, 0, 0, 0, 0, 0, 0, 0}),
 			res:   true,
 		},
 		{
 			tname: "compare register == 8-byte data, false",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{1, 0, 0, 0, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{1, 0, 0, 0, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_EQ, []byte{0, 0, 0, 0, 0, 0, 0, 0}),
 			res:   false,
 		},
 		{
 			tname: "compare register != 8-byte data, true",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{1, 7, 0, 0, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{1, 7, 0, 0, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_3, linux.NFT_CMP_NEQ, []byte{1, 98, 0, 56, 0, 0, 0, 0}),
 			res:   true,
 		},
 		{
 			tname: "compare register != 8-byte data, false",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{1, 98, 0, 56, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{1, 98, 0, 56, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_NEQ, []byte{1, 98, 0, 56, 0, 0, 0, 0}),
 			res:   false,
 		},
 		{
 			tname: "compare register < 8-byte data, true",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{29, 0, 0, 0, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{29, 0, 0, 0, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_LT, []byte{100, 0, 0, 0, 0, 0, 0, 0}),
 			res:   true,
 		},
 		{
 			tname: "compare register < 8-byte data, false eq",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{100, 0, 0, 0, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{100, 0, 0, 0, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_LT, []byte{100, 0, 0, 0, 0, 0, 0, 0}),
 			res:   false,
 		},
 		{
 			tname: "compare register < 8-byte data, false gt",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{200, 0, 0, 0, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{200, 0, 0, 0, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_3, linux.NFT_CMP_LT, []byte{100, 0, 0, 0, 0, 0, 0, 0}),
 			res:   false,
 		},
 		{
 			tname: "compare register > 8-byte data, true",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{29, 76, 230, 0, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{29, 76, 230, 0, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_GT, []byte{0, 0, 0, 1, 0, 0, 0, 0}),
 			res:   true,
 		},
 		{
 			tname: "compare register > 8-byte data, false eq",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{29, 76, 230, 0, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{29, 76, 230, 0, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_GT, []byte{29, 76, 230, 0, 0, 0, 0, 0}),
 			res:   false,
 		},
 		{
 			tname: "compare register > 8-byte data, false lt",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{28, 76, 230, 0, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{28, 76, 230, 0, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_GT, []byte{29, 76, 230, 0, 0, 0, 0, 0}),
 			res:   false,
 		},
 		{
 			tname: "compare register <= 8-byte data, true lt",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{29, 0, 0, 0, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{29, 0, 0, 0, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_3, linux.NFT_CMP_LTE, []byte{100, 0, 0, 0, 0, 0, 0, 0}),
 			res:   true,
 		},
 		{
 			tname: "compare register <= 8-byte data, true eq",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{100, 0, 0, 0, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{100, 0, 0, 0, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_LTE, []byte{100, 0, 0, 0, 0, 0, 0, 0}),
 			res:   true,
 		},
 		{
 			tname: "compare register <= 8-byte data, false",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{200, 0, 0, 0, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{200, 0, 0, 0, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_LTE, []byte{100, 0, 0, 0, 0, 0, 0, 0}),
 			res:   false,
 		},
 		{
 			tname: "compare register >= 8-byte data, true gt",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{30, 0, 0, 1, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{30, 0, 0, 1, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_GTE, []byte{29, 76, 230, 0, 0, 0, 0, 0}),
 			res:   true,
 		},
 		{
 			tname: "compare register >= 8-byte data, true eq",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{29, 76, 230, 0, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{29, 76, 230, 0, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_3, linux.NFT_CMP_GTE, []byte{29, 76, 230, 0, 0, 0, 0, 0}),
 			res:   true,
 		},
 		{
 			tname: "compare register >= 8-byte data, false",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{28, 76, 230, 0, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{28, 76, 230, 0, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_GTE, []byte{29, 76, 230, 0, 0, 0, 0, 0}),
 			res:   false,
 		},
 		// 12-byte data comparisons.
 		{
 			tname: "compare register == 12-byte data, true",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_EQ, []byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}),
 			res:   true,
 		},
 		{
 			tname: "compare register == 12-byte data, false",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_EQ, []byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}),
 			res:   false,
 		},
 		{
 			tname: "compare register != 12-byte data, true",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_3, linux.NFT_CMP_NEQ, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}),
 			res:   true,
 		},
 		{
 			tname: "compare register != 12-byte data, false",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_NEQ, []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}),
 			res:   false,
 		},
 		{
 			tname: "compare register < 12-byte data, true",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{0x0a, 0x00, 0x01, 0x1f, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{0x0a, 0x00, 0x01, 0x1f, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_LT, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}),
 			res:   true,
 		},
 		{
 			tname: "compare register < 12-byte data, false eq",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_LT, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}),
 			res:   false,
 		},
 		{
 			tname: "compare register < 12-byte data, false gt",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x0a, 0x00, 0x01, 0x21, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x0a, 0x00, 0x01, 0x21, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_3, linux.NFT_CMP_LT, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}),
 			res:   false,
 		},
 		{
 			tname: "compare register > 12-byte data, true",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{0x0a, 0x00, 0x01, 0x21, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{0x0a, 0x00, 0x01, 0x21, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_GT, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}),
 			res:   true,
 		},
 		{
 			tname: "compare register > 12-byte data, false eq",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_GT, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}),
 			res:   false,
 		},
 		{
 			tname: "compare register > 12-byte data, false lt",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{0x0a, 0x00, 0x01, 0x1f, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{0x0a, 0x00, 0x01, 0x1f, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_GT, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}),
 			res:   false,
 		},
 		{
 			tname: "compare register <= 12-byte data, true lt",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_3, linux.NFT_CMP_LTE, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}),
 			res:   true,
 		},
 		{
 			tname: "compare register <= 12-byte data, true eq",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_LTE, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}),
 			res:   true,
 		},
 		{
 			tname: "compare register <= 12-byte data, false",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{0xaa, 0xaa, 0xaa, 0x20, 0xaa, 0xaa, 0xaa, 0x13, 0xc0, 0x09, 0x00, 0x00}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{0xaa, 0xaa, 0xaa, 0x20, 0xaa, 0xaa, 0xaa, 0x13, 0xc0, 0x09, 0x00, 0x00}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_LTE, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}),
 			res:   false,
 		},
 		{
 			tname: "compare register >= 12-byte data, true gt",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{0xaa, 0xaa, 0xaa, 0x20, 0xaa, 0xaa, 0xaa, 0x13, 0xc0, 0x09, 0x00, 0x00}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{0xaa, 0xaa, 0xaa, 0x20, 0xaa, 0xaa, 0xaa, 0x13, 0xc0, 0x09, 0x00, 0x00}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_GTE, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}),
 			res:   true,
 		},
 		{
 			tname: "compare register >= 12-byte data, true eq",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0xab, 0xbc, 0xcd, 0xde, 0xef, 0x00, 0x01, 0x12, 0x23, 0x34, 0x45, 0x56}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0xab, 0xbc, 0xcd, 0xde, 0xef, 0x00, 0x01, 0x12, 0x23, 0x34, 0x45, 0x56}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_3, linux.NFT_CMP_GTE, []byte{0xab, 0xbc, 0xcd, 0xde, 0xef, 0x00, 0x01, 0x12, 0x23, 0x34, 0x45, 0x56}),
 			res:   true,
 		},
 		{
 			tname: "compare register >= 12-byte data, false",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{0x0a, 0x00, 0x01, 0x19, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{0x0a, 0x00, 0x01, 0x19, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_GTE, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00}),
 			res:   false,
 		},
 		// 16-byte data comparisons.
 		{
 			tname: "compare register == 16-byte data, true",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_EQ, []byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}),
 			res:   true,
 		},
 		{
 			tname: "compare register == 16-byte data, false",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_EQ, []byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}),
 			res:   false,
 		},
 		{
 			tname: "compare register != 16-byte data, true",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_3, linux.NFT_CMP_NEQ, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}),
 			res:   true,
 		},
 		{
 			tname: "compare register != 16-byte data, false",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_NEQ, []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}),
 			res:   false,
 		},
 		{
 			tname: "compare register < 16-byte data, true",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{0x0a, 0x00, 0x01, 0x1f, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0xaa}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{0x0a, 0x00, 0x01, 0x1f, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0xaa}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_LT, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x87}),
 			res:   true,
 		},
 		{
 			tname: "compare register < 16-byte data, false eq",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x87}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x87}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_LT, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x87}),
 			res:   false,
 		},
 		{
 			tname: "compare register < 16-byte data, false gt",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x0a, 0x00, 0x01, 0x21, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0xaa}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x0a, 0x00, 0x01, 0x21, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0xaa}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_3, linux.NFT_CMP_LT, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x87}),
 			res:   false,
 		},
 		{
 			tname: "compare register > 16-byte data, true",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{0x0a, 0x00, 0x01, 0x21, 0xaa, 0xaa, 0xaa, 0xaa, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x87}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{0x0a, 0x00, 0x01, 0x21, 0xaa, 0xaa, 0xaa, 0xaa, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x87}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_GT, []byte{0x0a, 0x00, 0x01, 0x20, 0xcc, 0xcc, 0xcc, 0xcc, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x87}),
 			res:   true,
 		},
 		{
 			tname: "compare register > 16-byte data, false eq",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x87}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x87}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_GT, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x87}),
 			res:   false,
 		},
 		{
 			tname: "compare register > 16-byte data, false lt",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{0x0a, 0x00, 0x01, 0x1f, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x90}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{0x0a, 0x00, 0x01, 0x1f, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x90}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_GT, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x87}),
 			res:   false,
 		},
 		{
 			tname: "compare register <= 16-byte data, true lt",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x86}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x86}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_LTE, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x87}),
 			res:   true,
 		},
 		{
 			tname: "compare register <= 16-byte data, true eq",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x87}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x87}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_LTE, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x87}),
 			res:   true,
 		},
 		{
 			tname: "compare register <= 16-byte data, false",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0xaa, 0x00, 0x0b, 0x13, 0x6a, 0x88}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0xaa, 0x00, 0x0b, 0x13, 0x6a, 0x88}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_3, linux.NFT_CMP_LTE, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x87}),
 			res:   false,
 		},
 		{
 			tname: "compare register >= 16-byte data, true gt",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{0xaa, 0xaa, 0xaa, 0x20, 0xaa, 0xaa, 0xaa, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x87}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{0xaa, 0xaa, 0xaa, 0x20, 0xaa, 0xaa, 0xaa, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x87}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_GTE, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x87}),
 			res:   true,
 		},
 		{
 			tname: "compare register >= 16-byte data, true eq",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0xab, 0xbc, 0xcd, 0xde, 0xef, 0x00, 0x01, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67, 0x78, 0x89, 0x90}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0xab, 0xbc, 0xcd, 0xde, 0xef, 0x00, 0x01, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67, 0x78, 0x89, 0x90}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_3, linux.NFT_CMP_GTE, []byte{0xab, 0xbc, 0xcd, 0xde, 0xef, 0x00, 0x01, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67, 0x78, 0x89, 0x90}),
 			res:   true,
 		},
 		{
 			tname: "compare register >= 16-byte data, false",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0a, 0x13, 0x6a, 0x85}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0a, 0x13, 0x6a, 0x85}, Verdict{}),
 			op2:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_GTE, []byte{0x0a, 0x00, 0x01, 0x20, 0x00, 0x00, 0x0f, 0x13, 0xc0, 0x09, 0x00, 0x00, 0x0b, 0x13, 0x6a, 0x87}),
 			res:   false,
 		},
@@ -1139,7 +1148,7 @@ func TestEvaluateComparison(t *testing.T) {
 
 			// Add an operation that drops. This is what the final verdict should be
 			// if all the comparisons are true (res = true).
-			rule.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}))
+			rule.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}))
 
 			// Registers the rule to the base chain.
 			if err := bc.RegisterRule(rule, -1); err != nil {
@@ -1148,7 +1157,7 @@ func TestEvaluateComparison(t *testing.T) {
 
 			// Runs evaluation and checks verdict.
 			pkt := makeArbitraryIPv4Packet()
-			v, err := nf.EvaluateHook(stack.IP, arbitraryHook, pkt, nil /*route*/)
+			v, err := nf.EvaluateHook(stack.IP, arbitraryHook, pkt, nil /* route */, 0 /* outNICID */)
 			if err != nil {
 				t.Fatalf("unexpected error for EvaluateHook: %v", err)
 			}
@@ -1183,171 +1192,171 @@ func TestEvaluateRanged(t *testing.T) {
 		// 4-byte ranges, alternates between 4-byte and 16-byte registers.
 		{
 			tname: "4-byte data eq within range",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(1, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(1, 4), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_1, linux.NFT_RANGE_EQ, numToBE(0, 4), numToBE(5, 4)),
 			res:   true,
 		},
 		{
 			tname: "4-byte data neq within range",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(4, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(4, 4), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_1, linux.NFT_RANGE_NEQ, numToBE(0, 4), numToBE(5, 4)),
 			res:   false,
 		},
 		{
 			tname: "4-byte data eq below range",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_00, numToBE(1, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_00, numToBE(1, 4), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG32_00, linux.NFT_RANGE_EQ, numToBE(3, 4), numToBE(5, 4)),
 			res:   false,
 		},
 		{
 			tname: "4-byte data neq below range",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_00, numToBE(1, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_00, numToBE(1, 4), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG32_00, linux.NFT_RANGE_NEQ, numToBE(3, 4), numToBE(5, 4)),
 			res:   true,
 		},
 		{
 			tname: "4-byte data eq above range",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_00, numToBE(954, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_00, numToBE(954, 4), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG32_00, linux.NFT_RANGE_EQ, numToBE(3, 4), numToBE(5, 4)),
 			res:   false,
 		},
 		{
 			tname: "4-byte data neq above range",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_00, numToBE(954, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_00, numToBE(954, 4), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG32_00, linux.NFT_RANGE_NEQ, numToBE(3, 4), numToBE(5, 4)),
 			res:   true,
 		},
 		{
 			tname: "4-byte data eq on lower bound",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_00, numToBE(1, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_00, numToBE(1, 4), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG32_00, linux.NFT_RANGE_EQ, numToBE(1, 4), numToBE(5, 4)),
 			res:   true,
 		},
 		{
 			tname: "4-byte data neq on lower bound",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_00, numToBE(1, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_00, numToBE(1, 4), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG32_00, linux.NFT_RANGE_NEQ, numToBE(1, 4), numToBE(5, 4)),
 			res:   false,
 		},
 		{
 			tname: "4-byte data eq on upper bound",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(100, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(100, 4), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_4, linux.NFT_RANGE_EQ, numToBE(4, 4), numToBE(100, 4)),
 			res:   true,
 		},
 		{
 			tname: "4-byte data neq on upper bound",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(100, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(100, 4), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_4, linux.NFT_RANGE_NEQ, numToBE(4, 4), numToBE(100, 4)),
 			res:   false,
 		},
 		{
 			tname: "4-byte data eq on point range",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(123, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(123, 4), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_4, linux.NFT_RANGE_EQ, numToBE(123, 4), numToBE(123, 4)),
 			res:   true,
 		},
 		{
 			tname: "4-byte data neq on point range",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(123, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(123, 4), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_4, linux.NFT_RANGE_NEQ, numToBE(123, 4), numToBE(123, 4)),
 			res:   false,
 		},
 		// 8-byte ranges.
 		{
 			tname: "8-byte data eq within range",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(1, 8), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(1, 8), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_1, linux.NFT_RANGE_EQ, numToBE(0, 8), numToBE(5, 8)),
 			res:   true,
 		},
 		{
 			tname: "8-byte data neq within range",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_2, numToBE(4, 8), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_2, numToBE(4, 8), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_2, linux.NFT_RANGE_NEQ, numToBE(0, 8), numToBE(5, 8)),
 			res:   false,
 		},
 		{
 			tname: "8-byte data eq below range",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, numToBE(1, 8), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, numToBE(1, 8), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_3, linux.NFT_RANGE_EQ, numToBE(3, 8), numToBE(5, 8)),
 			res:   false,
 		},
 		{
 			tname: "8-byte data neq below range",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(1, 8), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(1, 8), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_4, linux.NFT_RANGE_NEQ, numToBE(3, 8), numToBE(5, 8)),
 			res:   true,
 		},
 		{
 			tname: "8-byte data eq above range",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(954, 8), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(954, 8), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_1, linux.NFT_RANGE_EQ, numToBE(3, 8), numToBE(5, 8)),
 			res:   false,
 		},
 		{
 			tname: "8-byte data neq above range",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_2, numToBE(954, 8), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_2, numToBE(954, 8), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_2, linux.NFT_RANGE_NEQ, numToBE(3, 8), numToBE(5, 8)),
 			res:   true,
 		},
 		{
 			tname: "8-byte data eq on lower bound",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, numToBE(1, 8), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, numToBE(1, 8), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_3, linux.NFT_RANGE_EQ, numToBE(1, 8), numToBE(5, 8)),
 			res:   true,
 		},
 		{
 			tname: "8-byte data neq on lower bound",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(1, 8), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(1, 8), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_4, linux.NFT_RANGE_NEQ, numToBE(1, 8), numToBE(5, 8)),
 			res:   false,
 		},
 		{
 			tname: "8-byte data eq on upper bound",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(100, 8), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(100, 8), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_4, linux.NFT_RANGE_EQ, numToBE(4, 8), numToBE(100, 8)),
 			res:   true,
 		},
 		{
 			tname: "8-byte data neq on upper bound",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(100, 8), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(100, 8), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_4, linux.NFT_RANGE_NEQ, numToBE(4, 8), numToBE(100, 8)),
 			res:   false,
 		},
 		{
 			tname: "8-byte data eq on point range",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(123, 8), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(123, 8), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_1, linux.NFT_RANGE_EQ, numToBE(123, 8), numToBE(123, 8)),
 			res:   true,
 		},
 		{
 			tname: "8-byte data neq on point range",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, numToBE(123, 8), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, numToBE(123, 8), Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_3, linux.NFT_RANGE_NEQ, numToBE(123, 8), numToBE(123, 8)),
 			res:   false,
 		},
 		// simpler 16-byte ranges.
 		{
 			tname: "16-byte data eq within range",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, []byte{1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_1, linux.NFT_RANGE_EQ, []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0}, []byte{5, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0}),
 			res:   true,
 		},
 		{
 			tname: "16-byte data neq within range",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_2, []byte{1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_2, linux.NFT_RANGE_NEQ, []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0}, []byte{5, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0}),
 			res:   false,
 		},
 		{
 			tname: "16-byte data eq outside range",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x45, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x45, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_3, linux.NFT_RANGE_EQ, []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0}, []byte{5, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0}),
 			res:   false,
 		},
 		{
 			tname: "16-byte data neq outside range",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{0x45, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{0x45, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, Verdict{}),
 			op2:   mustCreateRanged(t, linux.NFT_REG_4, linux.NFT_RANGE_NEQ, []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0}, []byte{5, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0}),
 			res:   true,
 		},
@@ -1374,7 +1383,7 @@ func TestEvaluateRanged(t *testing.T) {
 			}
 
 			// Adds drop operation. Will be final verdict if comparison is true.
-			rule.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}))
+			rule.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}))
 
 			// Registers the rule to the base chain.
 			if err := bc.RegisterRule(rule, -1); err != nil {
@@ -1383,7 +1392,7 @@ func TestEvaluateRanged(t *testing.T) {
 
 			// Runs evaluation and checks verdict.
 			pkt := makeArbitraryIPv4Packet()
-			v, err := nf.EvaluateHook(stack.IP, arbitraryHook, pkt, nil /* route */)
+			v, err := nf.EvaluateHook(stack.IP, arbitraryHook, pkt, nil /* route */, 0 /* outNICID */)
 			if err != nil {
 				t.Fatalf("unexpected error for EvaluateHook: %v", err)
 			}
@@ -1607,7 +1616,7 @@ func TestEvaluatePayloadLoad(t *testing.T) {
 			}
 
 			// Adds drop operation. Will be final verdict if all comparisons are true.
-			rule.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}))
+			rule.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}))
 
 			// Registers the rule to the base chain.
 			if err := bc.RegisterRule(rule, -1); err != nil {
@@ -1615,7 +1624,7 @@ func TestEvaluatePayloadLoad(t *testing.T) {
 			}
 
 			// Runs evaluation.
-			v, err := nf.EvaluateHook(getAddrFamilyOrDefault(test.pkt, arbitraryFamily), arbitraryHook, test.pkt, nil /* route */)
+			v, err := nf.EvaluateHook(getAddrFamilyOrDefault(test.pkt, arbitraryFamily), arbitraryHook, test.pkt, nil /* route */, 0 /* outNICID */)
 			if err != nil {
 				t.Fatalf("unexpected error for EvaluateHook: %v", err)
 			}
@@ -1645,11 +1654,12 @@ func TestEvaluatePayloadLoad(t *testing.T) {
 // TODO(b/339691111): Add tests for VLAN, ARP, ICMP, ICMPv6, IGMP, UDP headers.
 func TestEvaluatePayloadSet(t *testing.T) {
 	for _, test := range []struct {
-		tname  string
-		pkt    *stack.PacketBuffer
-		outPkt *stack.PacketBuffer // nil if expecting a break during evaluation.
-		op1    operation           // Immediate operation to load source register.
-		op2    operation           // Payload Set operation to test.
+		tname            string
+		pkt              *stack.PacketBuffer
+		outPkt           *stack.PacketBuffer // nil if expecting a break during evaluation.
+		unchangedOnBreak bool
+		op1              operation // Immediate operation to load source register.
+		op2              operation // Payload Set operation to test.
 	}{
 		// Ethernet header statement commands.
 		{ // cmd: add rule ip tab ch ether saddr set 02:02:03:04:05:07
@@ -1661,7 +1671,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				fields.Type = header.IPv4ProtocolNumber
 				return makeEthernetPacket(0, fields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, arbitraryLinkAddrB2[:], stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, arbitraryLinkAddrB2[:], Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_LL_HEADER, ethSrcAddrOffset, ethSrcAddrLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_NONE, 0, 0x0),
 		},
 		{ // cmd: add rule ip tab ch ether daddr set 02:02:03:04:05:06
@@ -1672,7 +1682,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				fields.DstAddr = arbitraryLinkAddr
 				return makeEthernetPacket(0, fields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_2, arbitraryLinkAddrB[:], stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_2, arbitraryLinkAddrB[:], Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_LL_HEADER, ethDstAddrOffset, ethDstAddrLen, linux.NFT_REG_2, linux.NFT_PAYLOAD_CSUM_NONE, 0, 0x0),
 		},
 		{ // cmd: add rule ip tab ch ether type set ip6
@@ -1683,7 +1693,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				fields.Type = header.IPv6ProtocolNumber
 				return makeEthernetPacket(0, fields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(int(header.IPv6ProtocolNumber), ethTypeLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(int(header.IPv6ProtocolNumber), ethTypeLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_LL_HEADER, ethTypeOffset, ethTypeLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_NONE, 0, 0x0),
 		},
 
@@ -1696,7 +1706,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				fields.TotalLength = uint16(30)
 				return makeIPv4Packet(header.IPv4MinimumSize, fields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(30, ipv4LengthLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(30, ipv4LengthLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv4LengthOffset, ipv4LengthLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 10, linux.NFT_PAYLOAD_L4CSUM_PSEUDOHDR),
 		},
 		{ // cmd: add rule ip tab ch ip id set 12345
@@ -1707,7 +1717,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				fields.ID = uint16(12345)
 				return makeIPv4Packet(header.IPv4MinimumSize, fields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(12345, ipv4IDLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(12345, ipv4IDLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv4IDOffset, ipv4IDLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 10, 0x0),
 		},
 		// Note: Fragment offsets are divided by 8 because they are in units of 8
@@ -1716,14 +1726,14 @@ func TestEvaluatePayloadSet(t *testing.T) {
 			tname:  "set ipv4 header fragment offset, set fragment on",
 			pkt:    makeIPv4Packet(header.IPv4MinimumSize, arbitraryIPv4Fields()),
 			outPkt: makeIPv4Packet(header.IPv4MinimumSize, fragmentedIPv4Fields()),
-			op1:    mustCreateImmediate(t, linux.NFT_REG_1, numToBE(arbitraryNonZeroFragmentOffset/8, ipv4FragOffLen), stack.NFVerdict{}),
+			op1:    mustCreateImmediate(t, linux.NFT_REG_1, numToBE(arbitraryNonZeroFragmentOffset/8, ipv4FragOffLen), Verdict{}),
 			op2:    mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv4FragOffOffset, ipv4FragOffLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 10, 0x0),
 		},
 		{ // cmd: add rule ip tab ch ip frag-off set 0
 			tname:  "set ipv4 header fragment offset, set fragment off for fragmented packet",
 			pkt:    makeIPv4Packet(header.IPv4MinimumSize, fragmentedIPv4Fields()),
 			outPkt: makeIPv4Packet(header.IPv4MinimumSize, arbitraryIPv4Fields()),
-			op1:    mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0, ipv4FragOffLen), stack.NFVerdict{}),
+			op1:    mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0, ipv4FragOffLen), Verdict{}),
 			op2:    mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv4FragOffOffset, ipv4FragOffLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 10, 0x0),
 		},
 		{ // cmd: add rule ip tab ch ip frag-off set 10 (80 bytes)
@@ -1734,7 +1744,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				fields.FragmentOffset = uint16(10 * 8)
 				return makeIPv4Packet(header.IPv4MinimumSize, fields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(10, ipv4FragOffLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(10, ipv4FragOffLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv4FragOffOffset, ipv4FragOffLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 10, 0x0),
 		},
 		{ // cmd: add rule ip tab ch ip ttl set 128
@@ -1745,7 +1755,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				fields.TTL = uint8(128)
 				return makeIPv4Packet(header.IPv4MinimumSize, fields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG32_01, numToBE(128, ipv4TTLLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG32_01, numToBE(128, ipv4TTLLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv4TTLOffset, ipv4TTLLen, linux.NFT_REG32_01, linux.NFT_PAYLOAD_CSUM_INET, 10, 0x0),
 		},
 		{ // cmd: add rule ip tab ch ip saddr set 192.168.1.9
@@ -1753,10 +1763,10 @@ func TestEvaluatePayloadSet(t *testing.T) {
 			pkt:   makeIPv4Packet(header.IPv4MinimumSize, arbitraryIPv4Fields()),
 			outPkt: func() *stack.PacketBuffer {
 				fields := arbitraryIPv4Fields()
-				fields.SrcAddr = tcpip.AddrFrom4(arbitraryIPv4AddrB2)
+				fields.SrcAddr = netip.AddrFrom4(arbitraryIPv4AddrB2)
 				return makeIPv4Packet(header.IPv4MinimumSize, fields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, arbitraryIPv4AddrB2[:], stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, arbitraryIPv4AddrB2[:], Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv4SrcAddrOffset, ipv4SrcAddrLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 10, linux.NFT_PAYLOAD_L4CSUM_PSEUDOHDR),
 		},
 		{ // cmd: add rule ip tab ch ip daddr set 192.168.1.1
@@ -1764,10 +1774,10 @@ func TestEvaluatePayloadSet(t *testing.T) {
 			pkt:   makeIPv4Packet(header.IPv4MinimumSize, arbitraryIPv4Fields()),
 			outPkt: func() *stack.PacketBuffer {
 				fields := arbitraryIPv4Fields()
-				fields.DstAddr = tcpip.AddrFrom4(arbitraryIPv4AddrB)
+				fields.DstAddr = netip.AddrFrom4(arbitraryIPv4AddrB)
 				return makeIPv4Packet(header.IPv4MinimumSize, fields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_4, arbitraryIPv4AddrB[:], stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_4, arbitraryIPv4AddrB[:], Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv4DstAddrOffset, ipv4DstAddrLen, linux.NFT_REG_4, linux.NFT_PAYLOAD_CSUM_INET, 10, linux.NFT_PAYLOAD_L4CSUM_PSEUDOHDR),
 		},
 		{ // cmd: add rule ip tab ch ip checksum set 6060
@@ -1778,7 +1788,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				pkt.Network().SetChecksum(6060)
 				return pkt
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(6060, ipv4ChecksumLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(6060, ipv4ChecksumLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv4ChecksumOffset, ipv4ChecksumLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 10, 0x0),
 		},
 
@@ -1791,7 +1801,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				fields.PayloadLength = uint16(232)
 				return makeIPv6Packet(header.IPv6MinimumSize, fields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(232, ipv6LengthLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(232, ipv6LengthLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv6LengthOffset, ipv6LengthLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_NONE, 0, linux.NFT_PAYLOAD_L4CSUM_PSEUDOHDR),
 		},
 		{ // cmd: add rule ip6 tab ch ip6 hoplimit set 54
@@ -1802,7 +1812,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				fields.HopLimit = uint8(54)
 				return makeIPv6Packet(header.IPv6MinimumSize, fields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(54, ipv6HopLimitLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(54, ipv6HopLimitLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv6HopLimitOffset, ipv6HopLimitLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_NONE, 0, 0x0),
 		},
 		{ // cmd: add rule ip6 tab ch ip6 saddr set 2001:db8:85a3::bb
@@ -1810,10 +1820,10 @@ func TestEvaluatePayloadSet(t *testing.T) {
 			pkt:   makeIPv6Packet(header.IPv6MinimumSize, arbitraryIPv6Fields()),
 			outPkt: func() *stack.PacketBuffer {
 				fields := arbitraryIPv6Fields()
-				fields.SrcAddr = tcpip.AddrFrom16(arbitraryIPv6AddrB2)
+				fields.SrcAddr = netip.AddrFrom16(arbitraryIPv6AddrB2)
 				return makeIPv6Packet(header.IPv6MinimumSize, fields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, arbitraryIPv6AddrB2[:], stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, arbitraryIPv6AddrB2[:], Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv6SrcAddrOffset, ipv6SrcAddrLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_NONE, 0, linux.NFT_PAYLOAD_L4CSUM_PSEUDOHDR),
 		},
 		{ // cmd: add rule ip6 tab ch ip6 daddr set 2001:db8:85a3::aa
@@ -1821,10 +1831,10 @@ func TestEvaluatePayloadSet(t *testing.T) {
 			pkt:   makeIPv6Packet(header.IPv6MinimumSize, arbitraryIPv6Fields()),
 			outPkt: func() *stack.PacketBuffer {
 				fields := arbitraryIPv6Fields()
-				fields.DstAddr = tcpip.AddrFrom16(arbitraryIPv6AddrB)
+				fields.DstAddr = netip.AddrFrom16(arbitraryIPv6AddrB)
 				return makeIPv6Packet(header.IPv6MinimumSize, fields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_3, arbitraryIPv6AddrB[:], stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_3, arbitraryIPv6AddrB[:], Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv6DstAddrOffset, ipv6DstAddrLen, linux.NFT_REG_3, linux.NFT_PAYLOAD_CSUM_NONE, 0, linux.NFT_PAYLOAD_L4CSUM_PSEUDOHDR),
 		},
 
@@ -1836,7 +1846,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 			tname:  "set for transport header with a fragmented ipv4 packet",
 			pkt:    makeIPv4TCPPacket(header.IPv4MinimumSize+header.TCPMinimumSize, fragmentedIPv4Fields(), arbitraryTCPFields()),
 			outPkt: nil,
-			op1:    mustCreateImmediate(t, linux.NFT_REG_1, numToBE(arbitraryPort, tcpSrcPortLen), stack.NFVerdict{}),
+			op1:    mustCreateImmediate(t, linux.NFT_REG_1, numToBE(arbitraryPort, tcpSrcPortLen), Verdict{}),
 			op2:    mustCreatePayloadSet(t, linux.NFT_PAYLOAD_TRANSPORT_HEADER, tcpSrcPortOffset, tcpSrcPortLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 16, 0x0),
 		},
 		{ // cmd: add rule ip tab ch tcp sport set 80
@@ -1847,7 +1857,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				tcpFields.SrcPort = arbitraryPort2
 				return makeIPv4TCPPacket(header.IPv4MinimumSize+header.TCPMinimumSize, arbitraryIPv4Fields(), tcpFields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(arbitraryPort2, tcpSrcPortLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(arbitraryPort2, tcpSrcPortLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_TRANSPORT_HEADER, tcpSrcPortOffset, tcpSrcPortLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 16, 0x0),
 		},
 		{ // cmd: add rule ip tab ch tcp dport set 12345
@@ -1858,7 +1868,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				tcpFields.DstPort = arbitraryPort
 				return makeIPv4TCPPacket(header.IPv4MinimumSize+header.TCPMinimumSize, arbitraryIPv4Fields(), tcpFields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(arbitraryPort, tcpDstPortLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(arbitraryPort, tcpDstPortLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_TRANSPORT_HEADER, tcpDstPortOffset, tcpDstPortLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 16, 0x0),
 		},
 		{ // cmd: add rule ip tab ch tcp sequence set 33
@@ -1869,7 +1879,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				tcpFields.SeqNum = uint32(33)
 				return makeIPv4TCPPacket(header.IPv4MinimumSize+header.TCPMinimumSize, arbitraryIPv4Fields(), tcpFields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(33, tcpSeqNumLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(33, tcpSeqNumLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_TRANSPORT_HEADER, tcpSeqNumOffset, tcpSeqNumLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 16, 0x0),
 		},
 		{ // cmd: add rule ip tab ch tcp ackseq set 245
@@ -1880,7 +1890,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				tcpFields.AckNum = uint32(245)
 				return makeIPv4TCPPacket(header.IPv4MinimumSize+header.TCPMinimumSize, arbitraryIPv4Fields(), tcpFields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(245, tcpAckNumLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(245, tcpAckNumLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_TRANSPORT_HEADER, tcpAckNumOffset, tcpAckNumLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 16, 0x0),
 		},
 		{ // cmd: add rule ip tab ch tcp window set 91
@@ -1891,7 +1901,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				tcpFields.WindowSize = 91
 				return makeIPv4TCPPacket(header.IPv4MinimumSize+header.TCPMinimumSize, arbitraryIPv4Fields(), tcpFields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(91, tcpWindowLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(91, tcpWindowLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_TRANSPORT_HEADER, tcpWindowOffset, tcpWindowLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 16, 0x0),
 		},
 		{ // cmd: add rule ip tab ch tcp checksum set 7654
@@ -1903,7 +1913,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				tcpHdr.SetChecksum(7654)
 				return pkt
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(7654, tcpChecksumLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(7654, tcpChecksumLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_TRANSPORT_HEADER, tcpChecksumOffset, tcpChecksumLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 16, 0x0),
 		},
 		{ // cmd: add rule ip tab ch tcp urgptr set 40
@@ -1914,7 +1924,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				tcpFields.UrgentPointer = 40
 				return makeIPv4TCPPacket(header.IPv4MinimumSize+header.TCPMinimumSize, arbitraryIPv4Fields(), tcpFields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(40, tcpUrgPtrLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(40, tcpUrgPtrLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_TRANSPORT_HEADER, tcpUrgPtrOffset, tcpUrgPtrLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 16, 0x0),
 		},
 		// IPv4 set commands.
@@ -1926,7 +1936,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				ipFields.ID = uint16(12345)
 				return makeIPv4TCPPacket(header.IPv4MinimumSize+header.TCPMinimumSize, ipFields, arbitraryTCPFields())
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(12345, ipv4IDLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(12345, ipv4IDLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv4IDOffset, ipv4IDLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 10, 0x0),
 		},
 		{ // cmd: add rule ip tab ch ip ttl set 128
@@ -1937,7 +1947,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				ipFields.TTL = uint8(128)
 				return makeIPv4TCPPacket(header.IPv4MinimumSize+header.TCPMinimumSize, ipFields, arbitraryTCPFields())
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG32_01, numToBE(128, ipv4TTLLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG32_01, numToBE(128, ipv4TTLLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv4TTLOffset, ipv4TTLLen, linux.NFT_REG32_01, linux.NFT_PAYLOAD_CSUM_INET, 10, 0x0),
 		},
 		{ // cmd: add rule ip tab ch ip saddr set 192.168.1.9
@@ -1945,10 +1955,10 @@ func TestEvaluatePayloadSet(t *testing.T) {
 			pkt:   makeIPv4TCPPacket(header.IPv4MinimumSize+header.TCPMinimumSize, arbitraryIPv4Fields(), arbitraryTCPFields()),
 			outPkt: func() *stack.PacketBuffer {
 				ipFields := arbitraryIPv4Fields()
-				ipFields.SrcAddr = tcpip.AddrFrom4(arbitraryIPv4AddrB2)
+				ipFields.SrcAddr = netip.AddrFrom4(arbitraryIPv4AddrB2)
 				return makeIPv4TCPPacket(header.IPv4MinimumSize+header.TCPMinimumSize, ipFields, arbitraryTCPFields())
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, arbitraryIPv4AddrB2[:], stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, arbitraryIPv4AddrB2[:], Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv4SrcAddrOffset, ipv4SrcAddrLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 10, linux.NFT_PAYLOAD_L4CSUM_PSEUDOHDR),
 		},
 		{ // cmd: add rule ip tab ch ip daddr set 192.168.1.1
@@ -1956,10 +1966,10 @@ func TestEvaluatePayloadSet(t *testing.T) {
 			pkt:   makeIPv4TCPPacket(header.IPv4MinimumSize+header.TCPMinimumSize, arbitraryIPv4Fields(), arbitraryTCPFields()),
 			outPkt: func() *stack.PacketBuffer {
 				ipFields := arbitraryIPv4Fields()
-				ipFields.DstAddr = tcpip.AddrFrom4(arbitraryIPv4AddrB)
+				ipFields.DstAddr = netip.AddrFrom4(arbitraryIPv4AddrB)
 				return makeIPv4TCPPacket(header.IPv4MinimumSize+header.TCPMinimumSize, ipFields, arbitraryTCPFields())
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_4, arbitraryIPv4AddrB[:], stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_4, arbitraryIPv4AddrB[:], Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv4DstAddrOffset, ipv4DstAddrLen, linux.NFT_REG_4, linux.NFT_PAYLOAD_CSUM_INET, 10, linux.NFT_PAYLOAD_L4CSUM_PSEUDOHDR),
 		},
 
@@ -1973,7 +1983,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				tcpFields.SrcPort = arbitraryPort2
 				return makeIPv6TCPPacket(header.IPv6MinimumSize+header.TCPMinimumSize, arbitraryIPv6Fields(), tcpFields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(arbitraryPort2, tcpSrcPortLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(arbitraryPort2, tcpSrcPortLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_TRANSPORT_HEADER, tcpSrcPortOffset, tcpSrcPortLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 16, 0x0),
 		},
 		{ // cmd: add rule ip tab ch tcp dport set 12345
@@ -1984,7 +1994,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				tcpFields.DstPort = arbitraryPort
 				return makeIPv6TCPPacket(header.IPv6MinimumSize+header.TCPMinimumSize, arbitraryIPv6Fields(), tcpFields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(arbitraryPort, tcpDstPortLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(arbitraryPort, tcpDstPortLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_TRANSPORT_HEADER, tcpDstPortOffset, tcpDstPortLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 16, 0x0),
 		},
 		{ // cmd: add rule ip tab ch tcp sequence set 33
@@ -1995,7 +2005,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				tcpFields.SeqNum = uint32(33)
 				return makeIPv6TCPPacket(header.IPv6MinimumSize+header.TCPMinimumSize, arbitraryIPv6Fields(), tcpFields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(33, tcpSeqNumLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(33, tcpSeqNumLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_TRANSPORT_HEADER, tcpSeqNumOffset, tcpSeqNumLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 16, 0x0),
 		},
 		{ // cmd: add rule ip tab ch tcp ackseq set 245
@@ -2006,7 +2016,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				tcpFields.AckNum = uint32(245)
 				return makeIPv6TCPPacket(header.IPv6MinimumSize+header.TCPMinimumSize, arbitraryIPv6Fields(), tcpFields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(245, tcpAckNumLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(245, tcpAckNumLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_TRANSPORT_HEADER, tcpAckNumOffset, tcpAckNumLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 16, 0x0),
 		},
 		{ // cmd: add rule ip tab ch tcp window set 91
@@ -2017,7 +2027,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				tcpFields.WindowSize = uint16(91)
 				return makeIPv6TCPPacket(header.IPv6MinimumSize+header.TCPMinimumSize, arbitraryIPv6Fields(), tcpFields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(91, tcpWindowLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(91, tcpWindowLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_TRANSPORT_HEADER, tcpWindowOffset, tcpWindowLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 16, 0x0),
 		},
 		{ // cmd: add rule ip tab ch tcp checksum set 7654
@@ -2029,7 +2039,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				tcpHdr.SetChecksum(7654)
 				return pkt
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(7654, tcpChecksumLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(7654, tcpChecksumLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_TRANSPORT_HEADER, tcpChecksumOffset, tcpChecksumLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 16, 0x0),
 		},
 		{ // cmd: add rule ip tab ch tcp urgptr set 40
@@ -2040,7 +2050,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				tcpFields.UrgentPointer = uint16(40)
 				return makeIPv6TCPPacket(header.IPv6MinimumSize+header.TCPMinimumSize, arbitraryIPv6Fields(), tcpFields)
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(40, tcpUrgPtrLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(40, tcpUrgPtrLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_TRANSPORT_HEADER, tcpUrgPtrOffset, tcpUrgPtrLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 16, 0x0),
 		},
 		// IPv6 set commands.
@@ -2052,7 +2062,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				fields.PayloadLength = uint16(232)
 				return makeIPv6TCPPacket(header.IPv6MinimumSize+header.TCPMinimumSize, fields, arbitraryTCPFields())
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(232, ipv6LengthLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(232, ipv6LengthLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv6LengthOffset, ipv6LengthLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_NONE, 0, linux.NFT_PAYLOAD_L4CSUM_PSEUDOHDR),
 		},
 		{ // cmd: add rule ip6 tab ch ip6 hoplimit set 54
@@ -2063,7 +2073,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				fields.HopLimit = uint8(54)
 				return makeIPv6TCPPacket(header.IPv6MinimumSize+header.TCPMinimumSize, fields, arbitraryTCPFields())
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(54, ipv6HopLimitLen), stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, numToBE(54, ipv6HopLimitLen), Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv6HopLimitOffset, ipv6HopLimitLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_NONE, 0, 0x0),
 		},
 		{ // cmd: add rule ip6 tab ch ip6 saddr set 2001:db8:85a3::bb
@@ -2071,10 +2081,10 @@ func TestEvaluatePayloadSet(t *testing.T) {
 			pkt:   makeIPv6TCPPacket(header.IPv6MinimumSize+header.TCPMinimumSize, arbitraryIPv6Fields(), arbitraryTCPFields()),
 			outPkt: func() *stack.PacketBuffer {
 				fields := arbitraryIPv6Fields()
-				fields.SrcAddr = tcpip.AddrFrom16(arbitraryIPv6AddrB2)
+				fields.SrcAddr = netip.AddrFrom16(arbitraryIPv6AddrB2)
 				return makeIPv6TCPPacket(header.IPv6MinimumSize+header.TCPMinimumSize, fields, arbitraryTCPFields())
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_1, arbitraryIPv6AddrB2[:], stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_1, arbitraryIPv6AddrB2[:], Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv6SrcAddrOffset, ipv6SrcAddrLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_NONE, 0, linux.NFT_PAYLOAD_L4CSUM_PSEUDOHDR),
 		},
 		{ // cmd: add rule ip6 tab ch ip6 daddr set 2001:db8:85a3::aa
@@ -2082,11 +2092,27 @@ func TestEvaluatePayloadSet(t *testing.T) {
 			pkt:   makeIPv6TCPPacket(header.IPv6MinimumSize+header.TCPMinimumSize, arbitraryIPv6Fields(), arbitraryTCPFields()),
 			outPkt: func() *stack.PacketBuffer {
 				fields := arbitraryIPv6Fields()
-				fields.DstAddr = tcpip.AddrFrom16(arbitraryIPv6AddrB)
+				fields.DstAddr = netip.AddrFrom16(arbitraryIPv6AddrB)
 				return makeIPv6TCPPacket(header.IPv6MinimumSize+header.TCPMinimumSize, fields, arbitraryTCPFields())
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_3, arbitraryIPv6AddrB[:], stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_3, arbitraryIPv6AddrB[:], Verdict{}),
 			op2: mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv6DstAddrOffset, ipv6DstAddrLen, linux.NFT_REG_3, linux.NFT_PAYLOAD_CSUM_NONE, 0, linux.NFT_PAYLOAD_L4CSUM_PSEUDOHDR),
+		},
+		{
+			tname:            "csumOffset equal to network header length triggers NFT_BREAK",
+			pkt:              makeIPv4Packet(header.IPv4MinimumSize, arbitraryIPv4Fields()),
+			outPkt:           nil,
+			unchangedOnBreak: true,
+			op1:              mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0, ipv4LengthLen), Verdict{}),
+			op2:              mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv4LengthOffset, ipv4LengthLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, header.IPv4MinimumSize, 0x0),
+		},
+		{
+			tname:            "csumOffset past network header length triggers NFT_BREAK",
+			pkt:              makeIPv4Packet(header.IPv4MinimumSize, arbitraryIPv4Fields()),
+			outPkt:           nil,
+			unchangedOnBreak: true,
+			op1:              mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0, ipv4LengthLen), Verdict{}),
+			op2:              mustCreatePayloadSet(t, linux.NFT_PAYLOAD_NETWORK_HEADER, ipv4LengthOffset, ipv4LengthLen, linux.NFT_REG_1, linux.NFT_PAYLOAD_CSUM_INET, 250, 0x0),
 		},
 	} {
 		t.Run(test.tname, func(t *testing.T) {
@@ -2112,7 +2138,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 
 			// Adds drop operation. Will be final verdict if payload set evaluation is
 			// successful (operation breaks if anything goes wrong).
-			rule.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}))
+			rule.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}))
 
 			// Registers the rule to the base chain.
 			if err := bc.RegisterRule(rule, -1); err != nil {
@@ -2120,7 +2146,11 @@ func TestEvaluatePayloadSet(t *testing.T) {
 			}
 
 			// Runs evaluation.
-			v, err := nf.EvaluateHook(getAddrFamilyOrDefault(test.pkt, arbitraryFamily), arbitraryHook, test.pkt, nil /* route */)
+			var originalNetworkHeader []byte
+			if test.unchangedOnBreak {
+				originalNetworkHeader = slices.Clone(test.pkt.NetworkHeader().Slice())
+			}
+			v, err := nf.EvaluateHook(getAddrFamilyOrDefault(test.pkt, arbitraryFamily), arbitraryHook, test.pkt, nil /* route */, 0 /* outNICID */)
 			if err != nil {
 				t.Fatalf("unexpected error for EvaluateHook: %v", err)
 			}
@@ -2131,6 +2161,9 @@ func TestEvaluatePayloadSet(t *testing.T) {
 				// resulting in Accept as the default policy verdict.
 				if v.Code != VC(linux.NF_ACCEPT) {
 					t.Fatalf("expected verdict Accept for break during evaluation, got %v", v)
+				}
+				if test.unchangedOnBreak && !slices.Equal(originalNetworkHeader, test.pkt.NetworkHeader().Slice()) {
+					t.Fatalf("network header changed despite payload set breaking")
 				}
 				return
 			} else {
@@ -2162,51 +2195,51 @@ func TestEvaluateBitwise(t *testing.T) {
 		// cmd: add rule ip filter input ip saddr and _ or _ == 105
 		{
 			tname: "same 4-byte register with 4-byte data for bitwise bool",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_01, numToBE(4783, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_01, numToBE(4783, 4), Verdict{}),
 			op2:   mustCreateBitwiseBool(t, linux.NFT_REG32_01, linux.NFT_REG32_01, numToBE(55, 4), numToBE(78, 4)),
 			op3:   mustCreateComparison(t, linux.NFT_REG32_01, linux.NFT_CMP_EQ, numToBE((4783&55)^78, 4)),
 		},
 		{
 			tname: "same 16-byte register with 4-byte data for bitwise bool",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(4783, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(4783, 4), Verdict{}),
 			op2:   mustCreateBitwiseBool(t, linux.NFT_REG_1, linux.NFT_REG_1, numToBE(55, 4), numToBE(78, 4)),
 			op3:   mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_EQ, numToBE((4783&55)^78, 4)),
 		},
 		// cmd: add rule ip filter input ip saddr and 0x11111111 == 285217024
 		{
 			tname: "dif 4-byte registers with 4-byte data for bitwise bool",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_01, numToBE(400700800, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_01, numToBE(400700800, 4), Verdict{}),
 			op2:   mustCreateBitwiseBool(t, linux.NFT_REG32_01, linux.NFT_REG32_02, numToBE(0x11111111, 4), numToBE(0, 4)),
 			op3:   mustCreateComparison(t, linux.NFT_REG32_02, linux.NFT_CMP_EQ, numToBE(400700800&0x11111111, 4)),
 		},
 		{
 			tname: "dif 16-byte registers with 4-byte data for bitwise bool",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(400700800, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(400700800, 4), Verdict{}),
 			op2:   mustCreateBitwiseBool(t, linux.NFT_REG_1, linux.NFT_REG_2, numToBE(0x11111111, 4), numToBE(0, 4)),
 			op3:   mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_EQ, numToBE(400700800&0x11111111, 4)),
 		},
 		// add rule ip filter input ip saddr or 0xff0230ff == 267583535
 		{
 			tname: "4- and 16-byte registers with 4-byte data for bitwise bool",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_10, numToBE(0, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_10, numToBE(0, 4), Verdict{}),
 			op2:   mustCreateBitwiseBool(t, linux.NFT_REG32_10, linux.NFT_REG_2, numToBE(0x00cffd00, 4), numToBE(0xff3002ff, 4)),
 			op3:   mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_EQ, numToBE((0&0x00cffd00)^0xff3002ff, 4)),
 		},
 		{
 			tname: "16- and 4-byte registers with 4-byte data for bitwise bool",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, numToBE(0, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, numToBE(0, 4), Verdict{}),
 			op2:   mustCreateBitwiseBool(t, linux.NFT_REG_3, linux.NFT_REG32_05, numToBE(0x00cffd00, 4), numToBE(0xff3002ff, 4)),
 			op3:   mustCreateComparison(t, linux.NFT_REG32_05, linux.NFT_CMP_EQ, numToBE((0&0x00cffd00)^0xff3002ff, 4)),
 		},
 		{
 			tname: "8-byte data for bitwise bool",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0x12345678, 8), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0x12345678, 8), Verdict{}),
 			op2:   mustCreateBitwiseBool(t, linux.NFT_REG_1, linux.NFT_REG_1, numToBE(0x00cffd00, 8), numToBE(0xff3002ff, 8)),
 			op3:   mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_EQ, numToBE((0x12345678&0x00cffd00)^0xff3002ff, 8)),
 		},
 		{
 			tname: "16-byte data for bitwise bool",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, Verdict{}),
 			op2:   mustCreateBitwiseBool(t, linux.NFT_REG_4, linux.NFT_REG_2, []byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, []byte{0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}),
 			op3:   mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_EQ, []byte{0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01}),
 		},
@@ -2214,61 +2247,61 @@ func TestEvaluateBitwise(t *testing.T) {
 		// No nft binary commands were observed that directly used shift operations.
 		{
 			tname: "0 shift left for bitwise lshift",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_01, binary.NativeEndian.AppendUint32(nil, 4783), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_01, binary.NativeEndian.AppendUint32(nil, 4783), Verdict{}),
 			op2:   mustCreateBitwiseShift(t, linux.NFT_REG32_01, linux.NFT_REG32_01, 4, 0, false),
 			op3:   mustCreateComparison(t, linux.NFT_REG32_01, linux.NFT_CMP_EQ, binary.NativeEndian.AppendUint32(nil, 4783)),
 		},
 		{
 			tname: "0 shift right for bitwise rshift",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, binary.NativeEndian.AppendUint32(nil, 4783), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, binary.NativeEndian.AppendUint32(nil, 4783), Verdict{}),
 			op2:   mustCreateBitwiseShift(t, linux.NFT_REG_1, linux.NFT_REG_1, 4, 0, true),
 			op3:   mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_EQ, binary.NativeEndian.AppendUint32(nil, 4783)),
 		},
 		{
 			tname: "1-bit shift left for bitwise lshift",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, binary.NativeEndian.AppendUint32(nil, 4782), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, binary.NativeEndian.AppendUint32(nil, 4782), Verdict{}),
 			op2:   mustCreateBitwiseShift(t, linux.NFT_REG_4, linux.NFT_REG_4, 4, 1, false),
 			op3:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_EQ, binary.NativeEndian.AppendUint32(nil, 4782<<1)),
 		},
 		{
 			tname: "1-bit shift right for bitwise rshift",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_06, binary.NativeEndian.AppendUint32(nil, 4782), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_06, binary.NativeEndian.AppendUint32(nil, 4782), Verdict{}),
 			op2:   mustCreateBitwiseShift(t, linux.NFT_REG32_06, linux.NFT_REG32_06, 4, 1, true),
 			op3:   mustCreateComparison(t, linux.NFT_REG32_06, linux.NFT_CMP_EQ, binary.NativeEndian.AppendUint32(nil, 4782>>1)),
 		},
 		{
 			tname: "8-bit shift left for bitwise lshift",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, binary.NativeEndian.AppendUint32(nil, 4782), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, binary.NativeEndian.AppendUint32(nil, 4782), Verdict{}),
 			op2:   mustCreateBitwiseShift(t, linux.NFT_REG_4, linux.NFT_REG_4, 4, 8, false),
 			op3:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_EQ, binary.NativeEndian.AppendUint32(nil, 4782<<8)),
 		},
 		{
 			tname: "8-bit shift right for bitwise rshift",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_06, binary.NativeEndian.AppendUint32(nil, 4782), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_06, binary.NativeEndian.AppendUint32(nil, 4782), Verdict{}),
 			op2:   mustCreateBitwiseShift(t, linux.NFT_REG32_06, linux.NFT_REG32_06, 4, 8, true),
 			op3:   mustCreateComparison(t, linux.NFT_REG32_06, linux.NFT_CMP_EQ, binary.NativeEndian.AppendUint32(nil, 4782>>8)),
 		},
 		{
 			tname: "16-bit shift left for bitwise lshift",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, append(binary.NativeEndian.AppendUint32(nil, 0), binary.NativeEndian.AppendUint32(nil, 0x45678910)...), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, append(binary.NativeEndian.AppendUint32(nil, 0), binary.NativeEndian.AppendUint32(nil, 0x45678910)...), Verdict{}),
 			op2:   mustCreateBitwiseShift(t, linux.NFT_REG_4, linux.NFT_REG_4, 8, 16, false),
 			op3:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_EQ, append(binary.NativeEndian.AppendUint32(nil, 0x00004567), binary.NativeEndian.AppendUint32(nil, 0x89100000)...)),
 		},
 		{
 			tname: "16-bit shift right for bitwise rshift",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_06, binary.NativeEndian.AppendUint32(nil, 0x45678910), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_06, binary.NativeEndian.AppendUint32(nil, 0x45678910), Verdict{}),
 			op2:   mustCreateBitwiseShift(t, linux.NFT_REG32_06, linux.NFT_REG32_06, 4, 16, true),
 			op3:   mustCreateComparison(t, linux.NFT_REG32_06, linux.NFT_CMP_EQ, binary.NativeEndian.AppendUint32(nil, 0x45678910>>16)),
 		},
 		{
 			tname: "max-bit shift left for bitwise lshift",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_03, binary.NativeEndian.AppendUint32(nil, 0x45678910), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_03, binary.NativeEndian.AppendUint32(nil, 0x45678910), Verdict{}),
 			op2:   mustCreateBitwiseShift(t, linux.NFT_REG32_03, linux.NFT_REG_2, 4, bitshiftLimit-1, false),
 			op3:   mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_EQ, binary.NativeEndian.AppendUint32(nil, 0)), // 0x45678910 << 31 in 32-bit is 0
 		},
 		{
 			tname: "max-bit shift right for bitwise rshift",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, append(binary.NativeEndian.AppendUint32(nil, 0x45678910), binary.NativeEndian.AppendUint32(nil, 0)...), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, append(binary.NativeEndian.AppendUint32(nil, 0x45678910), binary.NativeEndian.AppendUint32(nil, 0)...), Verdict{}),
 			op2:   mustCreateBitwiseShift(t, linux.NFT_REG_3, linux.NFT_REG_2, 8, bitshiftLimit-1, true),
 			op3:   mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_EQ, append(binary.NativeEndian.AppendUint32(nil, 0), binary.NativeEndian.AppendUint32(nil, 0x8ACF1220)...)),
 		},
@@ -2298,7 +2331,7 @@ func TestEvaluateBitwise(t *testing.T) {
 			}
 
 			// Adds drop operation. Will be final verdict if comparison is true.
-			rule.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}))
+			rule.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}))
 
 			// Registers the rule to the base chain.
 			if err := bc.RegisterRule(rule, -1); err != nil {
@@ -2307,7 +2340,7 @@ func TestEvaluateBitwise(t *testing.T) {
 
 			// Runs evaluation and checks verdict.
 			pkt := makeArbitraryIPv4Packet()
-			v, err := nf.EvaluateHook(stack.IP, arbitraryHook, pkt, nil /* route */)
+			v, err := nf.EvaluateHook(stack.IP, arbitraryHook, pkt, nil /* route */, 0 /* outNICID */)
 			if err != nil {
 				t.Fatalf("unexpected error for EvaluateHook: %v", err)
 			}
@@ -2325,7 +2358,7 @@ func TestEvaluateCounter(t *testing.T) {
 	// Creates a counter operation.
 	counter := newCounter(0, 0)
 	// Defines the packets to be used in the test.
-	desiredIpv4Address := tcpip.AddrFrom4(arbitraryIPv4AddrB)
+	desiredIpv4Address := netip.AddrFrom4(arbitraryIPv4AddrB)
 	countedIPv4Pkt := func() *stack.PacketBuffer {
 		fields := arbitraryIPv4Fields()
 		fields.SrcAddr = desiredIpv4Address
@@ -2333,7 +2366,7 @@ func TestEvaluateCounter(t *testing.T) {
 	}
 	uncountedIPv4Pkt := func() *stack.PacketBuffer {
 		fields := arbitraryIPv4Fields()
-		fields.SrcAddr = tcpip.AddrFrom4(arbitraryIPv4AddrB2)
+		fields.SrcAddr = netip.AddrFrom4(arbitraryIPv4AddrB2)
 		return makeIPv4Packet(header.IPv4MinimumSize, fields)
 	}
 	pkts := []*stack.PacketBuffer{countedIPv4Pkt(), uncountedIPv4Pkt(), countedIPv4Pkt(), countedIPv4Pkt(),
@@ -2366,7 +2399,7 @@ func TestEvaluateCounter(t *testing.T) {
 		prevBytes := counter.bytes.Load()
 		prevPackets := counter.packets.Load()
 		for i, pkt := range pkts {
-			_, err := nf.EvaluateHook(getAddrFamilyOrDefault(pkt, arbitraryFamily), arbitraryHook, pkt, nil /* route */)
+			_, err := nf.EvaluateHook(getAddrFamilyOrDefault(pkt, arbitraryFamily), arbitraryHook, pkt, nil /* route */, 0 /* outNICID */)
 			if err != nil {
 				t.Fatalf("unexpected error for EvaluateHook for packet %d: %v", i, err)
 			}
@@ -2444,7 +2477,7 @@ func TestEvaluateLast(t *testing.T) {
 				defer wg.Done()
 
 				// Evaluates the packet (which should update last's timestamp).
-				_, err := nf.EvaluateHook(pktFamily, arbitraryHook, pkt, nil /* route */)
+				_, err := nf.EvaluateHook(pktFamily, arbitraryHook, pkt, nil /* route */, 0 /* outNICID */)
 				if err != nil {
 					t.Fatalf("unexpected error for EvaluateHook for packet %d: %v", i, err)
 				}
@@ -2483,7 +2516,7 @@ func TestEvaluateRoute(t *testing.T) {
 			tname: "load nexthop4 key to 4-byte register",
 			pkt: func() *stack.PacketBuffer {
 				pkt := makeIPv4Packet(header.IPv6MinimumSize, arbitraryIPv4Fields())
-				pkt.EgressRoute.NextHop = tcpip.AddrFrom4(arbitraryIPv4AddrB)
+				pkt.EgressRoute.NextHop = netip.AddrFrom4(arbitraryIPv4AddrB)
 				return pkt
 			}(),
 			op1: mustCreateRoute(t, linux.NFT_RT_NEXTHOP4, linux.NFT_REG32_06),
@@ -2493,7 +2526,7 @@ func TestEvaluateRoute(t *testing.T) {
 			tname: "load nexthop4 key to 16-byte register",
 			pkt: func() *stack.PacketBuffer {
 				pkt := makeIPv4Packet(header.IPv6MinimumSize, arbitraryIPv4Fields())
-				pkt.EgressRoute.NextHop = tcpip.AddrFrom4(arbitraryIPv4AddrB2)
+				pkt.EgressRoute.NextHop = netip.AddrFrom4(arbitraryIPv4AddrB2)
 				return pkt
 			}(),
 			op1: mustCreateRoute(t, linux.NFT_RT_NEXTHOP4, linux.NFT_REG_3),
@@ -2504,7 +2537,7 @@ func TestEvaluateRoute(t *testing.T) {
 			tname: "load nexthop6 key to 16-byte register",
 			pkt: func() *stack.PacketBuffer {
 				pkt := makeIPv6Packet(header.IPv6MinimumSize, arbitraryIPv6Fields())
-				pkt.EgressRoute.NextHop = tcpip.AddrFrom16(arbitraryIPv6AddrB)
+				pkt.EgressRoute.NextHop = netip.AddrFrom16(arbitraryIPv6AddrB)
 				return pkt
 			}(),
 			op1: mustCreateRoute(t, linux.NFT_RT_NEXTHOP6, linux.NFT_REG_1),
@@ -2554,7 +2587,7 @@ func TestEvaluateRoute(t *testing.T) {
 			}
 
 			// Adds drop operation. Will be final verdict if all comparisons are true.
-			rule.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}))
+			rule.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}))
 
 			// Registers the rule to the base chain.
 			if err := bc.RegisterRule(rule, -1); err != nil {
@@ -2562,7 +2595,7 @@ func TestEvaluateRoute(t *testing.T) {
 			}
 
 			// Runs evaluation.
-			v, err := nf.EvaluateHook(getAddrFamilyOrDefault(test.pkt, arbitraryFamily), arbitraryHook, test.pkt, nil /* route */)
+			v, err := nf.EvaluateHook(getAddrFamilyOrDefault(test.pkt, arbitraryFamily), arbitraryHook, test.pkt, nil /* route */, 0 /* outNICID */)
 			if err != nil {
 				t.Fatalf("unexpected error for EvaluateHook: %v", err)
 			}
@@ -2570,6 +2603,54 @@ func TestEvaluateRoute(t *testing.T) {
 			// Checks for final verdict (should be Drop if comparisons are true).
 			if v.Code != VC(linux.NF_DROP) {
 				t.Fatalf("expected verdict Drop for true comparison, got %v", v)
+			}
+		})
+	}
+}
+
+func TestFIBResultStorage(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		result   int
+		present  bool
+		loopback bool
+		want     []byte
+	}{
+		{name: "loopback_name", result: linux.NFT_FIB_RESULT_OIFNAME, loopback: true, want: append([]byte("lo"), make([]byte, linux.IFNAMSIZ-2)...)},
+		{name: "lookup_failure_name", result: linux.NFT_FIB_RESULT_OIFNAME, want: make([]byte, linux.IFNAMSIZ)},
+		{name: "loopback_present", result: linux.NFT_FIB_RESULT_OIF, present: true, loopback: true, want: []byte{1, 0, 0, 0}},
+		{name: "lookup_failure_present", result: linux.NFT_FIB_RESULT_OIF, present: true, want: []byte{0, 0, 0, 0}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// Without configured protocols, the ordinary route lookup fails.
+			st := stack.New(stack.Options{})
+			defer st.Destroy()
+			pkt := makeArbitraryIPv4Packet()
+			defer pkt.DecRef()
+			if test.loopback {
+				if err := st.CreateNICWithOptions(1, loopback.New(), stack.NICOptions{Name: "lo"}); err != nil {
+					t.Fatalf("CreateNICWithOptions: %v", err)
+				}
+				pkt.InputNICID = 1
+			}
+			flags := uint32(linux.NFTA_FIB_F_SADDR | linux.NFTA_FIB_F_IIF)
+			if test.present {
+				flags |= linux.NFTA_FIB_F_PRESENT
+			}
+			op, err := newFIB(test.result, flags, linux.NFT_REG_2)
+			if err != nil {
+				t.Fatalf("newFIB: %v", err)
+			}
+			regs := &registerSet{}
+			for i := range regs.data {
+				regs.data[i] = 0xa5
+			}
+			want := regs.data
+			copy(want[linux.NFT_REG_SIZE:], test.want)
+			nf := NewNFTables(st, tcpip.NewStdClock(), rand.RNGFrom(&fixedReader{}))
+			op.evaluate(regs, opEvalCtx{pkt: pkt, hook: stack.NFInput, nftState: nf})
+			if got, want := regs.data, want; got != want {
+				t.Errorf("FIB registers = %x, want %x", got, want)
 			}
 		})
 	}
@@ -2607,74 +2688,74 @@ func TestEvaluateByteorder(t *testing.T) {
 		// Size 2 tests (Lengths 2, 3, 4, 6, 8, 16)
 		{
 			tname: "ntoh size 2 len 2",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_01, numToBE(0x0102, 2), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_01, numToBE(0x0102, 2), Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG32_01, linux.NFT_REG32_01, linux.NFT_BYTEORDER_NTOH, 2, 2),
 			op3:   mustCreateComparison(t, linux.NFT_REG32_01, linux.NFT_CMP_EQ, chooseOrderN(0x0102, 0x0201, 2)),
 		},
 		{
 			tname: "hton size 2 len 2",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_01, numToBE(0x0102, 2), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_01, numToBE(0x0102, 2), Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG32_01, linux.NFT_REG_1, linux.NFT_BYTEORDER_HTON, 2, 2),
 			op3:   mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_EQ, chooseOrderN(0x0102, 0x0201, 2)),
 		},
 		{
 			tname: "ntoh size 2 len 3",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_01, numToBE(0x010203, 3), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_01, numToBE(0x010203, 3), Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG32_01, linux.NFT_REG_1, linux.NFT_BYTEORDER_NTOH, 3, 2),
 			op3:   mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_EQ, chooseOrderN(0x010203, 0x020100, 3)),
 		},
 		{
 			tname: "hton size 2 len 3",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0x010203, 3), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0x010203, 3), Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG_1, linux.NFT_REG32_01, linux.NFT_BYTEORDER_HTON, 3, 2),
 			op3:   mustCreateComparison(t, linux.NFT_REG32_01, linux.NFT_CMP_EQ, chooseOrderN(0x010203, 0x020100, 3)),
 		},
 		{
 			tname: "ntoh size 2 len 4",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_10, numToBE(0x01020304, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_10, numToBE(0x01020304, 4), Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG32_10, linux.NFT_REG32_05, linux.NFT_BYTEORDER_NTOH, 4, 2),
 			op3:   mustCreateComparison(t, linux.NFT_REG32_05, linux.NFT_CMP_EQ, chooseOrderN(0x01020304, 0x02010403, 4)),
 		},
 		{
 			tname: "hton size 2 len 4",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(0x01020304, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(0x01020304, 4), Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG_4, linux.NFT_REG32_09, linux.NFT_BYTEORDER_HTON, 4, 2),
 			op3:   mustCreateComparison(t, linux.NFT_REG32_09, linux.NFT_CMP_EQ, chooseOrderN(0x01020304, 0x02010403, 4)),
 		},
 		{
 			tname: "ntoh size 2 len 6",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0x010203040506, 6), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0x010203040506, 6), Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG_1, linux.NFT_REG_1, linux.NFT_BYTEORDER_NTOH, 6, 2),
 			op3:   mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_EQ, chooseOrderN(0x010203040506, 0x020104030605, 6)),
 		},
 		{
 			tname: "hton size 2 len 6",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0x010203040506, 6), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0x010203040506, 6), Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG_1, linux.NFT_REG_1, linux.NFT_BYTEORDER_HTON, 6, 2),
 			op3:   mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_EQ, chooseOrderN(0x010203040506, 0x020104030605, 6)),
 		},
 		{
 			tname: "ntoh size 2 len 8",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0x0102030405060708, 8), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0x0102030405060708, 8), Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG_1, linux.NFT_REG_4, linux.NFT_BYTEORDER_NTOH, 8, 2),
 			op3:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_EQ, chooseOrderN(0x0102030405060708, 0x0201040306050807, 8)),
 		},
 		{
 			tname: "hton size 2 len 8",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0x0102030405060708, 8), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0x0102030405060708, 8), Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG_1, linux.NFT_REG_4, linux.NFT_BYTEORDER_HTON, 8, 2),
 			op3:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_EQ, chooseOrderN(0x0102030405060708, 0x0201040306050807, 8)),
 		},
 		{
 			tname: "ntoh size 2 len 16",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}, Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG_3, linux.NFT_REG_2, linux.NFT_BYTEORDER_NTOH, 16, 2),
 			op3: mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_EQ, chooseOrder([]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10},
 				[]byte{0x02, 0x01, 0x04, 0x03, 0x06, 0x05, 0x08, 0x07, 0x0a, 0x09, 0x0c, 0x0b, 0x0e, 0x0d, 0x10, 0x0f})),
 		},
 		{
 			tname: "hton size 2 len 16",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}, Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG_3, linux.NFT_REG_2, linux.NFT_BYTEORDER_HTON, 16, 2),
 			op3: mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_EQ, chooseOrder([]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10},
 				[]byte{0x02, 0x01, 0x04, 0x03, 0x06, 0x05, 0x08, 0x07, 0x0a, 0x09, 0x0c, 0x0b, 0x0e, 0x0d, 0x10, 0x0f})),
@@ -2682,50 +2763,50 @@ func TestEvaluateByteorder(t *testing.T) {
 		// Size 4 tests (Lengths 4, 6, 8, 16)
 		{
 			tname: "ntoh size 4 len 4",
-			op1:   mustCreateImmediate(t, linux.NFT_REG32_05, numToBE(0x01020304, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG32_05, numToBE(0x01020304, 4), Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG32_05, linux.NFT_REG_2, linux.NFT_BYTEORDER_NTOH, 4, 4),
 			op3:   mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_EQ, chooseOrderN(0x01020304, 0x04030201, 4)),
 		},
 		{
 			tname: "hton size 4 len 4",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(0x01020304, 4), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(0x01020304, 4), Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG_4, linux.NFT_REG32_09, linux.NFT_BYTEORDER_HTON, 4, 4),
 			op3:   mustCreateComparison(t, linux.NFT_REG32_09, linux.NFT_CMP_EQ, chooseOrderN(0x01020304, 0x04030201, 4)),
 		},
 		{
 			tname: "ntoh size 4 len 6",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(0x010203040506, 6), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(0x010203040506, 6), Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG_4, linux.NFT_REG_2, linux.NFT_BYTEORDER_NTOH, 6, 4),
 			op3:   mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_EQ, chooseOrderN(0x010203040506, 0x040302010000, 6)),
 		},
 		{
 			tname: "hton size 4 len 6",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(0x010203040506, 6), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, numToBE(0x010203040506, 6), Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG_4, linux.NFT_REG_2, linux.NFT_BYTEORDER_HTON, 6, 4),
 			op3:   mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_EQ, chooseOrderN(0x010203040506, 0x040302010000, 6)),
 		},
 		{
 			tname: "ntoh size 4 len 8",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0x0102030405060708, 8), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0x0102030405060708, 8), Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG_1, linux.NFT_REG_4, linux.NFT_BYTEORDER_NTOH, 8, 4),
 			op3:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_EQ, chooseOrderN(0x0102030405060708, 0x0403020108070605, 8)),
 		},
 		{
 			tname: "hton size 4 len 8",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0x0102030405060708, 8), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0x0102030405060708, 8), Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG_1, linux.NFT_REG_4, linux.NFT_BYTEORDER_HTON, 8, 4),
 			op3:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_EQ, chooseOrderN(0x0102030405060708, 0x0403020108070605, 8)),
 		},
 		{
 			tname: "ntoh size 4 len 16",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}, Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG_3, linux.NFT_REG_2, linux.NFT_BYTEORDER_NTOH, 16, 4),
 			op3: mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_EQ, chooseOrder([]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10},
 				[]byte{0x04, 0x03, 0x02, 0x01, 0x08, 0x07, 0x06, 0x05, 0x0c, 0x0b, 0x0a, 0x09, 0x10, 0x0f, 0x0e, 0x0d})),
 		},
 		{
 			tname: "hton size 4 len 16",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}, Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG_3, linux.NFT_REG_2, linux.NFT_BYTEORDER_HTON, 16, 4),
 			op3: mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_EQ, chooseOrder([]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10},
 				[]byte{0x04, 0x03, 0x02, 0x01, 0x08, 0x07, 0x06, 0x05, 0x0c, 0x0b, 0x0a, 0x09, 0x10, 0x0f, 0x0e, 0x0d})),
@@ -2733,40 +2814,40 @@ func TestEvaluateByteorder(t *testing.T) {
 		// Size 8 tests (Lengths 8, 12, 16)
 		{
 			tname: "ntoh size 8 len 8",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0x0102030405060708, 8), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0x0102030405060708, 8), Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG_1, linux.NFT_REG_4, linux.NFT_BYTEORDER_NTOH, 8, 8),
 			op3:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_EQ, chooseOrderN(0x0102030405060708, 0x0807060504030201, 8)),
 		},
 		{
 			tname: "hton size 8 len 8",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0x0102030405060708, 8), stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_1, numToBE(0x0102030405060708, 8), Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG_1, linux.NFT_REG_4, linux.NFT_BYTEORDER_HTON, 8, 8),
 			op3:   mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_EQ, chooseOrderN(0x0102030405060708, 0x0807060504030201, 8)),
 		},
 		{
 			tname: "ntoh size 8 len 12",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c}, Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG_3, linux.NFT_REG_2, linux.NFT_BYTEORDER_NTOH, 12, 8),
 			op3: mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_EQ, chooseOrder([]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c},
 				[]byte{0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00})),
 		},
 		{
 			tname: "hton size 8 len 12",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_3, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c}, Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG_3, linux.NFT_REG_2, linux.NFT_BYTEORDER_HTON, 12, 8),
 			op3: mustCreateComparison(t, linux.NFT_REG_2, linux.NFT_CMP_EQ, chooseOrder([]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c},
 				[]byte{0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00})),
 		},
 		{
 			tname: "ntoh size 8 len 16",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}, Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG_4, linux.NFT_REG_4, linux.NFT_BYTEORDER_NTOH, 16, 8),
 			op3: mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_EQ, chooseOrder([]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10},
 				[]byte{0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x10, 0x0f, 0x0e, 0x0d, 0x0c, 0x0b, 0x0a, 0x09})),
 		},
 		{
 			tname: "hton size 8 len 16",
-			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}, stack.NFVerdict{}),
+			op1:   mustCreateImmediate(t, linux.NFT_REG_4, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}, Verdict{}),
 			op2:   mustCreateByteorder(t, linux.NFT_REG_4, linux.NFT_REG_4, linux.NFT_BYTEORDER_HTON, 16, 8),
 			op3: mustCreateComparison(t, linux.NFT_REG_4, linux.NFT_CMP_EQ, chooseOrder([]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10},
 				[]byte{0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x10, 0x0f, 0x0e, 0x0d, 0x0c, 0x0b, 0x0a, 0x09})),
@@ -2797,7 +2878,7 @@ func TestEvaluateByteorder(t *testing.T) {
 			}
 
 			// Adds drop operation. Will be final verdict if comparison is true.
-			rule.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}))
+			rule.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}))
 
 			// Registers the rule to the base chain.
 			if err := bc.RegisterRule(rule, -1); err != nil {
@@ -2806,7 +2887,7 @@ func TestEvaluateByteorder(t *testing.T) {
 
 			// Runs evaluation and checks verdict.
 			pkt := makeArbitraryIPv4Packet()
-			v, err := nf.EvaluateHook(stack.IP, arbitraryHook, pkt, nil /* route */)
+			v, err := nf.EvaluateHook(stack.IP, arbitraryHook, pkt, nil /* route */, 0 /* outNICID */)
 			if err != nil {
 				t.Fatalf("unexpected error for EvaluateHook: %v", err)
 			}
@@ -2849,6 +2930,7 @@ func TestEvaluateMetaLoad(t *testing.T) {
 	tcpFields := arbitraryTCPFields()
 	pkt := makeIPv6TCPPacket(pktSize, ipv6Fields, tcpFields)
 	pkt.Owner = &mockPacketOwner{arbitrarySKUID, arbitrarySKGID}
+	pkt.Mark = arbitraryMark
 
 	// Sets up a fake clock (now = UnixEpoch) and dependent time/random fields.
 	fakeClock := faketime.NewManualClock()
@@ -2923,6 +3005,13 @@ func TestEvaluateMetaLoad(t *testing.T) {
 			op2: mustCreateComparison(t, linux.NFT_REG32_05, linux.NFT_CMP_EQ,
 				[]byte{uint8(arbitraryPktType), 0, 0, 0}),
 		},
+		{ // cmd: add rule ip6 tab ch meta mark 0x0000002a
+			tname: "meta load mark test",
+			pkt:   pkt,
+			op1:   mustCreateMetaLoad(t, linux.NFT_META_MARK, linux.NFT_REG32_01),
+			op2: mustCreateComparison(t, linux.NFT_REG32_01, linux.NFT_CMP_EQ,
+				binary.NativeEndian.AppendUint32(nil, arbitraryMark)),
+		},
 		{ // cmd: add rule ip6 tab ch meta random 4059586549
 			tname: "meta load prandom test",
 			pkt:   pkt,
@@ -2976,7 +3065,7 @@ func TestEvaluateMetaLoad(t *testing.T) {
 			}
 
 			// Adds drop operation. Will be final verdict if all comparisons are true.
-			rule.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}))
+			rule.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}))
 
 			// Registers the rule to the base chain.
 			if err := bc.RegisterRule(rule, -1); err != nil {
@@ -2984,7 +3073,7 @@ func TestEvaluateMetaLoad(t *testing.T) {
 			}
 
 			// Runs evaluation.
-			v, err := nf.EvaluateHook(getAddrFamilyOrDefault(test.pkt, arbitraryFamily), arbitraryHook, test.pkt, nil /* route */)
+			v, err := nf.EvaluateHook(getAddrFamilyOrDefault(test.pkt, arbitraryFamily), arbitraryHook, test.pkt, nil /* route */, 0 /* outNICID */)
 			if err != nil {
 				t.Fatalf("unexpected error for EvaluateHook: %v", err)
 			}
@@ -3028,7 +3117,7 @@ func TestEvaluateMetaSet(t *testing.T) {
 				pkt.PktType = testPktType
 				return pkt
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG32_06, []byte{uint8(testPktType)}, stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG32_06, []byte{uint8(testPktType)}, Verdict{}),
 			op2: mustCreateMetaSet(t, linux.NFT_META_PKTTYPE, linux.NFT_REG32_06),
 		},
 		{
@@ -3039,7 +3128,7 @@ func TestEvaluateMetaSet(t *testing.T) {
 				pkt.PktType = testPktType
 				return pkt
 			}(),
-			op1: mustCreateImmediate(t, linux.NFT_REG_3, []byte{uint8(testPktType)}, stack.NFVerdict{}),
+			op1: mustCreateImmediate(t, linux.NFT_REG_3, []byte{uint8(testPktType)}, Verdict{}),
 			op2: mustCreateMetaSet(t, linux.NFT_META_PKTTYPE, linux.NFT_REG_3),
 		},
 	} {
@@ -3065,7 +3154,7 @@ func TestEvaluateMetaSet(t *testing.T) {
 			}
 
 			// Adds drop operation, to be final verdict if evaluation is successful.
-			rule.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}))
+			rule.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}))
 
 			// Registers the rule to the base chain.
 			if err := bc.RegisterRule(rule, -1); err != nil {
@@ -3073,7 +3162,7 @@ func TestEvaluateMetaSet(t *testing.T) {
 			}
 
 			// Runs evaluation.
-			v, err := nf.EvaluateHook(getAddrFamilyOrDefault(test.pkt, arbitraryFamily), arbitraryHook, test.pkt, nil /* route */)
+			v, err := nf.EvaluateHook(getAddrFamilyOrDefault(test.pkt, arbitraryFamily), arbitraryHook, test.pkt, nil /* route */, 0 /* outNICID */)
 			if err != nil {
 				t.Fatalf("unexpected error for EvaluateHook: %v", err)
 			}
@@ -3095,7 +3184,7 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 	for _, test := range []struct {
 		tname     string
 		chains    map[string]*Chain
-		verdict   stack.NFVerdict
+		verdict   Verdict
 		shouldErr bool
 	}{
 		{
@@ -3104,7 +3193,7 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 				"base_chain": {
 					baseChainInfo: arbitraryInfoPolicyAccept,
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "non_existent_chain"})},
+						ops: []operation{mustCreateJump(t, "non_existent_chain")},
 					}},
 				},
 			},
@@ -3116,7 +3205,7 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 				"base_chain": {
 					baseChainInfo: arbitraryInfoPolicyAccept,
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_GOTO), ChainName: "non_existent_chain"})},
+						ops: []operation{mustCreateGoto(t, "non_existent_chain")},
 					}},
 				},
 			},
@@ -3128,7 +3217,7 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 				"base_chain": {
 					baseChainInfo: arbitraryInfoPolicyAccept,
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "base_chain"})},
+						ops: []operation{mustCreateJump(t, "base_chain")},
 					}},
 				},
 			},
@@ -3140,7 +3229,7 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 				"base_chain": {
 					baseChainInfo: arbitraryInfoPolicyAccept,
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_GOTO), ChainName: "base_chain"})},
+						ops: []operation{mustCreateGoto(t, "base_chain")},
 					}},
 				},
 			},
@@ -3152,12 +3241,12 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 				"base_chain": {
 					baseChainInfo: arbitraryInfoPolicyAccept,
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain"})},
+						ops: []operation{mustCreateJump(t, "aux_chain")},
 					}},
 				},
 				"aux_chain": {
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_GOTO), ChainName: "base_chain"})},
+						ops: []operation{mustCreateGoto(t, "base_chain")},
 					}},
 				},
 			},
@@ -3169,17 +3258,17 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 				"base_chain": {
 					baseChainInfo: arbitraryInfoPolicyAccept,
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain"})},
+						ops: []operation{mustCreateJump(t, "aux_chain")},
 					}},
 				},
 				"aux_chain": {
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_GOTO), ChainName: "aux_chain2"})},
+						ops: []operation{mustCreateGoto(t, "aux_chain2")},
 					}},
 				},
 				"aux_chain2": {
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_GOTO), ChainName: "aux_chain"})},
+						ops: []operation{mustCreateGoto(t, "aux_chain")},
 					}},
 				},
 			},
@@ -3191,17 +3280,17 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 				"base_chain": {
 					baseChainInfo: arbitraryInfoPolicyAccept,
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain"})},
+						ops: []operation{mustCreateJump(t, "aux_chain")},
 					}},
 				},
 				"aux_chain": {
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain2"})},
+						ops: []operation{mustCreateJump(t, "aux_chain2")},
 					}},
 				},
 				"aux_chain2": {
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_GOTO), ChainName: "base_chain"})},
+						ops: []operation{mustCreateGoto(t, "base_chain")},
 					}},
 				},
 			},
@@ -3213,27 +3302,27 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 				"base_chain": {
 					baseChainInfo: arbitraryInfoPolicyAccept,
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain"})},
+						ops: []operation{mustCreateJump(t, "aux_chain")},
 					}},
 				},
 				"aux_chain": {
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_GOTO), ChainName: "aux_chain2"})},
+						ops: []operation{mustCreateGoto(t, "aux_chain2")},
 					}},
 				},
 				"aux_chain2": {
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain3"})},
+						ops: []operation{mustCreateJump(t, "aux_chain3")},
 					}},
 				},
 				"aux_chain3": {
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_GOTO), ChainName: "aux_chain4"})},
+						ops: []operation{mustCreateGoto(t, "aux_chain4")},
 					}},
 				},
 				"aux_chain4": {
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain2"})},
+						ops: []operation{mustCreateJump(t, "aux_chain2")},
 					}},
 				},
 			},
@@ -3245,22 +3334,22 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 				"base_chain": {
 					baseChainInfo: arbitraryInfoPolicyAccept,
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain"})},
+						ops: []operation{mustCreateJump(t, "aux_chain")},
 					}},
 				},
 				"aux_chain": {
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_GOTO), ChainName: "aux_chain2"})},
+						ops: []operation{mustCreateGoto(t, "aux_chain2")},
 					}},
 				},
 				"aux_chain2": {
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain3"})},
+						ops: []operation{mustCreateJump(t, "aux_chain3")},
 					}},
 				},
 				"aux_chain3": {
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_GOTO), ChainName: "base_chain"})},
+						ops: []operation{mustCreateGoto(t, "base_chain")},
 					}},
 				},
 			},
@@ -3272,22 +3361,22 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 				"base_chain": {
 					baseChainInfo: arbitraryInfoPolicyAccept,
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain"})},
+						ops: []operation{mustCreateJump(t, "aux_chain")},
 					}},
 				},
 				"aux_chain": {
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_GOTO), ChainName: "aux_chain2"})},
+						ops: []operation{mustCreateGoto(t, "aux_chain2")},
 					}},
 				},
 				"aux_chain2": {
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain3"})},
+						ops: []operation{mustCreateJump(t, "aux_chain3")},
 					}},
 				},
 				"aux_chain3": {
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_GOTO), ChainName: "base_chain"})},
+						ops: []operation{mustCreateGoto(t, "base_chain")},
 					}},
 				},
 			},
@@ -3304,28 +3393,28 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 					baseChainInfo: arbitraryInfoPolicyAccept,
 					rules: []*Rule{{
 						ops: []operation{
-							mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain"}),
-							mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain2"}),
+							mustCreateJump(t, "aux_chain"),
+							mustCreateJump(t, "aux_chain2"),
 						},
 					}},
 				},
 				"aux_chain": {
 					comment: "strictly target",
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)})},
+						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)})},
 					}},
 				},
 				"aux_chain2": {
 					rules: []*Rule{{
 						ops: []operation{
-							mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain"}),
-							mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain3"}),
+							mustCreateJump(t, "aux_chain"),
+							mustCreateJump(t, "aux_chain3"),
 						},
 					}},
 				},
 				"aux_chain3": {
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_GOTO), ChainName: "aux_chain2"})},
+						ops: []operation{mustCreateGoto(t, "aux_chain2")},
 					}},
 				},
 			},
@@ -3337,32 +3426,32 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 				"base_chain": {
 					baseChainInfo: arbitraryInfoPolicyAccept,
 					rules: []*Rule{
-						{ops: []operation{mustCreateImmediate(t, linux.NFT_REG_1, []byte{0, 1, 2, 3}, stack.NFVerdict{})}},
-						{ops: []operation{mustCreateImmediate(t, linux.NFT_REG32_14, []byte{0, 1, 2, 3}, stack.NFVerdict{})}},
-						{ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain"})}},
+						{ops: []operation{mustCreateImmediate(t, linux.NFT_REG_1, []byte{0, 1, 2, 3}, Verdict{})}},
+						{ops: []operation{mustCreateImmediate(t, linux.NFT_REG32_14, []byte{0, 1, 2, 3}, Verdict{})}},
+						{ops: []operation{mustCreateJump(t, "aux_chain")}},
 					},
 				},
 				"aux_chain": {
 					rules: []*Rule{{
 						ops: []operation{
-							mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}),
-							mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_GOTO), ChainName: "aux_chain2"}),
+							mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}),
+							mustCreateGoto(t, "aux_chain2"),
 						},
 					}},
 				},
 				"aux_chain2": {
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain3"})},
+						ops: []operation{mustCreateJump(t, "aux_chain3")},
 					}},
 				},
 				"aux_chain3": {
 					rules: []*Rule{
-						{ops: []operation{mustCreateImmediate(t, linux.NFT_REG_1, []byte{0, 1, 2, 3}, stack.NFVerdict{})}},
-						{ops: []operation{mustCreateImmediate(t, linux.NFT_REG32_14, []byte{0, 1, 2, 3}, stack.NFVerdict{})}},
+						{ops: []operation{mustCreateImmediate(t, linux.NFT_REG_1, []byte{0, 1, 2, 3}, Verdict{})}},
+						{ops: []operation{mustCreateImmediate(t, linux.NFT_REG32_14, []byte{0, 1, 2, 3}, Verdict{})}},
 						{ops: []operation{
-							mustCreateImmediate(t, linux.NFT_REG_4, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, stack.NFVerdict{}),
-							mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_GOTO), ChainName: "aux_chain"}),
-							mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}),
+							mustCreateImmediate(t, linux.NFT_REG_4, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, Verdict{}),
+							mustCreateGoto(t, "aux_chain"),
+							mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}),
 						}},
 					},
 				},
@@ -3377,33 +3466,33 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 					rules: []*Rule{
 						{
 							ops: []operation{
-								mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain"}),
-								mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain2"}),
+								mustCreateJump(t, "aux_chain"),
+								mustCreateJump(t, "aux_chain2"),
 							},
 						},
-						{ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain3"})}},
+						{ops: []operation{mustCreateJump(t, "aux_chain3")}},
 					},
 				},
 				"aux_chain": {
 					comment: "strictly target",
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_2, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, stack.NFVerdict{})},
+						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_2, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, Verdict{})},
 					}},
 				},
 				"aux_chain2": {
 					comment: "strictly target",
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_3, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, stack.NFVerdict{})},
+						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_3, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, Verdict{})},
 					}},
 				},
 				"aux_chain3": {
 					comment: "strictly target",
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_4, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, stack.NFVerdict{})},
+						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_4, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, Verdict{})},
 					}},
 				},
 			},
-			verdict: stack.NFVerdict{Code: VC(linux.NF_ACCEPT)}, // from base chain policy
+			verdict: Verdict{Code: VC(linux.NF_ACCEPT)}, // from base chain policy
 		},
 		{
 			tname: "base chain jump to 3 other chains with last chain dropping",
@@ -3413,32 +3502,32 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 					rules: []*Rule{
 						{
 							ops: []operation{
-								mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain"}),
-								mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain2"}),
+								mustCreateJump(t, "aux_chain"),
+								mustCreateJump(t, "aux_chain2"),
 							},
 						},
-						{ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain3"})}},
+						{ops: []operation{mustCreateJump(t, "aux_chain3")}},
 					},
 				},
 				"aux_chain": {
 					comment: "strictly target",
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_2, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, stack.NFVerdict{})},
+						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_2, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, Verdict{})},
 					}}},
 				"aux_chain2": {
 					comment: "strictly target",
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_3, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, stack.NFVerdict{})},
+						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_3, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, Verdict{})},
 					}},
 				},
 				"aux_chain3": {
 					comment: "strictly target",
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)})},
+						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)})},
 					}},
 				},
 			},
-			verdict: stack.NFVerdict{Code: VC(linux.NF_DROP)}, // from last chain
+			verdict: Verdict{Code: VC(linux.NF_DROP)}, // from last chain
 		},
 		{
 			tname: "base chain jump to 3 other chains with last rule in base chain dropping",
@@ -3448,33 +3537,33 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 					rules: []*Rule{
 						{
 							ops: []operation{
-								mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain"}),
-								mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain2"}),
+								mustCreateJump(t, "aux_chain"),
+								mustCreateJump(t, "aux_chain2"),
 							},
 						},
-						{ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain3"})}},
-						{ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)})}},
+						{ops: []operation{mustCreateJump(t, "aux_chain3")}},
+						{ops: []operation{mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)})}},
 					},
 				},
 				"aux_chain": {
 					comment: "strictly target",
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_2, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, stack.NFVerdict{})},
+						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_2, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, Verdict{})},
 					}}},
 				"aux_chain2": {
 					comment: "strictly target",
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_3, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, stack.NFVerdict{})},
+						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_3, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, Verdict{})},
 					}},
 				},
 				"aux_chain3": {
 					comment: "strictly target",
 					rules: []*Rule{{
-						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_4, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, stack.NFVerdict{})},
+						ops: []operation{mustCreateImmediate(t, linux.NFT_REG_4, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, Verdict{})},
 					}},
 				},
 			},
-			verdict: stack.NFVerdict{Code: VC(linux.NF_DROP)}, // from last rule in base chain
+			verdict: Verdict{Code: VC(linux.NF_DROP)}, // from last rule in base chain
 		},
 		{
 			tname: "jump to the same chain",
@@ -3484,8 +3573,8 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 					rules: []*Rule{
 						{
 							ops: []operation{
-								mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain"}),
-								mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NFT_JUMP), ChainName: "aux_chain"}),
+								mustCreateJump(t, "aux_chain"),
+								mustCreateJump(t, "aux_chain"),
 							},
 						},
 					},
@@ -3495,7 +3584,7 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 					rules:   []*Rule{{}},
 				},
 			},
-			verdict: stack.NFVerdict{Code: VC(linux.NF_ACCEPT)}, // from base chain policy
+			verdict: Verdict{Code: VC(linux.NF_ACCEPT)}, // from base chain policy
 		},
 	} {
 		t.Run(test.tname, func(t *testing.T) {
@@ -3525,6 +3614,16 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 					t.Fatalf("unexpected error for GetChain: %v", err)
 				}
 				for _, rule := range chainInit.rules {
+					for _, op := range rule.ops {
+						if imm, ok := op.(*immediate); ok && (imm.verdict.Code == VC(linux.NFT_JUMP) || imm.verdict.Code == VC(linux.NFT_GOTO)) && imm.verdict.Chain != nil {
+							targetChain, err := nf.GetChain(tab.GetAddressFamily(), tab.GetName(), imm.verdict.Chain.name)
+							if err == nil {
+								imm.verdict.Chain = targetChain
+							} else {
+								imm.verdict.Chain = nil
+							}
+						}
+					}
 					// Note: this is where the loop checking is triggered.
 					if err := chain.RegisterRule(rule, -1); err != nil {
 						if !test.shouldErr {
@@ -3544,11 +3643,9 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 
 			// Runs evaluation and checks verdict.
 			pkt := makeArbitraryIPv4Packet()
-			v, err := nf.EvaluateHook(stack.IP, arbitraryHook, pkt, nil /* route */)
+			v, err := nf.EvaluateHook(stack.IP, arbitraryHook, pkt, nil /* route */, 0 /* outNICID */)
 			if err != nil {
-				if test.verdict.ChainName != "error" {
-					t.Fatalf("unexpected error for EvaluateHook: %v", err)
-				}
+				t.Fatalf("unexpected error for EvaluateHook: %v", err)
 			}
 			if v.Code != test.verdict.Code {
 				t.Fatalf("expected verdict %v, got %v", test.verdict, v)
@@ -3587,31 +3684,32 @@ func TestMaxNestedJumps(t *testing.T) {
 		tname         string
 		useJumpOp     bool
 		numberOfJumps int
-		verdict       stack.NFVerdict // ChainName is set to "error" if an error is expected
+		verdict       Verdict
+		expectErr     bool
 	}{
 		{
 			tname:         "nested jump limit reached with jumps",
 			useJumpOp:     true,
 			numberOfJumps: nestedJumpLimit,
-			verdict:       stack.NFVerdict{Code: VC(linux.NF_DROP)},
+			verdict:       Verdict{Code: VC(linux.NF_DROP)},
 		},
 		{
 			tname:         "nested jump limit reached with gotos",
 			useJumpOp:     false,
 			numberOfJumps: nestedJumpLimit,
-			verdict:       stack.NFVerdict{Code: VC(linux.NF_DROP)},
+			verdict:       Verdict{Code: VC(linux.NF_DROP)},
 		},
 		{
 			tname:         "nested jump limit exceeded with jumps",
 			useJumpOp:     true,
 			numberOfJumps: nestedJumpLimit + 1,
-			verdict:       stack.NFVerdict{ChainName: "error"},
+			expectErr:     true,
 		},
 		{
 			tname:         "nested jump limit exceeded with gotos",
 			useJumpOp:     false,
 			numberOfJumps: nestedJumpLimit + 1,
-			verdict:       stack.NFVerdict{Code: VC(linux.NF_DROP)}, // limit only for jumps
+			verdict:       Verdict{Code: VC(linux.NF_DROP)}, // limit only for jumps
 		},
 	} {
 		t.Run(test.tname, func(t *testing.T) {
@@ -3636,14 +3734,21 @@ func TestMaxNestedJumps(t *testing.T) {
 				}
 				r := &Rule{}
 				if i == test.numberOfJumps-1 {
-					err = r.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: VC(linux.NF_DROP)}))
+					err = r.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}))
 				} else {
 					targetName := fmt.Sprintf("chain %d", i+1)
-					code := VC(linux.NFT_JUMP)
-					if !test.useJumpOp {
-						code = VC(linux.NFT_GOTO)
+					var targetChain *Chain
+					if targetChain, err = nf.GetChain(tab.GetAddressFamily(), tab.GetName(), targetName); err != nil {
+						t.Fatalf("unexpected error getting chain: %v", err)
 					}
-					err = r.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, stack.NFVerdict{Code: code, ChainName: targetName}))
+					var op *immediate
+					if test.useJumpOp {
+						op = mustCreateJump(t, targetName)
+					} else {
+						op = mustCreateGoto(t, targetName)
+					}
+					op.verdict.Chain = targetChain
+					err = r.addOperation(op)
 				}
 				if err != nil {
 					t.Fatalf("unexpected error for AddOperation: %v", err)
@@ -3655,9 +3760,9 @@ func TestMaxNestedJumps(t *testing.T) {
 
 			// Runs evaluation and checks verdict.
 			pkt := makeArbitraryIPv4Packet()
-			v, err := nf.EvaluateHook(getAddrFamilyOrDefault(pkt, arbitraryFamily), arbitraryHook, pkt, nil /* route */)
+			v, err := nf.EvaluateHook(getAddrFamilyOrDefault(pkt, arbitraryFamily), arbitraryHook, pkt, nil /* route */, 0 /* outNICID */)
 			if err != nil {
-				if test.verdict.ChainName != "error" {
+				if !test.expectErr {
 					t.Fatalf("unexpected error for EvaluateHook: %v", err)
 				}
 			}
@@ -3757,14 +3862,42 @@ func newNFTablesStd() *NFTables {
 	return NewNFTables(nil /* stack */, stdClock, fixedRNG)
 }
 
+func setVerdictChainIfJumpGoto(op operation, chain *Chain) {
+	imm, ok := op.(*immediate)
+	if !ok {
+		return
+	}
+	ok, vc := isJumpOrGotoOperation(op)
+	if !ok || vc != nil {
+		return
+	}
+	imm.verdict.Chain = chain
+}
+
 // mustCreateImmediate wraps the newImmediate function for brevity.
-func mustCreateImmediate(t *testing.T, dreg uint8, data []byte, verdict stack.NFVerdict) *immediate {
+func mustCreateImmediate(t *testing.T, dreg uint8, data []byte, verdict Verdict) *immediate {
 	dataType := immRegToType(uint32(dreg))
 	imm, err := newImmediate(dreg, dataType, data, verdict)
 	if err != nil {
 		t.Fatalf("failed to create immediate: %v", err)
 	}
 	return imm
+}
+
+// mustCreateJump wraps the newImmediate function for jump operations in tests.
+func mustCreateJump(t *testing.T, targetChainName string) *immediate {
+	return mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{
+		Code:  VC(linux.NFT_JUMP),
+		Chain: &Chain{name: targetChainName},
+	})
+}
+
+// mustCreateGoto wraps the newImmediate function for goto operations in tests.
+func mustCreateGoto(t *testing.T, targetChainName string) *immediate {
+	return mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{
+		Code:  VC(linux.NFT_GOTO),
+		Chain: &Chain{name: targetChainName},
+	})
 }
 
 // mustCreateComparison wraps the newComparison function for brevity.
@@ -3949,12 +4082,12 @@ func TestNfAttrParser(t *testing.T) {
 			if !ok {
 				t.Fatalf("GetData() failed for msg %v", test.msg)
 			}
-			got, gotOk := NfParseWithOpts(attr, &NfParseOpts{Policy: test.policy})
-			wantOk := test.want != nil
-			if wantOk != gotOk {
-				t.Fatalf("NfParseWithOpts() failed, want ok: %v, got ok: %v", wantOk, gotOk)
+			got, gotErr := NfParseWithOpts(attr, &NfParseOpts{Policy: test.policy})
+			wantErr := test.want == nil
+			if wantErr && gotErr == nil {
+				t.Fatalf("NfParseWithOpts() failed, want error, got nil error")
 			}
-			if !wantOk {
+			if gotErr != nil {
 				return
 			}
 			if diff := cmp.Diff(test.want, got); diff != "" {
@@ -4139,12 +4272,12 @@ func TestNfAttrParserNestedArray(t *testing.T) {
 			if !ok {
 				t.Fatalf("GetData() failed for msg %v", msg)
 			}
-			got, gotOk := NfParseWithOpts(attr, &NfParseOpts{Policy: policy})
-			wantOk := want != nil
-			if wantOk != gotOk {
-				t.Fatalf("NfParseWithOpts() failed, want ok: %v, got ok: %v", wantOk, gotOk)
+			got, gotErr := NfParseWithOpts(attr, &NfParseOpts{Policy: policy})
+			wantErr := want == nil
+			if wantErr && gotErr == nil {
+				t.Fatalf("NfParseWithOpts() failed, want error, got nil error")
 			}
-			if !wantOk {
+			if gotErr != nil {
 				return
 			}
 			if diff := cmp.Diff(want, got); diff != "" {
@@ -4249,7 +4382,7 @@ func TestDumpOperations(t *testing.T) {
 	}{
 		{
 			name: "immediate",
-			op:   mustCreateImmediate(t, linux.NFT_REG_1 /*dreg*/, []byte{1, 2, 3, 4} /*data*/, stack.NFVerdict{}),
+			op:   mustCreateImmediate(t, linux.NFT_REG_1 /*dreg*/, []byte{1, 2, 3, 4} /*data*/, Verdict{}),
 			validate: func(dump []byte) error {
 				attrs, ok := NfParse(dump)
 				if !ok {
@@ -4987,7 +5120,7 @@ func TestGetSet(t *testing.T) {
 type wantSetElem struct {
 	key        []byte
 	userData   []byte
-	verdict    *stack.NFVerdict
+	verdict    *Verdict
 	isCatchAll bool
 }
 
@@ -5054,7 +5187,7 @@ func parseDumpedElements(t *testing.T, ms *nlmsg.MessageSet) []wantSetElem {
 					verdictMap, _ := NfParse(nlmsg.AttrsView(verdictData))
 					verdictCode, ok := AttrNetToHost[uint32](linux.NFTA_VERDICT_CODE, verdictMap)
 					if ok {
-						item.verdict = &stack.NFVerdict{Code: verdictCode}
+						item.verdict = &Verdict{Code: verdictCode}
 					}
 				}
 			}
@@ -5070,11 +5203,11 @@ func TestGetSetElements(t *testing.T) {
 
 	key1 := []byte{192, 168, 1, 1}
 	keyData1, _ := dumpDataAttr(key1)
-	verdict1, _ := dumpVerdictDataAttr(stack.NFVerdict{Code: VC(linux.NF_ACCEPT)})
+	verdict1, _ := dumpVerdictDataAttr(Verdict{Code: VC(linux.NF_ACCEPT)})
 
 	key2 := []byte{10, 0, 0, 1}
 	keyData2, _ := dumpDataAttr(key2)
-	verdict2, _ := dumpVerdictDataAttr(stack.NFVerdict{Code: VC(linux.NF_DROP)})
+	verdict2, _ := dumpVerdictDataAttr(Verdict{Code: VC(linux.NF_DROP)})
 	userData2 := []byte("my-element-userdata")
 
 	// Standard element 1
@@ -5095,7 +5228,7 @@ func TestGetSetElements(t *testing.T) {
 
 	tests := []struct {
 		name             string
-		elemAttrs        map[uint16]nlmsg.BytesView // elements to create via NewSetElements
+		elemAttrs        nlmsg.AttrsView            // elements to create via NewSetElements
 		getAttrs         map[uint16]nlmsg.BytesView // elements to get via GetSetElements
 		getFlags         uint16
 		expectNewElemErr *syserr.Error
@@ -5114,16 +5247,17 @@ func TestGetSetElements(t *testing.T) {
 		},
 		{
 			name: "GetAllElements",
-			elemAttrs: func() map[uint16]nlmsg.BytesView {
+			elemAttrs: func() nlmsg.AttrsView {
 				var list nlmsg.NestedAttr
 				list.PutAttr(linux.NFTA_LIST_ELEM, primitive.AsByteSlice(qElem1))
 				list.PutAttr(linux.NFTA_LIST_ELEM, primitive.AsByteSlice(qElem2))
 				list.PutAttr(linux.NFTA_LIST_ELEM, primitive.AsByteSlice(qElem3))
-				return map[uint16]nlmsg.BytesView{
-					linux.NFTA_SET_ELEM_LIST_TABLE:    nlmsg.BytesView(tabName),
-					linux.NFTA_SET_ELEM_LIST_SET:      nlmsg.BytesView(setName),
-					linux.NFTA_SET_ELEM_LIST_ELEMENTS: nlmsg.BytesView(list),
-				}
+
+				var attrs nlmsg.NestedAttr
+				attrs.PutAttrString(linux.NFTA_SET_ELEM_LIST_TABLE, tabName)
+				attrs.PutAttrString(linux.NFTA_SET_ELEM_LIST_SET, setName)
+				attrs.PutAttr(linux.NFTA_SET_ELEM_LIST_ELEMENTS, primitive.AsByteSlice(list))
+				return nlmsg.AttrsView(attrs)
 			}(),
 			getAttrs: map[uint16]nlmsg.BytesView{
 				linux.NFTA_SET_ELEM_LIST_TABLE: nlmsg.BytesView(tabName),
@@ -5133,29 +5267,30 @@ func TestGetSetElements(t *testing.T) {
 			wanted: []wantSetElem{
 				{
 					key:     key1,
-					verdict: &stack.NFVerdict{Code: VC(linux.NF_ACCEPT)},
+					verdict: &Verdict{Code: VC(linux.NF_ACCEPT)},
 				},
 				{
 					key:      key2,
 					userData: userData2,
-					verdict:  &stack.NFVerdict{Code: VC(linux.NF_DROP)},
+					verdict:  &Verdict{Code: VC(linux.NF_DROP)},
 				},
 				{
 					isCatchAll: true,
-					verdict:    &stack.NFVerdict{Code: VC(linux.NF_ACCEPT)},
+					verdict:    &Verdict{Code: VC(linux.NF_ACCEPT)},
 				},
 			},
 		},
 		{
 			name: "GetElement",
-			elemAttrs: func() map[uint16]nlmsg.BytesView {
+			elemAttrs: func() nlmsg.AttrsView {
 				var list nlmsg.NestedAttr
 				list.PutAttr(linux.NFTA_LIST_ELEM, primitive.AsByteSlice(qElem2))
-				return map[uint16]nlmsg.BytesView{
-					linux.NFTA_SET_ELEM_LIST_TABLE:    nlmsg.BytesView(tabName),
-					linux.NFTA_SET_ELEM_LIST_SET:      nlmsg.BytesView(setName),
-					linux.NFTA_SET_ELEM_LIST_ELEMENTS: nlmsg.BytesView(list),
-				}
+
+				var attrs nlmsg.NestedAttr
+				attrs.PutAttrString(linux.NFTA_SET_ELEM_LIST_TABLE, tabName)
+				attrs.PutAttrString(linux.NFTA_SET_ELEM_LIST_SET, setName)
+				attrs.PutAttr(linux.NFTA_SET_ELEM_LIST_ELEMENTS, primitive.AsByteSlice(list))
+				return nlmsg.AttrsView(attrs)
 			}(),
 			getAttrs: func() map[uint16]nlmsg.BytesView {
 				var queryElemAttr nlmsg.NestedAttr
@@ -5174,7 +5309,7 @@ func TestGetSetElements(t *testing.T) {
 				{
 					key:      key2,
 					userData: userData2,
-					verdict:  &stack.NFVerdict{Code: VC(linux.NF_DROP)},
+					verdict:  &Verdict{Code: VC(linux.NF_DROP)},
 				},
 			},
 		},
@@ -5273,6 +5408,1281 @@ func TestGetSetElements(t *testing.T) {
 			parsed := parseDumpedElements(t, ms)
 			if diff := cmp.Diff(tc.wanted, parsed, cmp.AllowUnexported(wantSetElem{})); diff != "" {
 				t.Errorf("GetSetElements returned unexpected elements diff (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestSetMapRemoveElement(t *testing.T) {
+	key1 := []byte{192, 168, 1, 1}
+	key2 := []byte{10, 0, 0, 1}
+	key3 := []byte{172, 16, 0, 1}
+	keyNone := []byte{1, 2, 3, 4}
+
+	testCases := []struct {
+		name           string
+		initialElems   [][]byte
+		keyToRemove    []byte
+		wantErr        *syserr.Error
+		wantElems      [][]byte
+		wantBackendMap map[string]int
+	}{
+		{
+			name:         "delete first element",
+			initialElems: [][]byte{key1, key2, key3},
+			keyToRemove:  key1,
+			wantElems:    [][]byte{key3, key2},
+			wantBackendMap: map[string]int{
+				string(key3): 0,
+				string(key2): 1,
+			},
+		},
+		{
+			name:         "delete middle element",
+			initialElems: [][]byte{key1, key2, key3},
+			keyToRemove:  key2,
+			wantElems:    [][]byte{key1, key3},
+			wantBackendMap: map[string]int{
+				string(key1): 0,
+				string(key3): 1,
+			},
+		},
+		{
+			name:         "delete last element",
+			initialElems: [][]byte{key1, key2, key3},
+			keyToRemove:  key3,
+			wantElems:    [][]byte{key1, key2},
+			wantBackendMap: map[string]int{
+				string(key1): 0,
+				string(key2): 1,
+			},
+		},
+		{
+			name:         "delete non-existent element",
+			initialElems: [][]byte{key1, key2, key3},
+			keyToRemove:  keyNone,
+			wantErr:      syserr.ErrNoFileOrDir,
+			wantElems:    [][]byte{key1, key2, key3},
+			wantBackendMap: map[string]int{
+				string(key1): 0,
+				string(key2): 1,
+				string(key3): 2,
+			},
+		},
+		{
+			name:           "delete from single element set",
+			initialElems:   [][]byte{key1},
+			keyToRemove:    key1,
+			wantBackendMap: map[string]int{},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			set := &nftSet{
+				name:   "test_set",
+				keyLen: 4,
+				backend: &setMapBackend{
+					m: make(map[string]int),
+				},
+			}
+
+			for i, k := range tc.initialElems {
+				set.elements = append(set.elements, nftSetElem{startKey: k})
+				set.backend.(*setMapBackend).m[string(k)] = i
+			}
+
+			err := set.removeElement(tc.keyToRemove, nil)
+			if tc.wantErr != nil {
+				if err == nil || err.GetError() != tc.wantErr {
+					t.Errorf("Expected error %v, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("removeElement failed: %v", err)
+			}
+
+			var gotElems [][]byte
+			for _, e := range set.elements {
+				gotElems = append(gotElems, e.startKey)
+			}
+			if diff := cmp.Diff(tc.wantElems, gotElems); diff != "" {
+				t.Errorf("Elements mismatch (-want +got):\n%s", diff)
+			}
+
+			backend := set.backend.(*setMapBackend)
+			if diff := cmp.Diff(tc.wantBackendMap, backend.m); diff != "" {
+				t.Errorf("Backend mapping mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestPruneUnused(t *testing.T) {
+	nft := newNFTablesStd()
+	tab, err := nft.AddTable(arbitraryFamily, "test_table", false)
+	if err != nil {
+		t.Fatalf("unexpected error for AddTable: %v", err)
+	}
+
+	bc, err := nft.AddChainToTable(tab, "base_chain", arbitraryInfoPolicyAccept, "base", false, 0, nil, linux.NF_ACCEPT)
+	if err != nil {
+		t.Fatalf("unexpected error for AddChain: %v", err)
+	}
+
+	// Create an anonymous binding chain.
+	bindingChain, err := nft.AddChainToTable(tab, "anon_chain", nil, "anon", false, linux.NFT_CHAIN_BINDING, nil, 0)
+	if err != nil {
+		t.Fatalf("unexpected error for AddChain binding: %v", err)
+	}
+
+	// Add rule jumping to bindingChain.
+	rule := &Rule{}
+	jumpOp := mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NFT_JUMP), Chain: bindingChain})
+	if err := rule.addOperation(jumpOp); err != nil {
+		t.Fatalf("unexpected error for addOperation: %v", err)
+	}
+	bindingChain.IncrementChainUse()
+
+	if err := bc.RegisterRule(rule, -1); err != nil {
+		t.Fatalf("unexpected error for RegisterRule: %v", err)
+	}
+
+	if tab.ChainCount() != 2 {
+		t.Fatalf("expected 2 chains in table, got %d", tab.ChainCount())
+	}
+
+	// Delete rule jumping to bindingChain.
+	if err := bc.DeleteRule(rule); err != nil {
+		t.Fatalf("unexpected error for DeleteRule: %v", err)
+	}
+
+	// Sweep unbound binding chains at top level.
+	nft.PruneUnused()
+
+	// Verify that bindingChain was swept from tab.
+	if tab.ChainCount() != 1 {
+		t.Fatalf("expected 1 chain after sweep, got %d", tab.ChainCount())
+	}
+	if _, err := tab.GetChain("anon_chain"); err == nil {
+		t.Fatalf("expected anon_chain to be swept and removed from table")
+	}
+}
+
+func TestDestroyTable(t *testing.T) {
+	nf := newNFTablesStd()
+	tab, err := nf.AddTable(arbitraryFamily, "test_table", false)
+	if err != nil {
+		t.Fatalf("unexpected error for AddTable: %v", err)
+	}
+
+	bc, err := nf.AddChainToTable(tab, "base", arbitraryInfoPolicyAccept, "base", false, 0, nil, linux.NF_ACCEPT)
+	if err != nil {
+		t.Fatalf("unexpected error for AddChain: %v", err)
+	}
+
+	// Add a target chain and rule jumping to it.
+	targetChain, err := nf.AddChainToTable(tab, "target", nil, "target", false, 0, nil, 0)
+	if err != nil {
+		t.Fatalf("unexpected error for AddChain target: %v", err)
+	}
+	rule := &Rule{}
+	op := mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NFT_JUMP), Chain: targetChain})
+	if err := rule.addOperation(op); err != nil {
+		t.Fatalf("unexpected error for addOperation: %v", err)
+	}
+
+	// Add a set with an element jumping to targetChain, and bind a lookupOp to it.
+	set := &nftSet{
+		name:   "test_set",
+		keyLen: 4,
+		backend: &setMapBackend{
+			m: make(map[string]int),
+		},
+	}
+	if err := nf.addSetToTable(tab, set); err != nil {
+		t.Fatalf("unexpected error for addSetToTable: %v", err)
+	}
+	setElem := nftSetElem{
+		startKey: []byte{1, 2, 3, 4},
+		data: dataOrVerdict{
+			isVerdict: true,
+			verdict:   Verdict{Code: VC(linux.NFT_JUMP), Chain: targetChain},
+		},
+	}
+	set.elements = append(set.elements, setElem)
+	targetChain.IncrementChainUse()
+
+	lookup := &lookupOp{
+		set:     set,
+		sregIdx: 0,
+	}
+	set.bindings = append(set.bindings, lookup)
+	if err := rule.addOperation(lookup); err != nil {
+		t.Fatalf("unexpected error for addOperation lookup: %v", err)
+	}
+
+	targetChain.IncrementChainUse()
+	if err := bc.RegisterRule(rule, -1); err != nil {
+		t.Fatalf("unexpected error for RegisterRule: %v", err)
+	}
+
+	afFilter := tab.afFilter
+
+	tab.destroy()
+
+	// 1. Verify the table was cleanly reset back to an empty shell.
+	if diff := cmp.Diff(&Table{}, tab, cmp.AllowUnexported(Table{}, atomicbitops.Uint64{})); diff != "" {
+		t.Errorf("Table differs from expected after destroy (-want +got):\n%s", diff)
+	}
+
+	if len(afFilter.hfStacks) != 0 {
+		t.Errorf("expected afFilter.hfStacks to be empty after destroy")
+	}
+
+	// 2. Verify the base chain was destroyed.
+	if diff := cmp.Diff(&Chain{}, bc, cmp.AllowUnexported(Chain{})); diff != "" {
+		t.Errorf("Chain differs from expected after destroy (-want +got):\n%s", diff)
+	}
+
+	// 3. Verify the target chain was destroyed and its chainUse decremented to 0.
+	if diff := cmp.Diff(&Chain{}, targetChain, cmp.AllowUnexported(Chain{})); diff != "" {
+		t.Errorf("Target chain differs from expected after destroy (-want +got):\n%s", diff)
+	}
+
+	// 4. Verify the rule was destroyed.
+	if diff := cmp.Diff(&Rule{}, rule, cmp.AllowUnexported(Rule{})); diff != "" {
+		t.Errorf("Rule differs from expected after destroy (-want +got):\n%s", diff)
+	}
+
+	// 5. Verify the set was destroyed and its element-level chainUse decremented to 0.
+	if diff := cmp.Diff(&nftSet{dead: 1}, set, cmp.AllowUnexported(nftSet{}, setMapBackend{})); diff != "" {
+		t.Errorf("Set differs from expected after destroy (-want +got):\n%s", diff)
+	}
+}
+
+// runWriter keeps updating the NFTables ruleset.
+func runWriter(t *testing.T, stk *stack.Stack, writerID, iterations int, wg *sync.WaitGroup) {
+	defer wg.Done()
+	for j := 0; j < iterations; j++ {
+		func() {
+			stk.LockNFTablesUpdate()
+			defer stk.UnlockNFTablesUpdate()
+
+			current := stk.NFTables().(*NFTables)
+			copyNFT := current.DeepCopy()
+
+			copyTab, err := copyNFT.GetTable(stack.IP, "test_table", 0)
+			if err != nil {
+				t.Errorf("writer %d failed to get table: %v", writerID, err)
+				return
+			}
+			copyChain, err := copyTab.GetChain("test_chain")
+			if err != nil {
+				t.Errorf("writer %d failed to get chain: %v", writerID, err)
+				return
+			}
+
+			newRule := &Rule{}
+			newOp := mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_ACCEPT)})
+			if err := newRule.addOperation(newOp); err != nil {
+				t.Errorf("writer %d addOperation failed: %v", writerID, err)
+				return
+			}
+			if err := copyChain.RegisterRule(newRule, -1); err != nil {
+				t.Errorf("writer %d RegisterRule failed: %v", writerID, err)
+				return
+			}
+			stk.SetNFTables(copyNFT)
+		}()
+	}
+}
+
+// runReader repeatedly performs packet evaluations.
+func runReader(t *testing.T, stk *stack.Stack, readIterations int, wg *sync.WaitGroup) {
+	defer wg.Done()
+	pkt := makeArbitraryIPv4Packet()
+	for j := 0; j < readIterations; j++ {
+		activeNFT := stk.NFTables()
+		if activeNFT == nil {
+			t.Errorf("expected non-nil NFTables from stack")
+			return
+		}
+		for jj := 0; jj < 1000; jj++ {
+			// Evaluate NFTables ruleset.
+			if !activeNFT.CheckInput(pkt, nil, stack.IP) {
+				t.Errorf("expected CheckInput to return true (accept)")
+				return
+			}
+		}
+	}
+}
+
+// TestNFTablesConcurrentUpdateAndEvaluate tests the concurrent update and
+// packet processing path.
+func TestNFTablesConcurrentUpdateAndEvaluate(t *testing.T) {
+	// Create a new stack and NFTables.
+	stk := stack.New(stack.Options{})
+	fakeClock := faketime.NewManualClock()
+	fixedRNG := rand.RNGFrom(&fixedReader{})
+	nf := NewNFTables(stk, fakeClock, fixedRNG)
+	tab, err := nf.AddTable(stack.IP, "test_table", false)
+	if err != nil {
+		t.Fatalf("unexpected error for AddTable: %v", err)
+	}
+	bc, err := nf.AddChainToTable(tab, "test_chain", arbitraryInfoPolicyAccept, "test", false, 0, nil, linux.NF_ACCEPT)
+	if err != nil {
+		t.Fatalf("unexpected error for AddChain: %v", err)
+	}
+
+	// Add an initial immediate rule to the chain.
+	rule := &Rule{}
+	op := mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_ACCEPT)})
+	if err := rule.addOperation(op); err != nil {
+		t.Fatalf("unexpected error for addOperation: %v", err)
+	}
+	if err := bc.RegisterRule(rule, -1); err != nil {
+		t.Fatalf("unexpected error for RegisterRule: %v", err)
+	}
+
+	stk.SetNFTables(nf)
+
+	const numWriters = 2
+	const numReaders = 4
+	const iterations = 50
+	const readIterations = iterations * 4
+
+	var wg sync.WaitGroup
+
+	// Writers: serialize updates per-stack using LockNFTablesUpdate().
+	for i := 0; i < numWriters; i++ {
+		wg.Add(1)
+		go runWriter(t, stk, i, iterations, &wg)
+	}
+
+	// Readers: concurrently perform packet evaluations.
+	for i := 0; i < numReaders; i++ {
+		wg.Add(1)
+		go runReader(t, stk, readIterations, &wg)
+	}
+
+	wg.Wait()
+
+	// Verify that all serialized updates were persisted in the active NFTables object.
+	finalNFT := stk.NFTables().(*NFTables)
+	finalTab, err := finalNFT.GetTable(stack.IP, "test_table", 0)
+	if err != nil {
+		t.Fatalf("failed to get table from final NFTables: %v", err)
+	}
+	finalChain, err := finalTab.GetChain("test_chain")
+	if err != nil {
+		t.Fatalf("failed to get chain from final NFTables: %v", err)
+	}
+	// Initial rule (1) + numWriters * iterations rules added.
+	expectedRules := 1 + numWriters*iterations
+	if len(finalChain.GetRules()) != expectedRules {
+		t.Fatalf("expected %d rules in final chain, got %d", expectedRules, len(finalChain.GetRules()))
+	}
+}
+
+// Tests compat operation deepCopy functionality.
+func TestCompatOperationDeepCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		op   operation
+		opts cmp.Option
+	}{
+		{
+			name: "conntrack match",
+			op: &compatCTMatch{
+				revision: 1,
+				info: ctMatchInfo{
+					checkState: true,
+					stateMask:  linux.XT_CONNTRACK_STATE_ESTABLISHED,
+				},
+				infoData: []byte{1, 2, 3, 4},
+			},
+			opts: cmp.AllowUnexported(compatCTMatch{}, ctMatchInfo{}),
+		},
+		{
+			name: "addrtype match",
+			op: &compatAddrtypeMatch{
+				revision: 1,
+				infoData: []byte{1, 2, 3, 4},
+				info: addrTypeMatchInfo{
+					checkSrc:       true,
+					checkDst:       true,
+					invertSrcMatch: true,
+					invertDstMatch: true,
+					limitIfaceIn:   true,
+					limitIfaceOut:  true,
+					sourceMask:     linux.XT_ADDRTYPE_LOCAL,
+					destMask:       linux.XT_ADDRTYPE_BROADCAST,
+				},
+			},
+			opts: cmp.AllowUnexported(compatAddrtypeMatch{}, addrTypeMatchInfo{}),
+		},
+		{
+			name: "masquerade target",
+			op: &compatMASQTarget{
+				revision: 0,
+				info: masqTargetInfo{
+					netProto:     header.IPv4ProtocolNumber,
+					hasPortRange: true,
+					portsOrIdents: stack.PortOrIdentRange{
+						Start: 1024,
+						Size:  100,
+					},
+				},
+				infoData: []byte{1, 2, 3},
+			},
+			opts: cmp.AllowUnexported(compatMASQTarget{}, masqTargetInfo{}),
+		},
+		{
+			name: "nat target",
+			op: &compatNATTarget{
+				name:     TargetSNAT,
+				revision: 1,
+				info: natTargetInfo{
+					netProto:      header.IPv4ProtocolNumber,
+					natType:       stack.SNAT,
+					address:       netip.AddrFrom4([4]byte{192, 168, 1, 1}),
+					changeAddress: true,
+					changePort:    true,
+					portsOrIdents: stack.PortOrIdentRange{
+						Start: 1024,
+						Size:  100,
+					},
+				},
+				infoData: []byte{1, 2, 3},
+			},
+			opts: cmp.Options{cmp.AllowUnexported(compatNATTarget{}), cmpopts.EquateComparable(natTargetInfo{})},
+		},
+		{
+			name: "noop match",
+			op: &compatNoopMatch{
+				name:     "tcp",
+				revision: 0,
+				infoData: []byte{1, 2, 3, 4},
+			},
+			opts: cmp.AllowUnexported(compatNoopMatch{}),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			copied := tc.op.deepCopy()
+			if diff := cmp.Diff(tc.op, copied, tc.opts); diff != "" {
+				t.Fatalf("unexpected diff after copy (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// Tests compat operation checkCompatibility functionality.
+func TestCompatOpCompatibility(t *testing.T) {
+	addrtypeIn := &compatAddrtypeMatch{info: addrTypeMatchInfo{limitIfaceIn: true}}
+	addrtypeOut := &compatAddrtypeMatch{info: addrTypeMatchInfo{limitIfaceOut: true}}
+	masq := &compatMASQTarget{}
+	snat := &compatNATTarget{info: natTargetInfo{natType: stack.SNAT}}
+	dnat := &compatNATTarget{info: natTargetInfo{natType: stack.DNAT}}
+	noop := &compatNoopMatch{name: "tcp"}
+	const nonBaseChainType = BaseChainType(-1)
+
+	makeCtx := func(bcType BaseChainType, hook stack.NFHook) *opCompatCtx {
+		if bcType == nonBaseChainType {
+			return &opCompatCtx{chain: &Chain{}}
+		}
+		return &opCompatCtx{
+			chain: &Chain{
+				baseChainInfo: &BaseChainInfo{
+					BcType: bcType,
+					Hook:   hook,
+				},
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		op      operation
+		cCtx    *opCompatCtx
+		wantErr bool
+	}{
+		// Addrtype limitIfaceIn
+		{
+			name: "addrtype limitIfaceIn valid on PREROUTING",
+			op:   addrtypeIn,
+			cCtx: makeCtx(BaseChainTypeFilter, stack.NFPrerouting),
+		},
+		{
+			name:    "addrtype limitIfaceIn invalid on POSTROUTING",
+			op:      addrtypeIn,
+			cCtx:    makeCtx(BaseChainTypeFilter, stack.NFPostrouting),
+			wantErr: true,
+		},
+
+		// Addrtype limitIfaceOut
+		{
+			name: "addrtype limitIfaceOut valid on POSTROUTING",
+			op:   addrtypeOut,
+			cCtx: makeCtx(BaseChainTypeFilter, stack.NFPostrouting),
+		},
+		{
+			name:    "addrtype limitIfaceOut invalid on PREROUTING",
+			op:      addrtypeOut,
+			cCtx:    makeCtx(BaseChainTypeFilter, stack.NFPrerouting),
+			wantErr: true,
+		},
+
+		// MASQUERADE
+		{
+			name: "MASQUERADE valid on POSTROUTING NAT",
+			op:   masq,
+			cCtx: makeCtx(BaseChainTypeNat, stack.NFPostrouting),
+		},
+		{
+			name:    "MASQUERADE invalid on PREROUTING NAT",
+			op:      masq,
+			cCtx:    makeCtx(BaseChainTypeNat, stack.NFPrerouting),
+			wantErr: true,
+		},
+		{
+			name:    "MASQUERADE invalid on Filter chain",
+			op:      masq,
+			cCtx:    makeCtx(BaseChainTypeFilter, stack.NFPostrouting),
+			wantErr: true,
+		},
+
+		// SNAT
+		{
+			name: "SNAT valid on POSTROUTING NAT",
+			op:   snat,
+			cCtx: makeCtx(BaseChainTypeNat, stack.NFPostrouting),
+		},
+		{
+			name:    "SNAT invalid on PREROUTING NAT",
+			op:      snat,
+			cCtx:    makeCtx(BaseChainTypeNat, stack.NFPrerouting),
+			wantErr: true,
+		},
+		{
+			name:    "SNAT invalid on Filter chain",
+			op:      snat,
+			cCtx:    makeCtx(BaseChainTypeFilter, stack.NFPostrouting),
+			wantErr: true,
+		},
+
+		// DNAT
+		{
+			name: "DNAT valid on PREROUTING NAT",
+			op:   dnat,
+			cCtx: makeCtx(BaseChainTypeNat, stack.NFPrerouting),
+		},
+		{
+			name:    "DNAT invalid on POSTROUTING NAT",
+			op:      dnat,
+			cCtx:    makeCtx(BaseChainTypeNat, stack.NFPostrouting),
+			wantErr: true,
+		},
+		{
+			name:    "DNAT invalid on Filter chain",
+			op:      dnat,
+			cCtx:    makeCtx(BaseChainTypeFilter, stack.NFPrerouting),
+			wantErr: true,
+		},
+		{
+			name:    "noop match",
+			op:      noop,
+			cCtx:    makeCtx(nonBaseChainType, 0),
+			wantErr: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.op.checkCompatibility(tc.cCtx)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("checkCompatibility() err = %v, wantErr = %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func makeUDPv4Packet(srcAddr, dstAddr netip.Addr, srcPort, dstPort uint16) *stack.PacketBuffer {
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		ReserveHeaderBytes: header.IPv4MinimumSize + header.UDPMinimumSize,
+	})
+	pkt.NetworkProtocolNumber = header.IPv4ProtocolNumber
+	pkt.TransportProtocolNumber = header.UDPProtocolNumber
+
+	udpHdr := header.UDP(pkt.TransportHeader().Push(header.UDPMinimumSize))
+	udpHdr.Encode(&header.UDPFields{
+		SrcPort: srcPort,
+		DstPort: dstPort,
+		Length:  header.UDPMinimumSize,
+	})
+
+	ipHdr := header.IPv4(pkt.NetworkHeader().Push(header.IPv4MinimumSize))
+	ipHdr.Encode(&header.IPv4Fields{
+		TotalLength: header.IPv4MinimumSize + header.UDPMinimumSize,
+		Protocol:    uint8(header.UDPProtocolNumber),
+		SrcAddr:     srcAddr,
+		DstAddr:     dstAddr,
+		TTL:         64,
+	})
+	ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
+	return pkt
+}
+
+// TestCompatCTMatchEvaluation tests evaluation of compatCTMatch with tracked and untracked packets.
+func TestCompatCTMatchEvaluation(t *testing.T) {
+	srcAddr := netip.AddrFrom4([4]byte{10, 0, 0, 1})
+	dstAddr := netip.AddrFrom4([4]byte{10, 0, 0, 2})
+	const srcPort = 1234
+	const dstPort = 5678
+
+	for _, tc := range []struct {
+		name        string
+		matchInfo   ctMatchInfo
+		isReply     bool
+		untracked   bool
+		wantVerdict uint32
+	}{
+		// Untracked packet tests
+		{
+			name: "untracked match INVALID state",
+			matchInfo: ctMatchInfo{
+				checkState: true,
+				stateMask:  linux.XT_CONNTRACK_STATE_INVALID,
+			},
+			untracked:   true,
+			wantVerdict: VC(linux.NFT_CONTINUE),
+		},
+		{
+			name: "untracked match INVALID state inverted fails",
+			matchInfo: ctMatchInfo{
+				checkState:       true,
+				invertStateMatch: true,
+				stateMask:        linux.XT_CONNTRACK_STATE_INVALID,
+			},
+			untracked:   true,
+			wantVerdict: VC(linux.NFT_BREAK),
+		},
+		{
+			name: "untracked fail ESTABLISHED state",
+			matchInfo: ctMatchInfo{
+				checkState: true,
+				stateMask:  linux.XT_CONNTRACK_STATE_ESTABLISHED,
+			},
+			untracked:   true,
+			wantVerdict: VC(linux.NFT_BREAK),
+		},
+		{
+			name: "untracked match inverted ESTABLISHED state",
+			matchInfo: ctMatchInfo{
+				checkState:       true,
+				invertStateMatch: true,
+				stateMask:        linux.XT_CONNTRACK_STATE_ESTABLISHED,
+			},
+			untracked:   true,
+			wantVerdict: VC(linux.NFT_CONTINUE),
+		},
+		{
+			name: "untracked match INVALID state even with checkDirection set",
+			matchInfo: ctMatchInfo{
+				checkState:     true,
+				stateMask:      linux.XT_CONNTRACK_STATE_INVALID,
+				checkDirection: true,
+			},
+			untracked:   true,
+			wantVerdict: VC(linux.NFT_CONTINUE),
+		},
+		{
+			name: "untracked only direction match fails",
+			matchInfo: ctMatchInfo{
+				checkState:     false,
+				checkDirection: true,
+			},
+			untracked:   true,
+			wantVerdict: VC(linux.NFT_BREAK),
+		},
+		{
+			name: "untracked packet fails NEW state",
+			matchInfo: ctMatchInfo{
+				checkState: true,
+				stateMask:  linux.XT_CONNTRACK_STATE_NEW,
+			},
+			untracked:   true,
+			wantVerdict: VC(linux.NFT_BREAK),
+		},
+
+		// Tracked packet tests
+		{
+			name: "original packet matches NEW state",
+			matchInfo: ctMatchInfo{
+				checkState: true,
+				stateMask:  linux.XT_CONNTRACK_STATE_NEW,
+			},
+			isReply:     false,
+			wantVerdict: VC(linux.NFT_CONTINUE),
+		},
+		{
+			name: "original packet fails ESTABLISHED state",
+			matchInfo: ctMatchInfo{
+				checkState: true,
+				stateMask:  linux.XT_CONNTRACK_STATE_ESTABLISHED,
+			},
+			isReply:     false,
+			wantVerdict: VC(linux.NFT_BREAK),
+		},
+		{
+			name: "original packet matches ORIGINAL direction",
+			matchInfo: ctMatchInfo{
+				checkDirection:       true,
+				invertDirectionMatch: false,
+			},
+			isReply:     false,
+			wantVerdict: VC(linux.NFT_CONTINUE),
+		},
+		{
+			name: "original packet fails REPLY direction",
+			matchInfo: ctMatchInfo{
+				checkDirection:       true,
+				invertDirectionMatch: true,
+			},
+			isReply:     false,
+			wantVerdict: VC(linux.NFT_BREAK),
+		},
+		{
+			name: "reply packet matches ESTABLISHED state",
+			matchInfo: ctMatchInfo{
+				checkState: true,
+				stateMask:  linux.XT_CONNTRACK_STATE_ESTABLISHED,
+			},
+			isReply:     true,
+			wantVerdict: VC(linux.NFT_CONTINUE),
+		},
+		{
+			name: "reply packet fails ORIGINAL direction",
+			matchInfo: ctMatchInfo{
+				checkDirection:       true,
+				invertDirectionMatch: false,
+			},
+			isReply:     true,
+			wantVerdict: VC(linux.NFT_BREAK),
+		},
+		{
+			name: "reply packet matches REPLY direction",
+			matchInfo: ctMatchInfo{
+				checkDirection:       true,
+				invertDirectionMatch: true,
+			},
+			isReply:     true,
+			wantVerdict: VC(linux.NFT_CONTINUE),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			op := &compatCTMatch{
+				info: tc.matchInfo,
+			}
+			regs := &registerSet{verdict: Verdict{Code: VC(linux.NFT_CONTINUE)}}
+
+			pkt := makeUDPv4Packet(srcAddr, dstAddr, srcPort, dstPort)
+			defer pkt.DecRef()
+
+			var evalPkt *stack.PacketBuffer
+			if tc.untracked {
+				evalPkt = pkt
+			} else {
+				nf := newNFTablesStd()
+				nf.InitConnTrackOnce()
+				ct := nf.GetConnTrack()
+
+				// Track initial packet (creates NEW conntrack entry in Original direction).
+				ct.GetConnAndUpdatePkt(pkt, false /* skipChecksumValidation */)
+				if !pkt.FinalizeConnTrack() {
+					t.Fatalf("failed to finalize conntrack for packet")
+				}
+
+				evalPkt = pkt
+				if tc.isReply {
+					// Create reply packet with swapped src/dst.
+					replyPkt := makeUDPv4Packet(dstAddr, srcAddr, dstPort, srcPort)
+					defer replyPkt.DecRef()
+					// Track reply packet.
+					ct.GetConnAndUpdatePkt(replyPkt, false)
+					evalPkt = replyPkt
+				}
+			}
+
+			op.evaluate(regs, opEvalCtx{pkt: evalPkt})
+			if regs.verdict.Code != tc.wantVerdict {
+				t.Errorf("evaluate verdict = %d, want %d", regs.verdict.Code, tc.wantVerdict)
+			}
+		})
+	}
+}
+
+// Tests evaluating compat addrtype match operation.
+func TestCompatAddrtypeMatchEvaluation(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		matchInfo   addrTypeMatchInfo
+		srcAddr     netip.Addr
+		dstAddr     netip.Addr
+		hasRoute    bool
+		noNetHeader bool
+		wantVerdict uint32
+	}{
+		{
+			name: "source broadcast match",
+			matchInfo: addrTypeMatchInfo{
+				checkSrc:   true,
+				sourceMask: linux.XT_ADDRTYPE_BROADCAST,
+			},
+			srcAddr:     header.IPv4Broadcast,
+			wantVerdict: VC(linux.NFT_CONTINUE),
+		},
+		{
+			name: "inverted source local match",
+			matchInfo: addrTypeMatchInfo{
+				checkSrc:       true,
+				invertSrcMatch: true,
+				sourceMask:     linux.XT_ADDRTYPE_LOCAL,
+			},
+			srcAddr:     header.IPv4Broadcast,
+			wantVerdict: VC(linux.NFT_CONTINUE),
+		},
+		{
+			name: "destination broadcast match",
+			matchInfo: addrTypeMatchInfo{
+				checkDst: true,
+				destMask: linux.XT_ADDRTYPE_BROADCAST,
+			},
+			dstAddr:     header.IPv4Broadcast,
+			wantVerdict: VC(linux.NFT_CONTINUE),
+		},
+		{
+			name: "source multicast match",
+			matchInfo: addrTypeMatchInfo{
+				checkSrc:   true,
+				sourceMask: linux.XT_ADDRTYPE_MULTICAST,
+			},
+			srcAddr:     netip.AddrFrom4([4]byte{224, 0, 0, 1}),
+			wantVerdict: VC(linux.NFT_CONTINUE),
+		},
+		{
+			name: "destination multicast match",
+			matchInfo: addrTypeMatchInfo{
+				checkDst: true,
+				destMask: linux.XT_ADDRTYPE_MULTICAST,
+			},
+			dstAddr:     netip.AddrFrom4([4]byte{224, 0, 0, 1}),
+			wantVerdict: VC(linux.NFT_CONTINUE),
+		},
+		{
+			name: "source unicast with route",
+			matchInfo: addrTypeMatchInfo{
+				checkSrc:   true,
+				sourceMask: linux.XT_ADDRTYPE_UNICAST,
+			},
+			srcAddr:     netip.AddrFrom4([4]byte{10, 0, 0, 1}),
+			hasRoute:    true,
+			wantVerdict: VC(linux.NFT_CONTINUE),
+		},
+		{
+			name: "source unicast without route fails",
+			matchInfo: addrTypeMatchInfo{
+				checkSrc:   true,
+				sourceMask: linux.XT_ADDRTYPE_UNICAST,
+			},
+			srcAddr:     netip.AddrFrom4([4]byte{10, 0, 0, 1}),
+			hasRoute:    false,
+			wantVerdict: VC(linux.NFT_BREAK),
+		},
+		{
+			name: "destination mismatch",
+			matchInfo: addrTypeMatchInfo{
+				checkSrc:   true,
+				sourceMask: linux.XT_ADDRTYPE_BROADCAST,
+				checkDst:   true,
+				destMask:   linux.XT_ADDRTYPE_LOCAL,
+			},
+			srcAddr:     header.IPv4Broadcast,
+			dstAddr:     netip.AddrFrom4([4]byte{224, 0, 0, 1}),
+			wantVerdict: VC(linux.NFT_BREAK),
+		},
+		{
+			name: "packet without network header breaks",
+			matchInfo: addrTypeMatchInfo{
+				checkSrc:   true,
+				sourceMask: linux.XT_ADDRTYPE_BROADCAST,
+			},
+			noNetHeader: true,
+			wantVerdict: VC(linux.NFT_BREAK),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			op := &compatAddrtypeMatch{
+				info: tc.matchInfo,
+			}
+			regs := &registerSet{verdict: Verdict{Code: VC(linux.NFT_CONTINUE)}}
+			var pkt *stack.PacketBuffer
+			if tc.noNetHeader {
+				pkt = stack.NewPacketBuffer(stack.PacketBufferOptions{})
+			} else {
+				fields := arbitraryIPv4Fields()
+				if tc.srcAddr.IsValid() {
+					fields.SrcAddr = tc.srcAddr
+				}
+				if tc.dstAddr.IsValid() {
+					fields.DstAddr = tc.dstAddr
+				}
+				pkt = makeIPv4Packet(header.IPv4MinimumSize, fields)
+			}
+			defer pkt.DecRef()
+
+			stk := stack.New(stack.Options{})
+			nf := newNFTablesStd()
+			nf.stack = stk
+			var route *stack.Route
+			if tc.hasRoute {
+				route = &stack.Route{}
+			}
+			op.evaluate(regs, opEvalCtx{
+				pkt:      pkt,
+				route:    route,
+				nftState: nf,
+			})
+			if regs.verdict.Code != tc.wantVerdict {
+				t.Errorf("evaluate verdict = %d, want %d", regs.verdict.Code, tc.wantVerdict)
+			}
+		})
+	}
+}
+
+// TestCompatMASQTargetEvaluation tests evaluation of compatMASQTarget,
+// verifying that packets whose network protocol doesn't match are passed through.
+func TestCompatMASQTargetEvaluation(t *testing.T) {
+	t.Run("protocol mismatch skips masquerade", func(t *testing.T) {
+		op := &compatMASQTarget{
+			info: masqTargetInfo{
+				netProto: header.IPv6ProtocolNumber,
+			},
+		}
+		regs := &registerSet{verdict: Verdict{Code: VC(linux.NFT_CONTINUE)}}
+		pkt := makeArbitraryIPv4Packet()
+		defer pkt.DecRef()
+
+		op.evaluate(regs, opEvalCtx{pkt: pkt})
+		if regs.verdict.Code != VC(linux.NFT_CONTINUE) {
+			t.Errorf("expected verdict to remain NFT_CONTINUE on protocol mismatch, got %d", regs.verdict.Code)
+		}
+	})
+}
+
+// TestCompatNATTargetEvaluation tests evaluation of compatNATTarget.
+func TestCompatNATTargetEvaluation(t *testing.T) {
+	t.Run("protocol mismatch skips NAT", func(t *testing.T) {
+		op := &compatNATTarget{
+			info: natTargetInfo{
+				netProto: header.IPv6ProtocolNumber,
+				natType:  stack.SNAT,
+			},
+		}
+		regs := &registerSet{verdict: Verdict{Code: VC(linux.NFT_CONTINUE)}}
+		pkt := makeArbitraryIPv4Packet()
+		defer pkt.DecRef()
+
+		op.evaluate(regs, opEvalCtx{pkt: pkt})
+		if regs.verdict.Code != VC(linux.NFT_CONTINUE) {
+			t.Errorf("expected verdict to remain NFT_CONTINUE on protocol mismatch, got %d", regs.verdict.Code)
+		}
+	})
+}
+
+// Tests that pass-through no-op compat matches (like tcp/udp) return NFT_CONTINUE.
+func TestCompatNoopMatchEvaluation(t *testing.T) {
+	op := &compatNoopMatch{
+		name:     "tcp",
+		revision: 0,
+		infoData: []byte{1, 2, 3, 4},
+	}
+	regs := &registerSet{verdict: Verdict{Code: VC(linux.NF_DROP)}}
+	pkt := makeArbitraryIPv4Packet()
+	defer pkt.DecRef()
+
+	op.evaluate(regs, opEvalCtx{pkt: pkt})
+	if regs.verdict.Code != VC(linux.NFT_CONTINUE) {
+		t.Errorf("evaluate verdict = %d, want %d", regs.verdict.Code, VC(linux.NFT_CONTINUE))
+	}
+}
+
+// Output interface test stack: eth0 (NIC 1) with a default route and br0
+// (NIC 2), which has no route.
+const (
+	oifEth0NIC tcpip.NICID = 1
+	oifBr0NIC  tcpip.NICID = 2
+)
+
+var (
+	oifEth0Addr   = netip.AddrFrom4([4]byte{198, 51, 100, 1})
+	oifBr0Addr    = netip.AddrFrom4([4]byte{192, 0, 2, 1})
+	oifBr0Bcast   = netip.AddrFrom4([4]byte{192, 0, 2, 255})
+	oifGateway    = netip.AddrFrom4([4]byte{198, 51, 100, 254})
+	oifClient     = netip.AddrFrom4([4]byte{10, 0, 0, 2})
+	oifRemote     = netip.AddrFrom4([4]byte{203, 0, 113, 7})
+	oifRemotePort = uint16(53)
+)
+
+func newOutputInterfaceStack(t *testing.T) *stack.Stack {
+	t.Helper()
+	st := stack.New(stack.Options{
+		NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+	})
+	for _, nic := range []struct {
+		id   tcpip.NICID
+		name string
+		addr netip.Addr
+	}{
+		{id: oifEth0NIC, name: "eth0", addr: oifEth0Addr},
+		{id: oifBr0NIC, name: "br0", addr: oifBr0Addr},
+	} {
+		if err := st.CreateNICWithOptions(nic.id, channel.New(0, 1500, ""), stack.NICOptions{Name: nic.name}); err != nil {
+			t.Fatalf("CreateNICWithOptions(%d, _, {Name: %q}): %v", nic.id, nic.name, err)
+		}
+		protoAddr := tcpip.ProtocolAddress{
+			Protocol:          header.IPv4ProtocolNumber,
+			AddressWithPrefix: netip.PrefixFrom(nic.addr, 24),
+		}
+		if err := st.AddProtocolAddress(nic.id, protoAddr, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress(%d, %+v, {}): %v", nic.id, protoAddr, err)
+		}
+	}
+	st.SetRouteTable([]tcpip.Route{{
+		Destination: header.IPv4EmptySubnet,
+		Gateway:     oifGateway,
+		NIC:         oifEth0NIC,
+	}})
+	return st
+}
+
+// newOutputInterfaceNFTables returns an NFTables object for st with one ip
+// family base chain of the given type at the postrouting hook, holding a rule
+// made of ops.
+func newOutputInterfaceNFTables(t *testing.T, st *stack.Stack, bcType BaseChainType, ops ...operation) *NFTables {
+	t.Helper()
+	nf := NewNFTables(st, tcpip.NewStdClock(), rand.RNGFrom(&fixedReader{}))
+	tab, err := nf.AddTable(stack.IP, "test", false)
+	if err != nil {
+		t.Fatalf("AddTable: %v", err)
+	}
+	bcInfo := &BaseChainInfo{BcType: bcType, Hook: stack.NFPostrouting, Priority: NewIntPriority(100)}
+	bc, err := nf.AddChainToTable(tab, "postrouting", bcInfo, "", false, 0, nil, linux.NF_ACCEPT)
+	if err != nil {
+		t.Fatalf("AddChainToTable: %v", err)
+	}
+	rule := &Rule{}
+	for _, op := range ops {
+		rule.addOperation(op)
+	}
+	if err := bc.RegisterRule(rule, -1); err != nil {
+		t.Fatalf("RegisterRule: %v", err)
+	}
+	return nf
+}
+
+// TestMetaOutputInterface tests that meta oif and oifname load the hook's
+// output interface whether or not the packet has a route, like
+// net/netfilter/nft_meta.c:nft_meta_get_eval_ifname.
+func TestMetaOutputInterface(t *testing.T) {
+	ifname := func(name string) []byte {
+		b := make([]byte, linux.IFNAMSIZ)
+		copy(b, name)
+		return b
+	}
+	for _, test := range []struct {
+		name     string
+		key      metaKey
+		dreg     uint8
+		data     []byte
+		outNICID tcpip.NICID
+		// route selects a route through eth0, whatever outNICID is.
+		route bool
+		// Drop means the loaded value equals data.
+		want uint32
+	}{
+		{name: "oifname", key: linux.NFT_META_OIFNAME, dreg: linux.NFT_REG_1, data: ifname("br0"), outNICID: oifBr0NIC, want: VC(linux.NF_DROP)},
+		{name: "oifname follows output interface over route", key: linux.NFT_META_OIFNAME, dreg: linux.NFT_REG_1, data: ifname("br0"), outNICID: oifBr0NIC, route: true, want: VC(linux.NF_DROP)},
+		{name: "oifname other interface", key: linux.NFT_META_OIFNAME, dreg: linux.NFT_REG_1, data: ifname("br0"), outNICID: oifEth0NIC, want: VC(linux.NF_ACCEPT)},
+		{name: "oifname empty without output interface", key: linux.NFT_META_OIFNAME, dreg: linux.NFT_REG_1, data: ifname(""), outNICID: 0, want: VC(linux.NF_DROP)},
+		{name: "oif", key: linux.NFT_META_OIF, dreg: linux.NFT_REG32_00, data: binary.NativeEndian.AppendUint32(nil, uint32(oifBr0NIC)), outNICID: oifBr0NIC, want: VC(linux.NF_DROP)},
+		{name: "oif other interface", key: linux.NFT_META_OIF, dreg: linux.NFT_REG32_00, data: binary.NativeEndian.AppendUint32(nil, uint32(oifBr0NIC)), outNICID: oifEth0NIC, want: VC(linux.NF_ACCEPT)},
+		{name: "oif zero without output interface", key: linux.NFT_META_OIF, dreg: linux.NFT_REG32_00, data: binary.NativeEndian.AppendUint32(nil, 0), outNICID: 0, want: VC(linux.NF_DROP)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			st := newOutputInterfaceStack(t)
+			defer st.Destroy()
+			nf := newOutputInterfaceNFTables(t, st, BaseChainTypeFilter,
+				mustCreateMetaLoad(t, test.key, test.dreg),
+				mustCreateComparison(t, test.dreg, linux.NFT_CMP_EQ, test.data),
+				mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_DROP)}))
+			pkt := makeUDPv4Packet(oifClient, oifRemote, arbitraryPort, oifRemotePort)
+			defer pkt.DecRef()
+
+			var r *stack.Route
+			if test.route {
+				var err tcpip.Error
+				r, err = st.FindRoute(0, netip.Addr{}, oifRemote, header.IPv4ProtocolNumber, false /* multicastLoop */)
+				if err != nil {
+					t.Fatalf("FindRoute(_, _, %s, _, _): %v", oifRemote, err)
+				}
+				defer r.Release()
+			}
+
+			v, err := nf.EvaluateHook(stack.IP, stack.NFPostrouting, pkt, r, test.outNICID)
+			if err != nil {
+				t.Fatalf("EvaluateHook: %v", err)
+			}
+			if v.Code != test.want {
+				t.Errorf("EvaluateHook(..., outNICID=%d) verdict = %s, want %s", test.outNICID, VerdictCodeToString(v.Code), VerdictCodeToString(test.want))
+			}
+		})
+	}
+}
+
+// TestMasqueradeOutputInterface tests that masq and the MASQUERADE compat
+// target take the source address from the hook's output interface, using the
+// route only for the next hop, like
+// net/netfilter/nf_nat_masquerade.c:nf_nat_masquerade_ipv4.
+func TestMasqueradeOutputInterface(t *testing.T) {
+	for _, target := range []struct {
+		name string
+		op   func(t *testing.T) operation
+	}{
+		{name: "masq", op: func(t *testing.T) operation {
+			op, err := newMasqOp(-1, -1, 0)
+			if err != nil {
+				t.Fatalf("newMasqOp: %v", err)
+			}
+			return op
+		}},
+		{name: "MASQUERADE", op: func(t *testing.T) operation {
+			return &compatMASQTarget{info: masqTargetInfo{netProto: header.IPv4ProtocolNumber}}
+		}},
+	} {
+		for _, test := range []struct {
+			name     string
+			route    bool
+			outNICID tcpip.NICID
+			want     uint32
+			wantSrc  netip.Addr
+		}{
+			{name: "no route", outNICID: oifBr0NIC, want: VC(linux.NF_ACCEPT), wantSrc: oifBr0Addr},
+			{name: "no route other interface", outNICID: oifEth0NIC, want: VC(linux.NF_ACCEPT), wantSrc: oifEth0Addr},
+			{name: "route", route: true, want: VC(linux.NF_ACCEPT), wantSrc: oifEth0Addr},
+			{name: "no output interface", outNICID: 0, want: VC(linux.NF_DROP), wantSrc: oifClient},
+		} {
+			t.Run(target.name+"/"+test.name, func(t *testing.T) {
+				st := newOutputInterfaceStack(t)
+				defer st.Destroy()
+				nf := newOutputInterfaceNFTables(t, st, BaseChainTypeNat, target.op(t))
+				nf.InitConnTrackOnce()
+				nf.SetNATState(true)
+
+				pkt := makeUDPv4Packet(oifClient, oifRemote, arbitraryPort, oifRemotePort)
+				defer pkt.DecRef()
+				nf.GetConnTrack().GetConnAndUpdatePkt(pkt, false /* skipChecksumValidation */)
+				if !pkt.IsConnTrackConfigured() {
+					t.Fatal("packet is not tracked")
+				}
+
+				var r *stack.Route
+				outNICID := test.outNICID
+				if test.route {
+					var err tcpip.Error
+					r, err = st.FindRoute(0, netip.Addr{}, oifRemote, header.IPv4ProtocolNumber, false /* multicastLoop */)
+					if err != nil {
+						t.Fatalf("FindRoute(_, _, %s, _, _): %v", oifRemote, err)
+					}
+					defer r.Release()
+					outNICID = r.OutgoingNIC()
+				}
+
+				v, err := nf.EvaluateHook(stack.IP, stack.NFPostrouting, pkt, r, outNICID)
+				if err != nil {
+					t.Fatalf("EvaluateHook: %v", err)
+				}
+				if v.Code != test.want {
+					t.Errorf("EvaluateHook(..., outNICID=%d) verdict = %s, want %s", outNICID, VerdictCodeToString(v.Code), VerdictCodeToString(test.want))
+				}
+				if got := header.IPv4(pkt.NetworkHeader().Slice()).SourceAddress(); got != test.wantSrc {
+					t.Errorf("source address = %s, want %s", got, test.wantSrc)
+				}
+			})
+		}
+	}
+}
+
+// TestFIBOutputInterface tests that fib daddr . oif type classifies the
+// address on the hook's output interface when the packet has no route, like
+// net/ipv4/netfilter/nft_fib_ipv4.c:nft_fib4_eval_type.
+func TestFIBOutputInterface(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		outNICID      tcpip.NICID
+		wantBroadcast bool
+	}{
+		{name: "broadcast on output interface", outNICID: oifBr0NIC, wantBroadcast: true},
+		{name: "not broadcast on output interface", outNICID: oifEth0NIC, wantBroadcast: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			st := newOutputInterfaceStack(t)
+			defer st.Destroy()
+			nf := NewNFTables(st, tcpip.NewStdClock(), rand.RNGFrom(&fixedReader{}))
+			op, err := newFIB(linux.NFT_FIB_RESULT_ADDRTYPE, linux.NFTA_FIB_F_DADDR|linux.NFTA_FIB_F_OIF, linux.NFT_REG32_00)
+			if err != nil {
+				t.Fatalf("newFIB: %v", err)
+			}
+			pkt := makeUDPv4Packet(oifEth0Addr, oifBr0Bcast, arbitraryPort, oifRemotePort)
+			defer pkt.DecRef()
+
+			regs := &registerSet{}
+			op.evaluate(regs, opEvalCtx{pkt: pkt, hook: stack.NFPostrouting, outNICID: test.outNICID, nftState: nf})
+			got := binary.NativeEndian.Uint32(regs.data[op.dregIdx:])
+			if isBroadcast := got == linux.RTN_BROADCAST; isBroadcast != test.wantBroadcast {
+				t.Errorf("fib daddr . oif type with outNICID=%d = %d, want broadcast = %t", test.outNICID, got, test.wantBroadcast)
+			}
+		})
+	}
+}
+
+// TestCompatAddrtypeLimitIfaceOut tests that addrtype --limit-iface-out
+// classifies the address on the hook's output interface when the packet has
+// no route, like net/netfilter/xt_addrtype.c:addrtype_mt_v1.
+func TestCompatAddrtypeLimitIfaceOut(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		outNICID tcpip.NICID
+		want     uint32
+	}{
+		{name: "broadcast on output interface", outNICID: oifBr0NIC, want: VC(linux.NFT_CONTINUE)},
+		{name: "not broadcast on output interface", outNICID: oifEth0NIC, want: VC(linux.NFT_BREAK)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			st := newOutputInterfaceStack(t)
+			defer st.Destroy()
+			nf := NewNFTables(st, tcpip.NewStdClock(), rand.RNGFrom(&fixedReader{}))
+			op := &compatAddrtypeMatch{info: addrTypeMatchInfo{
+				checkDst:      true,
+				destMask:      linux.XT_ADDRTYPE_BROADCAST,
+				limitIfaceOut: true,
+			}}
+			pkt := makeUDPv4Packet(oifClient, oifBr0Bcast, arbitraryPort, oifRemotePort)
+			defer pkt.DecRef()
+
+			regs := &registerSet{verdict: Verdict{Code: VC(linux.NFT_CONTINUE)}}
+			op.evaluate(regs, opEvalCtx{pkt: pkt, hook: stack.NFPostrouting, outNICID: test.outNICID, nftState: nf})
+			if regs.verdict.Code != test.want {
+				t.Errorf("addrtype --dst-type BROADCAST --limit-iface-out with outNICID=%d verdict = %s, want %s", test.outNICID, VerdictCodeToString(regs.verdict.Code), VerdictCodeToString(test.want))
 			}
 		})
 	}

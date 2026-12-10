@@ -16,19 +16,19 @@ doc(
 )
 
 doc(
+    name = "crio",
+    src = "crio.md",
+    category = "User Guide",
+    permalink = "/docs/user_guide/containerd/crio/",
+    subcategory = "Containerd",
+    weight = "20",
+)
+
+doc(
     name = "configuration",
     src = "configuration.md",
     category = "User Guide",
     permalink = "/docs/user_guide/containerd/configuration/",
     subcategory = "Containerd",
     weight = "90",
-)
-
-doc(
-    name = "containerd_11",
-    src = "containerd_11.md",
-    category = "User Guide",
-    include_in_menu = False,
-    permalink = "/docs/user_guide/containerd/containerd_11/",
-    subcategory = "Containerd",
 )

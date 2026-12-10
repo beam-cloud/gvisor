@@ -19,16 +19,19 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/google/subcommands"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/log"
-	"gvisor.dev/gvisor/pkg/sentry/control"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/container"
@@ -52,7 +55,9 @@ type Debug struct {
 	delay        time.Duration
 	duration     time.Duration
 	ps           bool
+	psFormat     string
 	mount        string
+	drainDcache  string
 }
 
 // Name implements subcommands.Command.
@@ -85,8 +90,10 @@ func (d *Debug) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&d.strace, "strace", "", `A comma separated list of syscalls to trace. "all" enables all traces, "off" disables all.`)
 	f.StringVar(&d.logLevel, "log-level", "", "The log level to set: warning (0), info (1), or debug (2).")
 	f.StringVar(&d.logPackets, "log-packets", "", "A boolean value to enable or disable packet logging: true or false.")
-	f.BoolVar(&d.ps, "ps", false, "lists processes")
+	f.BoolVar(&d.ps, "ps", false, "lists the processes inside the container, as reported by the sandbox")
+	f.StringVar(&d.psFormat, "format", "table", "output format for --ps. Select one of: table or json")
 	f.StringVar(&d.mount, "mount", "", "Mount a filesystem (-mount fstype:source:destination).")
+	f.StringVar(&d.drainDcache, "drain-dcache", "", "Drain unused dentries for the filesystem containing this absolute container path.")
 }
 
 // FetchSpec implements util.SubCommand.FetchSpec.
@@ -108,7 +115,7 @@ func (d *Debug) loadContainer(conf *config.Config, f *flag.FlagSet) (*container.
 			f.Usage()
 			return nil, fmt.Errorf("container ID should be provided when -pid is not set")
 		}
-		return d.containerLoader.loadContainer(conf, f, container.LoadOpts{SkipCheck: true})
+		return d.containerLoader.loadContainer(conf, f, container.LoadOpts{SkipCheck: true, ReadOnly: true})
 	}
 	// Fetch the container associated with the PID.
 	if f.NArg() != 0 {
@@ -121,7 +128,7 @@ func (d *Debug) loadContainer(conf *config.Config, f *flag.FlagSet) (*container.
 		return nil, fmt.Errorf("listing containers: %v", err)
 	}
 	for _, id := range ids {
-		candidate, err := container.Load(conf.RootDir, id, container.LoadOpts{Exact: true, SkipCheck: true})
+		candidate, err := container.Load(conf.RootDir, id, container.LoadOpts{Exact: true, SkipCheck: true, ReadOnly: true})
 		if err != nil {
 			log.Warningf("Skipping container %q: %v", id, err)
 			continue
@@ -145,15 +152,21 @@ func (d *Debug) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		return util.Errorf("global -trace flag has no effect on runsc debug. Pass runsc debug -trace instead")
 	}
 
+	if d.psFormat != "table" && d.psFormat != "json" {
+		return util.Errorf("unsupported format: %s", d.psFormat)
+	}
+
 	c, err := d.loadContainer(conf, f)
 	if err != nil {
 		return util.Errorf("loading container: %v", err)
 	}
 
-	if !c.IsSandboxRunning() {
-		return util.Errorf("container sandbox is not running")
+	if err := c.CheckSandboxRunning(); err != nil {
+		return util.Errorf("container %v", err)
 	}
-	util.Infof("Found sandbox %q, PID: %d", c.Sandbox.ID, c.Sandbox.Getpid())
+	if !d.ps {
+		util.Infof("Found sandbox %q, PID: %d", c.Sandbox.ID, c.Sandbox.Getpid())
+	}
 
 	// Perform synchronous actions.
 	if d.signal > 0 {
@@ -172,7 +185,7 @@ func (d *Debug) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		util.Infof("     *** Stack dump ***\n%s", stacks)
 	}
 	if d.strace != "" || len(d.logLevel) != 0 || len(d.logPackets) != 0 {
-		args := control.LoggingArgs{}
+		args := controlapi.LoggingArgs{}
 		switch strings.ToLower(d.strace) {
 		case "":
 			// strace not set, nothing to do here.
@@ -228,14 +241,19 @@ func (d *Debug) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		util.Infof("Logging options changed")
 	}
 	if d.ps {
-		util.Infof("Retrieving process list")
 		pList, err := c.Processes()
 		if err != nil {
 			util.Fatalf("getting processes for container: %v", err)
 		}
-		o, err := control.ProcessListToJSON(pList)
-		if err != nil {
-			util.Fatalf("generating JSON: %v", err)
+		var o string
+		switch d.psFormat {
+		case "table":
+			o = processTable(pList)
+		case "json":
+			o, err = controlapi.ProcessListToJSON(pList)
+			if err != nil {
+				util.Fatalf("generating JSON: %v", err)
+			}
 		}
 		util.Infof("%s", o)
 	}
@@ -249,6 +267,12 @@ func (d *Debug) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		dest := opts[2]
 		if err := c.Sandbox.Mount(c.ID, fstype, src, dest); err != nil {
 			util.Fatalf("%s", err.Error())
+		}
+	}
+
+	if d.drainDcache != "" {
+		if err := c.Sandbox.DrainDentryCache(c.ID, d.drainDcache); err != nil {
+			return util.Errorf("draining dentry cache: %v", err)
 		}
 	}
 
@@ -405,4 +429,32 @@ func (d *Debug) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	}
 
 	return subcommands.ExitSuccess
+}
+
+// maxCellLen is the number of bytes that the process table uses for a cell.
+const maxCellLen = 32
+
+// processTable returns the table of the processes in pList, without the nil
+// entries and without non-printable characters. Modifies `pList` in-place.
+// Keeps the first `maxCellLen` bytes of string cells.
+func processTable(pList []*controlapi.Process) string {
+	pList = slices.DeleteFunc(pList, func(p *controlapi.Process) bool { return p == nil })
+	for _, p := range pList {
+		p.TTY = tableCell(p.TTY)
+		p.STime = tableCell(p.STime)
+		p.Time = tableCell(p.Time)
+		p.Cmd = tableCell(p.Cmd)
+	}
+	return controlapi.ProcessListToTable(pList)
+}
+
+// tableCell returns the first `maxCellLen` bytes of s, with each character
+// that is not printable replaced with '?'. Invalid UTF-8 becomes U+FFFD.
+func tableCell(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsPrint(r) {
+			return r
+		}
+		return '?'
+	}, s[:min(len(s), maxCellLen)])
 }

@@ -36,9 +36,9 @@ $ bazel test //test/packetimpact/tests:fin_wait2_timeout_netstack_test
 
 There are a few ways to write networking tests for gVisor currently:
 
-*   [Go unit tests](https://github.com/google/gvisor/tree/master/pkg/tcpip)
-*   [syscall tests](https://github.com/google/gvisor/tree/master/test/syscalls/linux)
-*   [packetdrill tests](https://github.com/google/gvisor/tree/master/test/packetdrill)
+*   [Go unit tests](https://github.com/gvisor/gvisor/tree/master/pkg/tcpip)
+*   [syscall tests](https://github.com/gvisor/gvisor/tree/master/test/syscalls/linux)
+*   [packetdrill tests](https://github.com/gvisor/gvisor/tree/master/test/packetdrill)
 *   packetimpact tests
 
 The right choice depends on the needs of the test.
@@ -181,7 +181,7 @@ framework. The test bench framework is based on three basic utilities:
 To keep the interface to the DUT consistent and easy-to-use, each POSIX command
 supported by the posix_server is wrapped in functions with signatures similar to
 the ones in the [Go unix package](https://godoc.org/golang.org/x/sys/unix). This
-way all the details of endianess and (un)marshalling of go structs such as
+way all the details of endianness and (un)marshalling of go structs such as
 [unix.Timeval](https://godoc.org/golang.org/x/sys/unix#Timeval) is handled in
 one place. This also makes it straight-forward to convert tests that use `unix.`
 or `syscall.` calls to `dut.` calls.
@@ -273,7 +273,7 @@ type Ether struct {
 ```
 
 Each struct has the same fields as those in the
-[gVisor headers](https://github.com/google/gvisor/tree/master/pkg/tcpip/header)
+[gVisor headers](https://github.com/gvisor/gvisor/tree/master/pkg/tcpip/header)
 but with a pointer for each field that may be `nil`.
 
 ##### Alternatives considered
@@ -658,8 +658,8 @@ than cast is to a `Connection` and call `Send` on that cast result.
 
 ## Putting it all together
 
-Here's what te start of a packetimpact unit test looks like. This test creates a
-TCP connection with the DUT. There are added comments for explanation in this
+Here's what the start of a packetimpact unit test looks like. This test creates
+a TCP connection with the DUT. There are added comments for explanation in this
 document but a real test might not include them in order to stay even more
 concise.
 

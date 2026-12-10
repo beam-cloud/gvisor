@@ -28,15 +28,17 @@ const NV_IOCTL_MAGIC = uint32('F')
 // Note that these are only the IOC_NR part of the ioctl command.
 const (
 	// From kernel-open/common/inc/nv-ioctl-numbers.h:
-	NV_IOCTL_BASE             = 200
-	NV_ESC_CARD_INFO          = NV_IOCTL_BASE + 0
-	NV_ESC_REGISTER_FD        = NV_IOCTL_BASE + 1
-	NV_ESC_ALLOC_OS_EVENT     = NV_IOCTL_BASE + 6
-	NV_ESC_FREE_OS_EVENT      = NV_IOCTL_BASE + 7
-	NV_ESC_CHECK_VERSION_STR  = NV_IOCTL_BASE + 10
-	NV_ESC_ATTACH_GPUS_TO_FD  = NV_IOCTL_BASE + 12
-	NV_ESC_SYS_PARAMS         = NV_IOCTL_BASE + 14
-	NV_ESC_WAIT_OPEN_COMPLETE = NV_IOCTL_BASE + 18
+	NV_IOCTL_BASE              = 200
+	NV_ESC_CARD_INFO           = NV_IOCTL_BASE + 0
+	NV_ESC_REGISTER_FD         = NV_IOCTL_BASE + 1
+	NV_ESC_ALLOC_OS_EVENT      = NV_IOCTL_BASE + 6
+	NV_ESC_FREE_OS_EVENT       = NV_IOCTL_BASE + 7
+	NV_ESC_CHECK_VERSION_STR   = NV_IOCTL_BASE + 10
+	NV_ESC_IOCTL_XFER_CMD      = NV_IOCTL_BASE + 11
+	NV_ESC_ATTACH_GPUS_TO_FD   = NV_IOCTL_BASE + 12
+	NV_ESC_SYS_PARAMS          = NV_IOCTL_BASE + 14
+	NV_ESC_EXPORT_TO_DMABUF_FD = NV_IOCTL_BASE + 17
+	NV_ESC_WAIT_OPEN_COMPLETE  = NV_IOCTL_BASE + 18
 
 	// From kernel-open/common/inc/nv-ioctl-numa.h:
 	NV_ESC_NUMA_INFO = NV_IOCTL_BASE + 15
@@ -52,6 +54,7 @@ const (
 	NV_ESC_RM_VID_HEAP_CONTROL           = 0x4a
 	NV_ESC_RM_MAP_MEMORY                 = 0x4e
 	NV_ESC_RM_UNMAP_MEMORY               = 0x4f
+	NV_ESC_RM_GET_EVENT_DATA             = 0x52
 	NV_ESC_RM_ALLOC_CONTEXT_DMA2         = 0x54
 	NV_ESC_RM_MAP_MEMORY_DMA             = 0x57
 	NV_ESC_RM_UNMAP_MEMORY_DMA           = 0x58
@@ -176,6 +179,16 @@ type RMAPIVersion struct {
 	VersionString [64]byte
 }
 
+// IoctlXfer is nv_ioctl_xfer_t, the parameter type for NV_ESC_IOCTL_XFER_CMD.
+//
+// +marshal
+type IoctlXfer struct {
+	_    structs.HostLayout
+	Cmd  uint32
+	Size uint32
+	Ptr  P64
+}
+
 // IoctlSysParams is the parameter type for NV_ESC_SYS_PARAMS.
 //
 // +marshal
@@ -202,6 +215,114 @@ func (p *IoctlWaitOpenComplete) GetStatus() uint32 {
 func (p *IoctlWaitOpenComplete) SetStatus(status uint32) {
 	p.AdapterStatus = status
 }
+
+// NV_DMABUF_EXPORT_MAX_HANDLES is the fixed size of the handle/offset/size
+// arrays in nv_ioctl_export_to_dma_buf_fd_t.
+// From kernel-open/common/inc/nv-ioctl.h.
+const NV_DMABUF_EXPORT_MAX_HANDLES = 128
+
+// IoctlExportToDMABufFD is nv_ioctl_export_to_dma_buf_fd_t, the parameter type
+// for NV_ESC_EXPORT_TO_DMABUF_FD (kernel-open/common/inc/nv-ioctl.h).
+//
+// +marshal
+type IoctlExportToDMABufFD struct {
+	_            structs.HostLayout
+	FD           int32
+	HClient      Handle
+	TotalObjects uint32
+	NumObjects   uint32
+	Index        uint32
+	Pad0         uint32
+	TotalSize    uint64
+	Handles      [NV_DMABUF_EXPORT_MAX_HANDLES]Handle
+	Offsets      [NV_DMABUF_EXPORT_MAX_HANDLES]uint64
+	Sizes        [NV_DMABUF_EXPORT_MAX_HANDLES]uint64
+	Status       uint32
+	Pad1         uint32
+}
+
+// GetFrontendFD implements HasFrontendFD.GetFrontendFD.
+func (p *IoctlExportToDMABufFD) GetFrontendFD() int32 { return p.FD }
+
+// SetFrontendFD implements HasFrontendFD.SetFrontendFD.
+func (p *IoctlExportToDMABufFD) SetFrontendFD(fd int32) { p.FD = fd }
+
+// GetStatus implements HasStatus.GetStatus.
+func (p *IoctlExportToDMABufFD) GetStatus() uint32 { return p.Status }
+
+// SetStatus implements HasStatus.SetStatus.
+func (p *IoctlExportToDMABufFD) SetStatus(status uint32) { p.Status = status }
+
+// IoctlExportToDMABufFD_V570 is the updated version of
+// nv_ioctl_export_to_dma_buf_fd_t since 570.86.15.
+//
+// +marshal
+type IoctlExportToDMABufFD_V570 struct {
+	_            structs.HostLayout
+	FD           int32
+	HClient      Handle
+	TotalObjects uint32
+	NumObjects   uint32
+	Index        uint32
+	Pad0         uint32
+	TotalSize    uint64
+	MappingType  uint8
+	Pad1         [3]byte
+	Handles      [NV_DMABUF_EXPORT_MAX_HANDLES]Handle
+	Pad2         uint32
+	Offsets      [NV_DMABUF_EXPORT_MAX_HANDLES]uint64
+	Sizes        [NV_DMABUF_EXPORT_MAX_HANDLES]uint64
+	Status       uint32
+	Pad3         uint32
+}
+
+// GetFrontendFD implements HasFrontendFD.GetFrontendFD.
+func (p *IoctlExportToDMABufFD_V570) GetFrontendFD() int32 { return p.FD }
+
+// SetFrontendFD implements HasFrontendFD.SetFrontendFD.
+func (p *IoctlExportToDMABufFD_V570) SetFrontendFD(fd int32) { p.FD = fd }
+
+// GetStatus implements HasStatus.GetStatus.
+func (p *IoctlExportToDMABufFD_V570) GetStatus() uint32 { return p.Status }
+
+// SetStatus implements HasStatus.SetStatus.
+func (p *IoctlExportToDMABufFD_V570) SetStatus(status uint32) { p.Status = status }
+
+// IoctlExportToDMABufFD_V580 is the updated version of
+// nv_ioctl_export_to_dma_buf_fd_t since 580.65.06.
+//
+// +marshal
+type IoctlExportToDMABufFD_V580 struct {
+	_            structs.HostLayout
+	FD           int32
+	HClient      Handle
+	TotalObjects uint32
+	NumObjects   uint32
+	Index        uint32
+	Pad0         uint32
+	TotalSize    uint64
+	MappingType  uint8
+	AllowMmap    uint8
+	Pad1         [2]byte
+	Handles      [NV_DMABUF_EXPORT_MAX_HANDLES]Handle
+	Pad2         uint32
+	Offsets      [NV_DMABUF_EXPORT_MAX_HANDLES]uint64
+	Sizes        [NV_DMABUF_EXPORT_MAX_HANDLES]uint64
+	Status       uint32
+	Pad3         uint32
+}
+
+// GetFrontendFD implements HasFrontendFD.GetFrontendFD.
+func (p *IoctlExportToDMABufFD_V580) GetFrontendFD() int32 { return p.FD }
+
+// SetFrontendFD implements HasFrontendFD.SetFrontendFD.
+func (p *IoctlExportToDMABufFD_V580) SetFrontendFD(fd int32) { p.FD = fd }
+
+// GetStatus implements HasStatus.GetStatus.
+func (p *IoctlExportToDMABufFD_V580) GetStatus() uint32 { return p.Status }
+
+// SetStatus implements HasStatus.SetStatus.
+func (p *IoctlExportToDMABufFD_V580) SetStatus(status uint32) { p.Status = status }
 
 // IoctlNVOS02ParametersWithFD is the parameter type for NV_ESC_RM_ALLOC_MEMORY.
 //
@@ -243,6 +364,10 @@ const (
 	NVOS02_FLAGS_ALLOC_SHIFT = 16
 	NVOS02_FLAGS_ALLOC_MASK  = 0x3
 	NVOS02_FLAGS_ALLOC_NONE  = 0x00000001
+
+	NVOS02_FLAGS_ALLOC_USER_READ_ONLY_SHIFT = 21
+	NVOS02_FLAGS_ALLOC_USER_READ_ONLY_MASK  = 0x1
+	NVOS02_FLAGS_ALLOC_USER_READ_ONLY_YES   = 1
 
 	NVOS02_FLAGS_MAPPING_SHIFT  = 30
 	NVOS02_FLAGS_MAPPING_MASK   = 0x3
@@ -469,7 +594,8 @@ func (n *NVOS32_PARAMETERS) SetStatus(status uint32) {
 
 // Possible values for NVOS32Parameters.Function:
 const (
-	NVOS32_FUNCTION_ALLOC_SIZE = 2
+	NVOS32_FUNCTION_ALLOC_SIZE          = 2
+	NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR = 27
 )
 
 // NVOS32AllocSize is the type of NVOS32Parameters.Data for
@@ -499,6 +625,22 @@ type NVOS32AllocSize struct {
 	CtagOffset      uint32
 }
 
+// NVOS32AllocOsDesc is the type of NVOS32Parameters.Data for
+// NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR.
+type NVOS32AllocOsDesc struct {
+	_              structs.HostLayout
+	HMemory        Handle
+	Type           uint32
+	Flags          uint32
+	Attr           uint32
+	Attr2          uint32
+	Pad0           [4]byte
+	Descriptor     P64
+	Limit          uint64
+	DescriptorType uint32
+	Pad1           [4]byte
+}
+
 // Flags in NVOS32AllocSize.Flags:
 const (
 	NVOS32_ALLOC_FLAGS_VIRTUAL = 0x00080000
@@ -511,8 +653,12 @@ const (
 	NVOS32_ATTR_LOCATION_VIDMEM = 0
 )
 
-// Bitfields in NVOS32AllocSize.Attr2:
+// Bitfields in NVOS32AllocSize.Attr2 and NVOS32AllocOsDesc.Attr2:
 const (
+	NVOS32_ATTR2_PROTECTION_USER_SHIFT      = 22
+	NVOS32_ATTR2_PROTECTION_USER_MASK       = 0x1
+	NVOS32_ATTR2_PROTECTION_USER_READ_WRITE = 0
+
 	NVOS32_ATTR2_USE_EGM_SHIFT = 24
 	NVOS32_ATTR2_USE_EGM_MASK  = 0x1
 	NVOS32_ATTR2_USE_EGM_FALSE = 0
@@ -616,6 +762,38 @@ func (n *NVOS39_PARAMETERS) GetStatus() uint32 {
 
 // SetStatus implements HasStatus.SetStatus.
 func (n *NVOS39_PARAMETERS) SetStatus(status uint32) {
+	n.Status = status
+}
+
+// NvUnixEvent is the event data returned by NV_ESC_RM_GET_EVENT_DATA.
+//
+// +marshal
+type NvUnixEvent struct {
+	_           structs.HostLayout
+	HObject     Handle
+	NotifyIndex uint32
+	Info32      uint32
+	Info16      uint16
+	Pad0        [2]byte
+}
+
+// NVOS41_PARAMETERS is the parameter type for NV_ESC_RM_GET_EVENT_DATA.
+//
+// +marshal
+type NVOS41_PARAMETERS struct {
+	_          structs.HostLayout
+	PEvent     P64
+	MoreEvents uint32
+	Status     uint32
+}
+
+// GetStatus implements HasStatus.GetStatus.
+func (n *NVOS41_PARAMETERS) GetStatus() uint32 {
+	return n.Status
+}
+
+// SetStatus implements HasStatus.SetStatus.
+func (n *NVOS41_PARAMETERS) SetStatus(status uint32) {
 	n.Status = status
 }
 
@@ -860,6 +1038,7 @@ var (
 	SizeofNVOS32Parameters            = uint32((*NVOS32_PARAMETERS)(nil).SizeBytes())
 	SizeofNVOS34Parameters            = uint32((*NVOS34_PARAMETERS)(nil).SizeBytes())
 	SizeofNVOS39Parameters            = uint32((*NVOS39_PARAMETERS)(nil).SizeBytes())
+	SizeofNVOS41Parameters            = uint32((*NVOS41_PARAMETERS)(nil).SizeBytes())
 	SizeofNVOS54Parameters            = uint32((*NVOS54_PARAMETERS)(nil).SizeBytes())
 	SizeofNVOS55Parameters            = uint32((*NVOS55_PARAMETERS)(nil).SizeBytes())
 	SizeofNVOS56Parameters            = uint32((*NVOS56_PARAMETERS)(nil).SizeBytes())

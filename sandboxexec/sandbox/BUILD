@@ -1,5 +1,3 @@
-# Placeholder: load py_library
-# Placeholder: load py_test
 load("//tools:defs.bzl", "go_library", "go_test")
 
 package(
@@ -7,15 +5,25 @@ package(
     licenses = ["notice"],
 )
 
+# gazelle:exclude sandbox_bench_test.go
+
 go_library(
     name = "sandbox",
     srcs = [
+        "debug.go",
         "oci.go",
         "sandbox.go",
         "storage.go",
     ],
+    importpath = "gvisor.dev/gvisor/sandboxexec/sandbox",
     visibility = ["//:__subpackages__"],
-    deps = ["@com_github_opencontainers_runtime_spec//specs-go:go_default_library"],
+    deps = [
+        "//pkg/abi/linux",
+        "//pkg/log",
+        "//pkg/sighandling",
+        "//runsc/specutils",
+        "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+    ],
 )
 
 go_test(
@@ -25,7 +33,7 @@ go_test(
         "sandbox_test.go",
         "storage_test.go",
     ],
-    data = ["//runsc"],
+    data = ["//:release"],
     tags = ["nogotsan"],
     deps = [
         ":sandbox",
@@ -34,19 +42,25 @@ go_test(
     ],
 )
 
-py_library(
-    name = "sandbox_py",
-    srcs = ["sandbox.py"],
-    visibility = ["//:__subpackages__"],
-)
-
-py_test(
-    name = "sandbox_py_test",
-    srcs = ["sandbox_test.py"],
-    data = ["//runsc"],
-    main = "sandbox_test.py",
-    tags = ["nogotsan"],
+# Benchmarks for the sandboxexec Go bindings.
+go_test(
+    name = "sandbox_benchmark_test",
+    size = "large",
+    srcs = ["sandbox_bench_test.go"],
+    args = [
+        "-test.bench=.",
+        "-test.run=^$$",
+        "-test.benchtime=30x",  # A fixed iteration count.
+        "-test.v",
+    ],
+    data = ["//:release"],
+    tags = [
+        "manual",
+        "nogotsan",
+        "notap",
+    ],
     deps = [
-        ":sandbox_py",
+        ":sandbox",
+        "//pkg/test/testutil",
     ],
 )

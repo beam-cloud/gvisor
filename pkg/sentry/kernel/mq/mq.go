@@ -81,10 +81,12 @@ type Registry struct {
 // Registry to avoid dealing directly with the filesystem. RegistryImpl should
 // be implemented by mqfs and provided to Registry at initialization.
 type RegistryImpl interface {
-	// Get searches for a queue with the given name, if it exists, the queue is
-	// used to create a new FD, return it and return true. If the queue  doesn't
-	// exist, return false and no error. An error is returned if creation fails.
-	Get(ctx context.Context, name string, access AccessType, block bool, flags uint32) (*vfs.FileDescription, bool, error)
+	// Get searches for a queue with the given name. If the queue doesn't
+	// exist, Get returns false and no error. Otherwise, Get checks that the
+	// caller may open the queue with access, and returns true; if open is
+	// true, Get also opens the queue and returns a new FD for it. An error is
+	// returned if the check or the open fails.
+	Get(ctx context.Context, name string, access AccessType, block bool, flags uint32, open bool) (*vfs.FileDescription, bool, error)
 
 	// New creates a new inode and file description using the given queue,
 	// inserts the inode into the filesystem tree using the given name, and
@@ -161,16 +163,18 @@ func (r *Registry) FindOrCreate(ctx context.Context, opts OpenOpts, mode linux.F
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	fd, ok, err := r.impl.Get(ctx, opts.Name, opts.Access, opts.Block, flags)
+	// With O_CREAT|O_EXCL, an existing queue is not opened, so EEXIST comes
+	// after the permission check and before any check that the open makes.
+	exclusive := opts.Create && opts.Exclusive
+	fd, ok, err := r.impl.Get(ctx, opts.Name, opts.Access, opts.Block, flags, !exclusive /* open */)
 	if err != nil {
 		return nil, err
 	}
 
 	if ok {
-		if opts.Create && opts.Exclusive {
+		if exclusive {
 			// "Both O_CREAT and O_EXCL were specified in oflag, but a queue
 			//  with this name already exists."
-			fd.DecRef(ctx)
 			return nil, linuxerr.EEXIST
 		}
 		return fd, nil
@@ -182,7 +186,7 @@ func (r *Registry) FindOrCreate(ctx context.Context, opts OpenOpts, mode linux.F
 		return nil, linuxerr.ENOENT
 	}
 
-	q, err := r.newQueueLocked(auth.CredentialsFromContext(ctx), mode, attr)
+	q, err := r.newQueueLocked(auth.CredentialsFromContext(ctx), attr)
 	if err != nil {
 		return nil, err
 	}
@@ -192,12 +196,9 @@ func (r *Registry) FindOrCreate(ctx context.Context, opts OpenOpts, mode linux.F
 // newQueueLocked creates a new queue using the given attributes. If attr is nil
 // return a queue with default values, otherwise use attr to create a new queue,
 // and return an error if attributes are invalid.
-func (r *Registry) newQueueLocked(creds *auth.Credentials, mode linux.FileMode, attr *linux.MqAttr) (*Queue, error) {
+func (r *Registry) newQueueLocked(creds *auth.Credentials, attr *linux.MqAttr) (*Queue, error) {
 	if attr == nil {
 		return &Queue{
-			ownerUID:        creds.EffectiveKUID,
-			ownerGID:        creds.EffectiveKGID,
-			mode:            mode,
 			maxMessageCount: int64(maxMsgDefault),
 			maxMessageSize:  uint64(msgSizeDefault),
 		}, nil
@@ -220,9 +221,6 @@ func (r *Registry) newQueueLocked(creds *auth.Credentials, mode linux.FileMode, 
 	}
 
 	return &Queue{
-		ownerUID:        creds.EffectiveKUID,
-		ownerGID:        creds.EffectiveKGID,
-		mode:            mode,
 		maxMessageCount: attr.MqMaxmsg,
 		maxMessageSize:  uint64(attr.MqMsgsize),
 	}, nil
@@ -256,15 +254,6 @@ func (r *Registry) Impl() RegistryImpl {
 //
 // +stateify savable
 type Queue struct {
-	// ownerUID is the registry's owner's UID. Immutable.
-	ownerUID auth.KUID
-
-	// ownerGID is the registry's owner's GID. Immutable.
-	ownerGID auth.KGID
-
-	// mode is the registry's access permissions. Immutable.
-	mode linux.FileMode
-
 	// mu protects all the fields below.
 	mu sync.Mutex `state:"nosave"`
 
@@ -439,17 +428,4 @@ func (q *Queue) EventUnregister(e *waiter.Entry) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.queue.EventUnregister(e)
-}
-
-// HasPermissions returns true if the given credentials meet the access
-// permissions required by the queue.
-func (q *Queue) HasPermissions(creds *auth.Credentials, req vfs.AccessTypes) bool {
-	perms := uint16(q.mode.Permissions())
-	if q.ownerUID == creds.EffectiveKUID {
-		perms >>= 6
-	} else if creds.InGroup(q.ownerGID) {
-		perms >>= 3
-	}
-
-	return uint16(req)&perms == uint16(req)
 }

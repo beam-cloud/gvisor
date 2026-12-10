@@ -17,11 +17,13 @@ package tcp_timestamp_test
 import (
 	"bytes"
 	"math/rand"
+	"net/netip"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checker"
@@ -117,13 +119,55 @@ func TestTimeStampEnabledConnect(t *testing.T) {
 		if diff := cmp.Diff(tcpip.ReadResult{
 			Count: len(buf),
 			Total: len(buf),
-		}, result, checker.IgnoreCmpPath("ControlMessages")); diff != "" {
+		}, result, checker.IgnoreCmpPath("ControlMessages"), cmpopts.EquateComparable(netip.Addr{})); diff != "" {
 			t.Errorf("Read: unexpected result (-want +got):\n%s", diff)
 		}
 		if got, want := buf, data; !bytes.Equal(got, want) {
 			t.Fatalf("Data is different: got: %v, want: %v", got, want)
 		}
 	}
+}
+
+// TestTimeStampZeroWindowProbe tests that the ACK of a zero-window probe at
+// RCV.NXT echoes the probe's TSval, as RFC 7323 section 4.3 rule 2 requires.
+func TestTimeStampZeroWindowProbe(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+
+	// The endpoint advertises half of its receive buffer, so a single
+	// rcvBufSize segment closes the window while leaving room in the buffer
+	// for the probe to be queued.
+	const rcvBufSize = 4096
+	rcvBufOpt := tcpip.TCPReceiveBufferSizeRangeOption{Min: 1, Default: rcvBufSize * 2, Max: rcvBufSize * 2}
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &rcvBufOpt); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%d, &%#v) failed: %s", tcp.ProtocolNumber, rcvBufOpt, err)
+	}
+	c.WindowScale = uint8(tcp.FindWndScale(rcvBufSize * 2))
+
+	rep := createConnectedWithTimestampOption(c)
+
+	// Fill the receive window without reading from the endpoint.
+	tsVal := rep.TSVal + 100
+	rep.SendPacketWithTS(make([]byte, rcvBufSize), tsVal)
+	ack := rep.VerifyAndReturnACKWithTS(tsVal)
+	checker.IPv4(t, ack, checker.TCP(checker.TCPWindow(0)))
+	ack.Release()
+
+	// Send a one byte zero-window probe at RCV.NXT with a newer TSval.
+	rcvNxt := rep.NextSeqNum
+	tsVal += 100
+	rep.SendPacketWithTS([]byte{1}, tsVal)
+	ack = c.GetPacket()
+	defer ack.Release()
+	checker.IPv4(t, ack,
+		checker.TCP(
+			checker.DstPort(rep.SrcPort),
+			checker.TCPFlags(header.TCPFlagAck),
+			checker.TCPAckNum(uint32(rcvNxt)),
+			checker.TCPWindow(0),
+			checker.TCPTimestampChecker(true, 0, tsVal),
+		),
+	)
 }
 
 // TestTimeStampDisabledConnect tests that netstack sends timestamp option on an
@@ -307,7 +351,7 @@ func TestSegmentNotDroppedWhenTimestampMissing(t *testing.T) {
 	if diff := cmp.Diff(tcpip.ReadResult{
 		Count: buf.Len(),
 		Total: buf.Len(),
-	}, result, checker.IgnoreCmpPath("ControlMessages")); diff != "" {
+	}, result, checker.IgnoreCmpPath("ControlMessages"), cmpopts.EquateComparable(netip.Addr{})); diff != "" {
 		t.Errorf("Read: unexpected result (-want +got):\n%s", diff)
 	}
 	if got, want := buf.Bytes(), data; !bytes.Equal(got, want) {

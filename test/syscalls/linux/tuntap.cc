@@ -14,34 +14,53 @@
 
 #include <arpa/inet.h>
 #include <asm-generic/errno.h>
+#include <fcntl.h>
 #include <linux/capability.h>
+#include <linux/if.h>
 #include <linux/if_arp.h>
 #include <linux/if_ether.h>
+#include <linux/if_link.h>
+#include <linux/if_packet.h>
 #include <linux/if_tun.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/ip_icmp.h>
 #include <poll.h>
+#include <sched.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <iostream>
+#include <ostream>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include "absl/strings/ascii.h"
-#include "absl/strings/str_split.h"
 #include "test/syscalls/linux/socket_netlink_route_util.h"
 #include "test/syscalls/linux/socket_netlink_util.h"
-#include "test/util/capability_util.h"
+#include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
-#include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
+#include "test/util/memory_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
 
@@ -68,16 +87,6 @@ PosixErrorOr<std::set<std::string>> DumpLinkNames() {
     names.emplace(link.name);
   }
   return names;
-}
-
-PosixErrorOr<Link> GetLinkByName(const std::string& name) {
-  ASSIGN_OR_RETURN_ERRNO(auto links, DumpLinks());
-  for (const auto& link : links) {
-    if (link.name == name) {
-      return link;
-    }
-  }
-  return PosixError(ENOENT, "interface not found");
 }
 
 struct ping_ip_pkt {
@@ -207,6 +216,66 @@ class TuntapTest : public ::testing::Test {
   }
 };
 
+struct MTUParams {
+  bool tap;
+  uint16_t request;
+};
+
+class TuntapMTUTest : public TuntapTest,
+                      public ::testing::WithParamInterface<MTUParams> {};
+
+TEST_P(TuntapMTUTest, ChangeMTULimits) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+
+  const auto param = GetParam();
+  FileDescriptor tun = ASSERT_NO_ERRNO_AND_VALUE(Open(kDevNetTun, O_RDWR));
+  struct ifreq ifr = {};
+  ifr.ifr_flags = param.tap ? IFF_TAP : IFF_TUN;
+  strncpy(ifr.ifr_name, param.tap ? kTapName : kTunName, IFNAMSIZ);
+  ASSERT_THAT(ioctl(tun.get(), TUNSETIFF, &ifr), SyscallSucceeds());
+  auto link = ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(ifr.ifr_name));
+  const auto fd = ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  struct {
+    struct nlmsghdr hdr;
+    struct ifinfomsg ifm;
+    struct rtattr attr;
+    uint32_t mtu;
+  } req = {};
+  req.hdr.nlmsg_len = sizeof(req);
+  req.hdr.nlmsg_type = param.request;
+  req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  req.hdr.nlmsg_seq = 1;
+  req.ifm.ifi_family = AF_UNSPEC;
+  req.ifm.ifi_index = link.index;
+  req.attr.rta_type = IFLA_MTU;
+  req.attr.rta_len = RTA_LENGTH(sizeof(req.mtu));
+
+  const uint32_t max_mtu = param.tap ? 65521 : 65535;
+  for (const auto& test : {std::pair<uint32_t, int>{68, 0},
+                           {67, EINVAL},
+                           {max_mtu, 0},
+                           {max_mtu + 1, EINVAL},
+                           {UINT32_MAX, EINVAL}}) {
+    SCOPED_TRACE(test.first);
+    req.mtu = test.first;
+    const auto result =
+        NetlinkRequestAckOrError(fd, req.hdr.nlmsg_seq, &req, sizeof(req));
+    EXPECT_EQ(result.errno_value(), test.second) << result;
+    if (test.second == 0) {
+      link.mtu = test.first;
+    }
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(link.name)).mtu,
+              link.mtu);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(Netlink, TuntapMTUTest,
+                         ::testing::Values(MTUParams{false, RTM_NEWLINK},
+                                           MTUParams{false, RTM_SETLINK},
+                                           MTUParams{true, RTM_NEWLINK},
+                                           MTUParams{true, RTM_SETLINK}));
+
 TEST_F(TuntapTest, CreateInterfaceNoCap) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
 
@@ -315,18 +384,41 @@ TEST_F(TuntapTest, CreateInterface) {
   ifr.ifr_flags = IFF_TAP;
   // Empty ifr.ifr_name. Let kernel assign.
 
-  EXPECT_THAT(ioctl(fd.get(), TUNSETIFF, &ifr), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(ioctl(fd.get(), TUNSETIFF, &ifr), SyscallSucceedsWithValue(0));
+  EXPECT_EQ(ifr.ifr_flags, IFF_TAP);
 
   struct ifreq ifr_get = {};
-  EXPECT_THAT(ioctl(fd.get(), TUNGETIFF, &ifr_get),
+  ASSERT_THAT(ioctl(fd.get(), TUNGETIFF, &ifr_get),
               SyscallSucceedsWithValue(0));
+  EXPECT_STREQ(ifr.ifr_name, ifr_get.ifr_name);
 
   std::string ifname = ifr_get.ifr_name;
   EXPECT_THAT(ifname, ::testing::StartsWith("tap"));
   EXPECT_THAT(DumpLinkNames(),
               IsPosixErrorOkAndHolds(::testing::Contains(ifname)));
+  auto link = ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(ifname));
+  EXPECT_EQ(link.flags & IFF_MULTICAST, IFF_MULTICAST);
   fd.reset();
   EXPECT_THAT(GetLinkByName(ifname), PosixErrorIs(ENOENT));
+}
+
+TEST_F(TuntapTest, SetIffReadOnlyRequest) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kDevNetTun, O_RDWR));
+  auto request = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(sizeof(struct ifreq), PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  auto* ifr = static_cast<struct ifreq*>(request.ptr());
+  ifr->ifr_flags = IFF_TUN;
+  ASSERT_THAT(mprotect(request.ptr(), request.len(), PROT_READ),
+              SyscallSucceedsWithValue(0));
+
+  // The copy back to the caller fails after the interface is attached.
+  EXPECT_THAT(ioctl(fd.get(), TUNSETIFF, ifr), SyscallFailsWithErrno(EFAULT));
+  struct ifreq attached = {};
+  ASSERT_THAT(ioctl(fd.get(), TUNGETIFF, &attached),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(attached.ifr_name, ::testing::StartsWith("tun"));
 }
 
 TEST_F(TuntapTest, CreatePersistentInterface) {
@@ -364,6 +456,36 @@ TEST_F(TuntapTest, CreatePersistentInterface) {
   EXPECT_THAT(ioctl(fd.get(), TUNSETPERSIST, 0), SyscallSucceedsWithValue(0));
   fd.reset();
   EXPECT_THAT(GetLinkByName(ifname), PosixErrorIs(ENOENT));
+}
+
+TEST_F(TuntapTest, SetPersistAfterLinkDeletion) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  const FileDescriptor tun =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kDevNetTun, O_RDWR));
+  struct ifreq ifr = {};
+  ifr.ifr_flags = IFF_TUN;
+  ASSERT_THAT(ioctl(tun.get(), TUNSETIFF, &ifr), SyscallSucceeds());
+  ASSERT_THAT(ioctl(tun.get(), TUNGETIFF, &ifr), SyscallSucceeds());
+  const auto link = ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(ifr.ifr_name));
+  const FileDescriptor nlsk =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  struct {
+    struct nlmsghdr hdr;
+    struct ifinfomsg msg;
+  } req = {};
+  req.hdr.nlmsg_len = sizeof(req);
+  req.hdr.nlmsg_type = RTM_DELLINK;
+  req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  req.hdr.nlmsg_seq = 1;
+  req.msg.ifi_family = AF_UNSPEC;
+  req.msg.ifi_index = link.index;
+  ASSERT_NO_ERRNO(
+      NetlinkRequestAckOrError(nlsk, req.hdr.nlmsg_seq, &req, sizeof(req)));
+
+  EXPECT_THAT(ioctl(tun.get(), TUNSETPERSIST, 1),
+              SyscallFailsWithErrno(EBADFD));
+  EXPECT_THAT(ioctl(tun.get(), TUNSETPERSIST, 0),
+              SyscallFailsWithErrno(EBADFD));
 }
 
 TEST_F(TuntapTest, InvalidReadWrite) {
@@ -530,7 +652,7 @@ TEST_F(TuntapTest, LargeWritesFailWithEMSGSIZE) {
 
   ping_pkt ping_req =
       CreatePingPacket(kMacB, kTapPeerIPAddr, kMacA, kTapIPAddr);
-  std::string arp_rep =
+  [[maybe_unused]] std::string arp_rep =
       CreateArpPacket(kMacB, kTapPeerIPAddr, kMacA, kTapIPAddr);
 
   constexpr int kBufSize = 4096;
@@ -604,6 +726,7 @@ TEST_F(TuntapTest, TUNNoPacketInfo) {
 
   // Interface setup.
   auto link = ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(kTunName));
+  EXPECT_EQ(link.flags & IFF_MULTICAST, IFF_MULTICAST);
   const struct in_addr dev_ipv4_addr = {.s_addr = kTapIPAddr};
   FileDescriptor nlsk =
       ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
@@ -696,8 +819,8 @@ TEST_F(TuntapTest, WriteHangBug155928773) {
   const auto tuntap = ASSERT_NO_ERRNO_AND_VALUE(OpenAndAttachTunTap(
       kTapName, kTapIPAddr, true /* tap */, false /* no_pi */));
 
-  int sock = socket(AF_INET, SOCK_DGRAM, 0);
-  ASSERT_THAT(sock, SyscallSucceeds());
+  FileDescriptor sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
 
   struct sockaddr_in remote = {
       .sin_family = AF_INET,
@@ -705,8 +828,8 @@ TEST_F(TuntapTest, WriteHangBug155928773) {
       .sin_addr = {.s_addr = kTapIPAddr},
   };
   // Return values do not matter in this test.
-  connect(sock, AsSockAddr(&remote), sizeof(remote));
-  write(sock, "hello", 5);
+  connect(sock.get(), AsSockAddr(&remote), sizeof(remote));
+  write(sock.get(), "hello", 5);
 }
 
 // Test that raw packet sockets do not need/include link headers when
@@ -795,6 +918,160 @@ TEST_F(TuntapTest, RawPacketSocket) {
           memcmp(read_buf, &ping_req, sizeof(ping_req)) == 0) {
         break;
       }
+    }
+  }
+}
+
+TEST_F(TuntapTest, SaveRestoreAfterNetnsMove) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  constexpr char kName[] = "tun_move";
+  FileDescriptor tun;
+  {
+    // Only checkpoint after the device has moved back to the original stack.
+    const DisableSave disable_save;
+    const FileDescriptor original_netns =
+        ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+    Cleanup restore_netns([&] {
+      ASSERT_THAT(setns(original_netns.get(), CLONE_NEWNET), SyscallSucceeds());
+    });
+    ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+
+    tun = ASSERT_NO_ERRNO_AND_VALUE(Open(kDevNetTun, O_RDWR));
+    struct ifreq ifr = {};
+    ifr.ifr_flags = IFF_TUN;
+    strncpy(ifr.ifr_name, kName, IFNAMSIZ);
+    ASSERT_THAT(ioctl(tun.get(), TUNSETIFF, &ifr), SyscallSucceeds());
+    const auto link = ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(kName));
+    const FileDescriptor nlsk =
+        ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+    struct {
+      struct nlmsghdr hdr;
+      struct ifinfomsg msg;
+      struct rtattr netns;
+      int fd;
+    } req = {};
+    req.hdr.nlmsg_len = sizeof(req);
+    req.hdr.nlmsg_type = RTM_NEWLINK;
+    req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+    req.hdr.nlmsg_seq = 1;
+    req.msg.ifi_family = AF_UNSPEC;
+    req.msg.ifi_index = link.index;
+    req.netns.rta_type = IFLA_NET_NS_FD;
+    req.netns.rta_len = RTA_LENGTH(sizeof(req.fd));
+    req.fd = original_netns.get();
+    ASSERT_NO_ERRNO(NetlinkRequestAckOrError(nlsk, req.hdr.nlmsg_seq, &req,
+                                             req.hdr.nlmsg_len));
+    ASSERT_THAT(setns(original_netns.get(), CLONE_NEWNET), SyscallSucceeds());
+    restore_netns.Release();
+  }
+
+  MaybeSave();
+
+  const auto link = ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(kName));
+  EXPECT_EQ(link.kind, "tun");
+  ASSERT_NO_ERRNO(LinkChangeFlags(link.index, IFF_UP, IFF_UP));
+  FileDescriptor nlsk =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  const struct in_addr addr = {.s_addr = kTapIPAddr};
+  ASSERT_NO_ERRNO(
+      LinkAddLocalAddr(nlsk, link.index, AF_INET, 24, &addr, sizeof(addr)));
+
+  // Restore must bind teardown to the destination stack and its new NIC ID.
+  tun.reset();
+  EXPECT_THAT(DumpLinkNames(), IsPosixErrorOkAndHolds(
+                                   ::testing::Not(::testing::Contains(kName))));
+}
+
+TEST_F(TuntapTest, SaveRestorePreservesAddressesAndPendingPackets) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+
+  const auto& [fd, link] = ASSERT_NO_ERRNO_AND_VALUE(OpenAndAttachTunTap(
+      kTapName, kTapIPAddr, true /* tap */, false /* no_pi */));
+
+  FileDescriptor nlsk =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  struct in6_addr dev_ipv6_addr = {};
+  ASSERT_EQ(inet_pton(AF_INET6, "fd00::1", &dev_ipv6_addr), 1);
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(nlsk, link.index, AF_INET6, /*prefixlen=*/64,
+                                   &dev_ipv6_addr, sizeof(dev_ipv6_addr)));
+
+  // Send a UDP packet to an unresolved peer IP so that link resolution is in
+  // the Incomplete state with a queued packet across save/restore.
+  FileDescriptor sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+  struct sockaddr_in remote = {
+      .sin_family = AF_INET,
+      .sin_port = htons(42),
+      .sin_addr = {.s_addr = kTapPeerIPAddr},
+  };
+  ASSERT_THAT(
+      sendto(sock.get(), "hello", 5, 0, AsSockAddr(&remote), sizeof(remote)),
+      SyscallSucceedsWithValue(5));
+
+  MaybeSave();
+
+  // Verify that adding and deleting IPv4 and IPv6 addresses on the preserved
+  // interface works after restore (exercising IGMP, MLD, NDP, and DAD).
+  const struct in_addr extra_ipv4_addr = {.s_addr = htonl(0x0a000003)};
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(nlsk, link.index, AF_INET, /*prefixlen=*/24,
+                                   &extra_ipv4_addr, sizeof(extra_ipv4_addr)));
+  ASSERT_NO_ERRNO(LinkDelLocalAddr(nlsk, link.index, AF_INET, /*prefixlen=*/24,
+                                   &extra_ipv4_addr, sizeof(extra_ipv4_addr)));
+
+  struct in6_addr extra_ipv6_addr = {};
+  ASSERT_EQ(inet_pton(AF_INET6, "fd00::2", &extra_ipv6_addr), 1);
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(nlsk, link.index, AF_INET6, /*prefixlen=*/64,
+                                   &extra_ipv6_addr, sizeof(extra_ipv6_addr)));
+  ASSERT_NO_ERRNO(LinkDelLocalAddr(nlsk, link.index, AF_INET6, /*prefixlen=*/64,
+                                   &extra_ipv6_addr, sizeof(extra_ipv6_addr)));
+
+  // Verify that creating another interface after restore assigns a
+  // non-colliding name and NIC ID.
+  FileDescriptor fd2 = ASSERT_NO_ERRNO_AND_VALUE(Open(kDevNetTun, O_RDWR));
+  struct ifreq ifr2 = {};
+  ifr2.ifr_flags = IFF_TAP;
+  ASSERT_THAT(ioctl(fd2.get(), TUNSETIFF, &ifr2), SyscallSucceedsWithValue(0));
+  struct ifreq ifr2_get = {};
+  ASSERT_THAT(ioctl(fd2.get(), TUNGETIFF, &ifr2_get),
+              SyscallSucceedsWithValue(0));
+  EXPECT_NE(std::string(ifr2_get.ifr_name), std::string(kTapName));
+
+  // Complete ARP resolution and verify that the UDP packet queued before
+  // MaybeSave() is transmitted without re-sending.
+  std::string arp_rep =
+      CreateArpPacket(kMacB, kTapPeerIPAddr, kMacA, kTapIPAddr);
+  struct udp_pkt {
+    pihdr pi;
+    ethhdr eth;
+    iphdr ip;
+    char payload[64];
+  } __attribute__((packed));
+  union inpkt {
+    pihdr pi;
+    arp_pkt arp;
+    udp_pkt udp;
+  };
+  bool arp_replied = false;
+  while (true) {
+    inpkt r = {};
+    ssize_t n;
+    ASSERT_THAT(n = read(fd.get(), &r, sizeof(r)), SyscallSucceeds());
+    if (n < static_cast<ssize_t>(sizeof(pihdr))) {
+      continue;
+    }
+    if (!arp_replied && n >= static_cast<ssize_t>(sizeof(arp_pkt)) &&
+        r.pi.pi_protocol == htons(ETH_P_ARP)) {
+      ASSERT_THAT(write(fd.get(), arp_rep.data(), arp_rep.size()),
+                  SyscallSucceedsWithValue(arp_rep.size()));
+      arp_replied = true;
+    } else if (n >= static_cast<ssize_t>(sizeof(pihdr) + sizeof(ethhdr) +
+                                         sizeof(iphdr)) &&
+               r.pi.pi_protocol == htons(ETH_P_IP) &&
+               r.udp.ip.protocol == IPPROTO_UDP &&
+               r.udp.ip.daddr == kTapPeerIPAddr) {
+      break;
     }
   }
 }

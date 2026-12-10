@@ -1,13 +1,22 @@
 """Meta and miscellaneous rules."""
 
+load("@bazel_lib//lib:copy_file.bzl", _COPY_FILE_TOOLCHAINS = "COPY_FILE_TOOLCHAINS", _copy_file_action = "copy_file_action")
 load("@bazel_skylib//:bzl_library.bzl", _bzl_library = "bzl_library")
 load("@bazel_skylib//rules:build_test.bzl", _build_test = "build_test")
-load("@bazel_skylib//rules:common_settings.bzl", _BuildSettingInfo = "BuildSettingInfo", _bool_flag = "bool_flag")
+load("@bazel_skylib//rules:common_settings.bzl", _BuildSettingInfo = "BuildSettingInfo", _bool_flag = "bool_flag", _string_flag = "string_flag")
+load("@bazel_skylib//rules:expand_template.bzl", _expand_template = "expand_template")
+load("@bazel_skylib//rules/directory:providers.bzl", "DirectoryInfo")
+load("@com_google_protobuf//bazel:proto_library.bzl", _proto_library = "proto_library")
+load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 
+COPY_FILE_TOOLCHAINS = _COPY_FILE_TOOLCHAINS
+copy_file_action = _copy_file_action
 build_test = _build_test
 bzl_library = _bzl_library
 bool_flag = _bool_flag
+string_flag = _string_flag
 BuildSettingInfo = _BuildSettingInfo
+expand_template = _expand_template
 more_shards = 4
 most_shards = 8
 version = "//tools/bazeldefs:version"
@@ -15,8 +24,8 @@ version = "//tools/bazeldefs:version"
 def short_path(path):
     return path
 
-def proto_library(name, has_services = None, **kwargs):
-    native.proto_library(
+def proto_library(name, has_services = None, **kwargs):  # buildifier: disable=unused-variable
+    _proto_library(
         name = name,
         **kwargs
     )
@@ -27,6 +36,7 @@ def select_arch(amd64 = None, arm64 = None, riscv64 = None, default = None, **kw
     Args:
       amd64: the option if the architecture is amd64.
       arm64: the option if the architecture is arm64.
+      riscv64: the option if the architecture is riscv64.
       default: the option if no matching architecture is provided.
       **kwargs: extra select arguments.
 
@@ -43,7 +53,7 @@ def select_arch(amd64 = None, arm64 = None, riscv64 = None, default = None, **kw
         values["//conditions:default"] = default
     return select(values, **kwargs)
 
-def select_system(linux = ["__linux__"], darwin = [], **kwargs):
+def select_system(linux = ["__linux__"], darwin = [], **_kwargs):
     return select({
         "@bazel_tools//src/conditions:darwin": darwin,
         "//conditions:default": linux,
@@ -56,26 +66,35 @@ arch_config = [
     "//command_line_option:platforms",
 ]
 
-def arm64_config(settings, attr):
+def arm64_config(_settings, _attr):
     return {
-        # Race builds are always disabled for cross-architecture generation. We
-        # can't run it locally anyways, what value can this provide?
+        # Disable the inherited race setting for cross-architecture generation.
+        # Targets with an explicit race attribute still use instrumentation.
         "@io_bazel_rules_go//go/config:race": False,
         "//command_line_option:cpu": "aarch64",
         "//command_line_option:crosstool_top": "@crosstool//:toolchains",
-        "//command_line_option:platforms": "@io_bazel_rules_go//go/toolchain:linux_arm64",
+        # Permit targets that explicitly enable race instrumentation to use cgo.
+        # Ordinary targets still inherit the pure build setting from .bazelrc.
+        "//command_line_option:platforms": "//tools/bazeldefs:linux_arm64",
     }
 
-def amd64_config(settings, attr):
+def amd64_config(_settings, _attr):
     return {
         # See above.
         "@io_bazel_rules_go//go/config:race": False,
         "//command_line_option:cpu": "k8",
         "//command_line_option:crosstool_top": "@crosstool//:toolchains",
-        "//command_line_option:platforms": "@io_bazel_rules_go//go/toolchain:linux_amd64",
+        # See above.
+        "//command_line_option:platforms": "//tools/bazeldefs:linux_amd64",
     }
 
 transition_allowlist = "@bazel_tools//tools/allowlists/function_transition_allowlist"
+
+target_emulator = struct(
+    toolchain_type = "@rules_qemu//qemu:toolchain_type",
+    toolchains = [config_common.toolchain_type("@rules_qemu//qemu:toolchain_type", mandatory = False)],
+    binary = None,
+)
 
 def default_installer():
     return None
@@ -86,23 +105,65 @@ def default_net_util():
 def coreutil():
     return []  # Nothing needed.
 
-def bpf_program(name, src, bpf_object, visibility, hdrs):
-    """Generates BPF object files from .c source code.
+def _bpf_program_impl(ctx):
+    resource_dir = ctx.attr._clang_resource_dir[DirectoryInfo]
+    kernel_headers = ctx.attr._kernel_headers[DirectoryInfo]
+    libbpf = ctx.attr._libbpf[CcInfo].compilation_context
 
-    Args:
-      name: target name for BPF program.
-      src: BPF program source code in C.
-      bpf_object: name of generated bpf object code.
-      visibility: target visibility.
-      hdrs: header files, but currently unsupported.
-    """
-    if hdrs != []:
-        fail("hdrs attribute is unsupported")
+    args = ctx.actions.args()
+    args.add_all(["-O2", "-Wall", "-Werror", "--target=bpfel"])
 
-    native.genrule(
-        name = name,
-        srcs = [src],
-        visibility = visibility,
-        outs = [bpf_object],
-        cmd = "clang -O2 -Wall -Werror -target bpf -c $< -o $@ -I/usr/include/$$(uname -m)-linux-gnu",
+    # Keep the oldest BPF ISA instead of inheriting Clang's default (now v3):
+    # https://github.com/llvm/llvm-project/blob/85ac56026/llvm/lib/Target/BPF/BPFSubtarget.cpp#L75
+    args.add("-mcpu=v1")
+    args.add("-nostdinc")
+    args.add("-resource-dir", resource_dir.path)
+    args.add("-isystem", resource_dir.path + "/include")
+    args.add("-isystem", kernel_headers.path)
+    args.add_all(libbpf.includes, before_each = "-isystem")
+    args.add_all(libbpf.quote_includes, before_each = "-iquote")
+    args.add_all(libbpf.system_includes, before_each = "-isystem")
+    args.add("-c", ctx.file.src)
+    args.add("-o", ctx.outputs.bpf_object)
+    ctx.actions.run(
+        executable = ctx.executable._clang,
+        arguments = [args],
+        inputs = depset(
+            [ctx.file.src] + ctx.files.hdrs,
+            transitive = [
+                resource_dir.transitive_files,
+                kernel_headers.transitive_files,
+                libbpf.headers,
+            ],
+        ),
+        outputs = [ctx.outputs.bpf_object],
+        mnemonic = "BPFCompile",
+        progress_message = "Compiling BPF program %{label}",
     )
+    return [DefaultInfo(files = depset([ctx.outputs.bpf_object]))]
+
+bpf_program = rule(
+    implementation = _bpf_program_impl,
+    doc = "Compiles a BPF program with declared compiler and header inputs.",
+    attrs = {
+        "src": attr.label(allow_single_file = [".c"], mandatory = True),
+        "hdrs": attr.label_list(allow_files = [".h"]),
+        "bpf_object": attr.output(mandatory = True),
+        "_clang": attr.label(
+            default = "//tools/bazeldefs/llvm:bpf_clang",
+            executable = True,
+            allow_single_file = True,
+            cfg = "exec",
+        ),
+        "_clang_resource_dir": attr.label(
+            default = "//tools/bazeldefs/llvm:clang_resource_dir",
+            providers = [DirectoryInfo],
+            cfg = "exec",
+        ),
+        "_kernel_headers": attr.label(
+            default = "@kernel_headers//:kernel_headers_directory",
+            providers = [DirectoryInfo],
+        ),
+        "_libbpf": attr.label(default = "@libbpf//:bpf_headers", providers = [CcInfo]),
+    },
+)

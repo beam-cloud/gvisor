@@ -16,12 +16,15 @@ package cgroup
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/test/capabilitytest"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 )
 
@@ -59,6 +62,11 @@ var dindMountinfo = `
 `
 
 func TestUninstallEnoent(t *testing.T) {
+	// Keep the missing cgroup paths under a test directory, not the host mount.
+	oldRoot := cgroupRoot()
+	cgroupRootInternal.path = t.TempDir()
+	t.Cleanup(func() { cgroupRootInternal.path = oldRoot })
+
 	c := cgroupV1{
 		// Use a non-existent name.
 		Name: "runsc-test-uninstall-656e6f656e740a",
@@ -774,10 +782,10 @@ func TestLoadPaths(t *testing.T) {
 			err:       "invalid cgroups file",
 		},
 		{
-			name:      "too-many-fields",
-			cgroups:   "0:ctr:/path:extra\n",
+			name:      "colons-in-path",
+			cgroups:   "0:cpu:/path:extra\n",
 			mountinfo: debianMountinfo,
-			err:       "invalid cgroups file",
+			want:      map[string]string{"cpu": "/path:extra"},
 		},
 		{
 			name: "multiple-malformed",
@@ -858,49 +866,196 @@ func TestLoadPaths(t *testing.T) {
 
 func TestOptional(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		ctrlr controller
-		spec  *specs.LinuxResources
-		err   string
+		name       string
+		ctrlr      controller
+		extraValid []*specs.LinuxResources
+		invalid    []struct {
+			name string
+			spec *specs.LinuxResources
+			err  string
+		}
 	}{
 		{
 			name:  "pids",
 			ctrlr: &pids{},
-			spec:  &specs.LinuxResources{Pids: &specs.LinuxPids{Limit: 1}},
-			err:   "Pids.Limit set but pids cgroup controller not found",
+			invalid: []struct {
+				name string
+				spec *specs.LinuxResources
+				err  string
+			}{
+				{
+					name: "limit",
+					spec: &specs.LinuxResources{Pids: &specs.LinuxPids{Limit: 1}},
+					err:  "Pids.Limit set but pids cgroup controller not found",
+				},
+			},
 		},
 		{
 			name:  "net-cls",
 			ctrlr: &networkClass{},
-			spec:  &specs.LinuxResources{Network: &specs.LinuxNetwork{ClassID: uint32Ptr(1)}},
-			err:   "Network.ClassID set but net_cls cgroup controller not found",
+			invalid: []struct {
+				name string
+				spec *specs.LinuxResources
+				err  string
+			}{
+				{
+					name: "classID",
+					spec: &specs.LinuxResources{Network: &specs.LinuxNetwork{ClassID: uint32Ptr(1)}},
+					err:  "Network.ClassID set but net_cls cgroup controller not found",
+				},
+			},
 		},
 		{
 			name:  "net-prio",
 			ctrlr: &networkPrio{},
-			spec: &specs.LinuxResources{Network: &specs.LinuxNetwork{
-				Priorities: []specs.LinuxInterfacePriority{
-					{Name: "foo", Priority: 1},
+			invalid: []struct {
+				name string
+				spec *specs.LinuxResources
+				err  string
+			}{
+				{
+					name: "priorities",
+					spec: &specs.LinuxResources{Network: &specs.LinuxNetwork{
+						Priorities: []specs.LinuxInterfacePriority{
+							{Name: "foo", Priority: 1},
+						},
+					}},
+					err: "Network.Priorities set but net_prio cgroup controller not found",
 				},
-			}},
-			err: "Network.Priorities set but net_prio cgroup controller not found",
+			},
 		},
 		{
 			name:  "hugetlb",
 			ctrlr: &hugeTLB{},
-			spec: &specs.LinuxResources{HugepageLimits: []specs.LinuxHugepageLimit{
-				{Pagesize: "1", Limit: 2},
-			}},
-			err: "HugepageLimits set but hugetlb cgroup controller not found",
+			invalid: []struct {
+				name string
+				spec *specs.LinuxResources
+				err  string
+			}{
+				{
+					name: "hugepageLimits",
+					spec: &specs.LinuxResources{HugepageLimits: []specs.LinuxHugepageLimit{
+						{Pagesize: "1", Limit: 2},
+					}},
+					err: "HugepageLimits set but hugetlb cgroup controller not found",
+				},
+			},
+		},
+		{
+			name:  "blkio",
+			ctrlr: &blockIO{},
+			extraValid: []*specs.LinuxResources{
+				{BlockIO: &specs.LinuxBlockIO{}},                     // Docker 29
+				{BlockIO: &specs.LinuxBlockIO{Weight: uint16Ptr(0)}}, // Docker <= 24
+			},
+			invalid: []struct {
+				name string
+				spec *specs.LinuxResources
+				err  string
+			}{
+				{
+					name: "weight",
+					spec: &specs.LinuxResources{BlockIO: &specs.LinuxBlockIO{Weight: uint16Ptr(1)}},
+					err:  "blkio controller is missing but limits are set in OCI spec",
+				},
+			},
+		},
+		{
+			name:  "cpuset",
+			ctrlr: &cpuSet{},
+			extraValid: []*specs.LinuxResources{
+				{CPU: nil},
+				{CPU: &specs.LinuxCPU{}},
+				{CPU: &specs.LinuxCPU{Cpus: "", Mems: ""}},
+			},
+			invalid: []struct {
+				name string
+				spec *specs.LinuxResources
+				err  string
+			}{
+				{
+					name: "cpuset-cpus",
+					spec: &specs.LinuxResources{CPU: &specs.LinuxCPU{Cpus: "0-1"}},
+					err:  "cpuset controller is missing but limits are set in OCI spec",
+				},
+				{
+					name: "cpuset-mems",
+					spec: &specs.LinuxResources{CPU: &specs.LinuxCPU{Mems: "0"}},
+					err:  "cpuset controller is missing but limits are set in OCI spec",
+				},
+				{
+					name: "cpuset-both",
+					spec: &specs.LinuxResources{CPU: &specs.LinuxCPU{Cpus: "0-1", Mems: "0"}},
+					err:  "cpuset controller is missing but limits are set in OCI spec",
+				},
+			},
+		},
+		{
+			name:  "net",
+			ctrlr: controllers["net"],
+		},
+		{
+			name:  "cpu",
+			ctrlr: &cpu{},
+			extraValid: []*specs.LinuxResources{
+				{CPU: nil},
+				{CPU: &specs.LinuxCPU{}},
+				{CPU: &specs.LinuxCPU{Shares: uint64Ptr(0), Quota: int64Ptr(0), Period: uint64Ptr(0)}},
+				{CPU: &specs.LinuxCPU{Quota: int64Ptr(-1)}},
+				{CPU: &specs.LinuxCPU{RealtimeRuntime: int64Ptr(-1)}},
+			},
+			invalid: []struct {
+				name string
+				spec *specs.LinuxResources
+				err  string
+			}{
+				{
+					name: "cpu-shares",
+					spec: &specs.LinuxResources{CPU: &specs.LinuxCPU{Shares: uint64Ptr(100)}},
+					err:  "cpu controller is missing but limits are set in OCI spec",
+				},
+				{
+					name: "cpu-quota",
+					spec: &specs.LinuxResources{CPU: &specs.LinuxCPU{Quota: int64Ptr(1000)}},
+					err:  "cpu controller is missing but limits are set in OCI spec",
+				},
+				{
+					name: "cpu-period",
+					spec: &specs.LinuxResources{CPU: &specs.LinuxCPU{Period: uint64Ptr(100000)}},
+					err:  "cpu controller is missing but limits are set in OCI spec",
+				},
+				{
+					name: "cpu-realtime-period",
+					spec: &specs.LinuxResources{CPU: &specs.LinuxCPU{RealtimePeriod: uint64Ptr(100000)}},
+					err:  "cpu controller is missing but limits are set in OCI spec",
+				},
+				{
+					name: "cpu-realtime-runtime",
+					spec: &specs.LinuxResources{CPU: &specs.LinuxCPU{RealtimeRuntime: int64Ptr(100000)}},
+					err:  "cpu controller is missing but limits are set in OCI spec",
+				},
+			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := tc.ctrlr.skip(tc.spec)
-			if err == nil {
-				t.Fatalf("ctrlr.skip() didn't fail")
+			if !tc.ctrlr.optional() {
+				t.Errorf("%s.optional() = false, want true", tc.name)
 			}
-			if !strings.Contains(err.Error(), tc.err) {
-				t.Errorf("ctrlr.skip() want: *%s*, got: %q", tc.err, err)
+			for _, emptySpec := range append([]*specs.LinuxResources{nil, {}}, tc.extraValid...) {
+				if err := tc.ctrlr.skip(emptySpec); err != nil {
+					t.Errorf("%s.skip(%+v) unexpected error: %v", tc.name, emptySpec, err)
+				}
+			}
+			for _, inv := range tc.invalid {
+				t.Run(inv.name, func(t *testing.T) {
+					err := tc.ctrlr.skip(inv.spec)
+					if err == nil {
+						t.Fatalf("ctrlr.skip() didn't fail")
+					}
+					if !strings.Contains(err.Error(), inv.err) {
+						t.Errorf("ctrlr.skip() want: *%s*, got: %q", inv.err, err)
+					}
+				})
 			}
 		})
 	}
@@ -955,5 +1110,172 @@ func TestJSON(t *testing.T) {
 				t.Errorf("cgroup incorrectly deserialized from JSON: got %v, want %v", out.Cgroup, tc.cg)
 			}
 		}
+	}
+}
+
+func TestParseCgroupRoot(t *testing.T) {
+	testCases := []struct {
+		name      string
+		mountinfo string
+		want      cgroupRootInfo
+	}{
+		{
+			name:      "debian-v1",
+			mountinfo: debianMountinfo,
+			want:      cgroupRootInfo{path: "/sys/fs/cgroup"},
+		},
+		{
+			name:      "dind-v1",
+			mountinfo: dindMountinfo,
+			want:      cgroupRootInfo{path: "/sys/fs/cgroup"},
+		},
+		{
+			name:      "cgroup2-v2",
+			mountinfo: "1 2 0:3 / /sys/fs/cgroup rw shared:4 - cgroup2 cgroup2 rw,seclabel,nsdelegate,memory_recursiveprot",
+			want:      cgroupRootInfo{path: "/sys/fs/cgroup", nsdelegate: true},
+		},
+		{
+			name:      "cgroup2-v2-no-nsdelegate",
+			mountinfo: "1 2 0:3 / /sys/fs/cgroup rw,nsdelegate shared:4 - cgroup2 cgroup2 rw,memory_recursiveprot",
+			want:      cgroupRootInfo{path: "/sys/fs/cgroup"},
+		},
+		{
+			name:      "some-v1-controller-dir",
+			mountinfo: "4 5 0:6 / /dev/cgroup/memory rw shared:9 - cgroup cgroup rw,memory",
+			want:      cgroupRootInfo{path: "/dev/cgroup"},
+		},
+		{
+			name:      "some-v1-root-dir",
+			mountinfo: "77 88 0:99 / /dev/cgroup rw shared:9 - cgroup cgroup rw,memory",
+			want:      cgroupRootInfo{path: "/dev/cgroup"},
+		},
+		{
+			name:      "v1-job",
+			mountinfo: "15 1 0:0 / /dev/cgroup/job rw shared:9 - cgroup cgroup rw,job",
+			want:      cgroupRootInfo{path: "/dev/cgroup"},
+		},
+		{
+			name:      "v1-named-job",
+			mountinfo: "15 1 0:0 / /dev/cgroup/job rw shared:9 - cgroup cgroup rw,name=job",
+			want:      cgroupRootInfo{path: "/dev/cgroup"},
+		},
+		{
+			name:      "v1-io",
+			mountinfo: "7971 7962 0:39 / /dev/cgroup/io rw master:1563 - cgroup cgroup rw,io,favordynmods",
+			want:      cgroupRootInfo{path: "/dev/cgroup"},
+		},
+		{
+			name:      "v1-named-borglet",
+			mountinfo: "7972 7962 0:40 / /dev/cgroup/borglet rw master:1564 - cgroup cgroup rw,favordynmods,name=borglet",
+			want:      cgroupRootInfo{path: "/dev/cgroup"},
+		},
+		{
+			name:      "v1-net",
+			mountinfo: "7974 7962 0:42 / /dev/cgroup/net rw master:1566 - cgroup cgroup rw,net,favordynmods",
+			want:      cgroupRootInfo{path: "/dev/cgroup"},
+		},
+		{
+			name:      "empty",
+			mountinfo: "",
+			want:      cgroupRootInfo{path: "/sys/fs/cgroup"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseCgroupRoot(strings.NewReader(tc.mountinfo)); got != tc.want {
+				t.Errorf("parseCgroupRoot() = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCreateController(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	cgroupRoot()
+	oldCgroupRoot := cgroupRootInternal.path
+	cgroupRootInternal.path = tmpDir
+	defer func() { cgroupRootInternal.path = oldCgroupRoot }()
+
+	c := &cgroupV1{Name: "test-cgroup"}
+
+	// Controller directory does not exist. Should skip and return ErrNotExist.
+	skip, err := createController(c, "nonexistent")
+	if !skip {
+		t.Errorf("createController() for nonexistent controller got skip = false, want true")
+	}
+	if !os.IsNotExist(err) {
+		t.Errorf("createController() for nonexistent controller got err = %v, want ErrNotExist", err)
+	}
+
+	// Controller directory exists and is writable. Should succeed with skip = false, err = nil.
+	writableCtrlr := filepath.Join(tmpDir, "writable")
+	if err := os.Mkdir(writableCtrlr, 0755); err != nil {
+		t.Fatalf("os.Mkdir(%q) failed: %v", writableCtrlr, err)
+	}
+	skip, err = createController(c, "writable")
+	if skip || err != nil {
+		t.Errorf("createController() for writable controller got (skip=%v, err=%v), want (false, nil)", skip, err)
+	}
+
+	// Controller directory exists but is read-only (EACCES on MkdirAll). Should return skip = true and EACCES error.
+	readOnlyCtrlr := filepath.Join(tmpDir, "readonly")
+	if err := os.Mkdir(readOnlyCtrlr, 0555); err != nil {
+		t.Fatalf("os.Mkdir(%q) failed: %v", readOnlyCtrlr, err)
+	}
+	defer os.Chmod(readOnlyCtrlr, 0755)
+
+	capabilitytest.DropEffective(t, unix.CAP_DAC_OVERRIDE)
+	skip, err = createController(c, "readonly")
+	if !skip {
+		t.Errorf("createController() for read-only controller got skip = false, want true")
+	}
+	if !errors.Is(err, unix.EACCES) {
+		t.Errorf("createController() for read-only controller got err = %v, want unix.EACCES", err)
+	}
+
+	// Controller directory for "net" does not exist. Should skip and return ErrNotExist.
+	skip, err = createController(c, "net")
+	if !skip {
+		t.Errorf("createController() for missing net controller got skip = false, want true")
+	}
+	if !os.IsNotExist(err) {
+		t.Errorf("createController() for missing net controller got err = %v, want ErrNotExist", err)
+	}
+	if ctrlr, ok := controllers["net"]; !ok || !ctrlr.optional() {
+		t.Errorf("controllers[\"net\"].optional() got false or not found, want true")
+	}
+}
+
+func TestInstallMissingNetController(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	cgroupRoot()
+	oldCgroupRoot := cgroupRootInternal.path
+	cgroupRootInternal.path = tmpDir
+	defer func() { cgroupRootInternal.path = oldCgroupRoot }()
+
+	// Provide the mandatory "memory" controller root directory.
+	if err := os.Mkdir(filepath.Join(tmpDir, "memory"), 0755); err != nil {
+		t.Fatalf("os.Mkdir(memory) failed: %v", err)
+	}
+	// Intentionally do not create tmpDir/net to simulate /dev/cgroup/net missing.
+
+	c := &cgroupV1{
+		Name: "test-cgroup",
+		Own:  make(map[string]bool),
+	}
+
+	if err := c.Install(nil); err != nil {
+		t.Fatalf("c.Install() failed with missing net controller: %v", err)
+	}
+	defer c.Uninstall()
+
+	if c.Own["net"] {
+		t.Errorf("c.Own[\"net\"] = true, want false (should have been skipped)")
+	}
+	if !c.Own["memory"] {
+		t.Errorf("c.Own[\"memory\"] = false, want true")
 	}
 }

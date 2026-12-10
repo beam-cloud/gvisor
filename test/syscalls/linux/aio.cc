@@ -14,19 +14,32 @@
 
 #include <fcntl.h>
 #include <linux/aio_abi.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <ctime>
+#include <memory>
 #include <string>
 
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/str_cat.h"
 #include "test/syscalls/linux/file_base.h"
 #include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
+#include "test/util/logging.h"
 #include "test/util/memory_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/proc_util.h"
@@ -107,6 +120,88 @@ class AIOTest : public FileTest {
  protected:
   aio_context_t ctx_;
 };
+
+TEST_F(AIOTest, ReadPartialFault) {
+  ASSERT_THAT(SetupContext(128), SyscallSucceeds());
+  const size_t size = kPageSize;
+  const int raw_fd = syscall(SYS_memfd_create, "aio-partial-read", 0);
+  ASSERT_THAT(raw_fd, SyscallSucceeds());
+  const FileDescriptor fd(raw_fd);
+  const std::string data(size + kPageSize, 'x');
+  ASSERT_THAT(pwrite(fd.get(), data.data(), data.size(), 0),
+              SyscallSucceedsWithValue(data.size()));
+  const Mapping buf = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(size + kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  ASSERT_THAT(
+      mprotect(static_cast<char*>(buf.ptr()) + size, kPageSize, PROT_NONE),
+      SyscallSucceeds());
+  struct iovec iov = {buf.ptr(), size + kPageSize};
+  struct iocb cb = CreateCallback();
+  cb.aio_fildes = fd.get();
+  cb.aio_lio_opcode = IOCB_CMD_PREADV;
+  cb.aio_buf = reinterpret_cast<uint64_t>(&iov);
+  cb.aio_nbytes = 1;
+  struct iocb* cbs[] = {&cb};
+  ASSERT_THAT(Submit(1, cbs), SyscallSucceedsWithValue(1));
+  struct io_event events[1];
+  ASSERT_THAT(GetEvents(1, 1, events, nullptr), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(events[0].res, size);
+  EXPECT_EQ(std::memcmp(buf.ptr(), data.data(), size), 0);
+}
+
+TEST_F(AIOTest, ReadNoProgressFault) {
+  ASSERT_THAT(SetupContext(128), SyscallSucceeds());
+  const int raw_fd = syscall(SYS_memfd_create, "aio-no-progress-fault", 0);
+  ASSERT_THAT(raw_fd, SyscallSucceeds());
+  const FileDescriptor fd(raw_fd);
+  const std::string data(kPageSize, 'x');
+  ASSERT_THAT(pwrite(fd.get(), data.data(), data.size(), 0),
+              SyscallSucceedsWithValue(data.size()));
+  const Mapping buf =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));
+  struct iovec iov = {buf.ptr(), kPageSize};
+  struct iocb cb = CreateCallback();
+  cb.aio_fildes = fd.get();
+  cb.aio_lio_opcode = IOCB_CMD_PREADV;
+  cb.aio_buf = reinterpret_cast<uint64_t>(&iov);
+  cb.aio_nbytes = 1;
+  struct iocb* cbs[] = {&cb};
+  ASSERT_THAT(Submit(1, cbs), SyscallSucceedsWithValue(1));
+  struct io_event events[1];
+  ASSERT_THAT(GetEvents(1, 1, events, nullptr), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(events[0].res, -EFAULT);
+}
+
+TEST_F(AIOTest, WritePartialFault) {
+  ASSERT_THAT(SetupContext(128), SyscallSucceeds());
+  const size_t size = size_t{2} << 20;
+  const int raw_fd = syscall(SYS_memfd_create, "aio-partial-write", 0);
+  ASSERT_THAT(raw_fd, SyscallSucceeds());
+  const FileDescriptor fd(raw_fd);
+  const std::string data(size + kPageSize, 'w');
+  ASSERT_THAT(ftruncate(fd.get(), data.size()), SyscallSucceeds());
+  const Mapping buf = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(size + kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  std::memcpy(buf.ptr(), data.data(), size);
+  ASSERT_THAT(
+      mprotect(static_cast<char*>(buf.ptr()) + size, kPageSize, PROT_NONE),
+      SyscallSucceeds());
+  struct iovec iov = {buf.ptr(), size + kPageSize};
+  struct iocb cb = CreateCallback();
+  cb.aio_fildes = fd.get();
+  cb.aio_lio_opcode = IOCB_CMD_PWRITEV;
+  cb.aio_buf = reinterpret_cast<uint64_t>(&iov);
+  cb.aio_nbytes = 1;
+  struct iocb* cbs[] = {&cb};
+  ASSERT_THAT(Submit(1, cbs), SyscallSucceedsWithValue(1));
+  struct io_event events[1];
+  ASSERT_THAT(GetEvents(1, 1, events, nullptr), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(events[0].res, size);
+  std::string persisted(size, '\0');
+  ASSERT_THAT(pread(fd.get(), persisted.data(), persisted.size(), 0),
+              SyscallSucceedsWithValue(persisted.size()));
+  EXPECT_EQ(persisted, data.substr(0, size));
+}
 
 TEST_F(AIOTest, BasicWrite) {
   // Copied from fs/aio.c.

@@ -129,18 +129,33 @@ type Socket struct {
 	// masks, as when e.g. applications repeatedly call poll() with the same
 	// event mask, or blocking accept() / read() / write() / recvmsg() /
 	// sendmsg() / etc., on the same socket.
-	persistentEventMu   sync.Mutex
+	persistentEventMu sync.Mutex `state:"nosave"`
+
+	// +checklocks:persistentEventMu
+	// +checkatomic
 	persistentEventMask atomicbitops.Uint64
-	persistentEntry     waiter.Entry
+
+	// +checklocks:persistentEventMu
+	persistentEntry waiter.Entry
 
 	// fd is the host socket fd. It must have O_NONBLOCK, so that operations
 	// will return EWOULDBLOCK instead of blocking on the host. This allows us to
 	// handle blocking behavior independently in the sentry.
-	fd int
+	fd int `state:"nosave"`
 
 	// recvClosed indicates that the socket has been shutdown for reading
 	// (SHUT_RD or SHUT_RDWR).
+	//
+	// +checkatomic
 	recvClosed atomicbitops.Bool
+
+	// listenBacklog is the backlog passed to the most recent listen(2).
+	//
+	// +checkatomic
+	listenBacklog atomicbitops.Int32
+
+	// savedListener is set by beforeSave if this socket is listening.
+	savedListener *listenerState
 }
 
 var _ = socket.Socket(&Socket{})
@@ -165,6 +180,7 @@ func newSocket(t *kernel.Task, family int, stype linux.SockType, protocol int, f
 		DenyPRead:         true,
 		DenyPWrite:        true,
 		UseDentryMetadata: true,
+		SpecialFile:       true,
 	}); err != nil {
 		fdnotifier.RemoveFD(int32(s.fd))
 		return nil, syserr.FromError(err)
@@ -175,6 +191,9 @@ func newSocket(t *kernel.Task, family int, stype linux.SockType, protocol int, f
 // Release implements vfs.FileDescriptionImpl.Release.
 func (s *Socket) Release(ctx context.Context) {
 	kernel.KernelFromContext(ctx).DeleteSocket(&s.vfsfd)
+	if s.fd < 0 {
+		return
+	}
 	fdnotifier.RemoveFD(int32(s.fd))
 	_ = unix.Close(s.fd)
 }
@@ -186,6 +205,9 @@ func (s *Socket) Epollable() bool {
 
 // Ioctl implements vfs.FileDescriptionImpl.
 func (s *Socket) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args arch.SyscallArguments) (uintptr, error) {
+	if s.fd < 0 {
+		return 0, linuxerr.ECONNRESET
+	}
 	return ioctl(ctx, s.fd, uio, sysno, args)
 }
 
@@ -200,6 +222,10 @@ func (s *Socket) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.Read
 	// TODO(gvisor.dev/issue/2601): Support RWF_NOWAIT.
 	if opts.Flags != 0 {
 		return 0, linuxerr.EOPNOTSUPP
+	}
+
+	if s.fd < 0 {
+		return 0, linuxerr.ECONNRESET
 	}
 
 	reader := hostfd.GetReadWriterAt(int32(s.fd), -1, opts.Flags)
@@ -226,10 +252,34 @@ func (s *Socket) Write(ctx context.Context, src usermem.IOSequence, opts vfs.Wri
 		return 0, linuxerr.EOPNOTSUPP
 	}
 
+	if s.fd < 0 {
+		if s.stype == linux.SOCK_STREAM || s.stype == linux.SOCK_SEQPACKET {
+			if sendSig := linux.SignalNoInfoFuncFromContext(ctx); sendSig != nil {
+				sendSig(linux.SIGPIPE)
+			}
+			return 0, linuxerr.EPIPE
+		}
+		return 0, linuxerr.ECONNRESET
+	}
+
+	if s.isOversizedPing(src.NumBytes()) {
+		return 0, linuxerr.EMSGSIZE
+	}
+
 	writer := hostfd.GetReadWriterAt(int32(s.fd), -1, opts.Flags)
 	defer hostfd.PutReadWriterAt(writer)
 	n, err := src.CopyInTo(ctx, writer)
 	return int64(n), err
+}
+
+// isOversizedPing implements ping_common_sendmsg's size check before accessing
+// the guest buffer, so an invalid buffer cannot replace EMSGSIZE with EFAULT.
+// See Linux net/ipv4/ping.c:
+// https://github.com/torvalds/linux/blob/830b3c68c/net/ipv4/ping.c#L662-L690
+func (s *Socket) isOversizedPing(length int64) bool {
+	return length > 0xffff && s.stype == linux.SOCK_DGRAM &&
+		((s.family == linux.AF_INET && s.protocol == linux.IPPROTO_ICMP) ||
+			(s.family == linux.AF_INET6 && s.protocol == linux.IPPROTO_ICMPV6))
 }
 
 type socketProvider struct {
@@ -303,11 +353,20 @@ func (p *socketProvider) Pair(t *kernel.Task, stype linux.SockType, protocol int
 
 // Readiness implements waiter.Waitable.Readiness.
 func (s *Socket) Readiness(mask waiter.EventMask) waiter.EventMask {
+	if s.fd < 0 {
+		return waiter.EventHUp | waiter.EventErr | waiter.EventRdHUp
+	}
 	return fdnotifier.NonBlockingPoll(int32(s.fd), mask)
 }
 
 // EventRegister implements waiter.Waitable.EventRegister.
+//
+// +checklocksexclude:s.persistentEventMu
 func (s *Socket) EventRegister(e *waiter.Entry) error {
+	if s.fd < 0 {
+		s.queue.EventRegister(e)
+		return nil
+	}
 	if em, pem := e.Mask(), waiter.EventMask(s.persistentEventMask.Load()); em&^pem != 0 {
 		s.persistentEventMu.Lock()
 		pem = waiter.EventMask(s.persistentEventMask.RacyLoad())
@@ -362,6 +421,9 @@ func (s *Socket) eventUnregisterTransient(e *waiter.Entry) {
 
 // Connect implements socket.Socket.Connect.
 func (s *Socket) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr.Error {
+	if s.fd < 0 {
+		return syserr.ErrConnectionAborted
+	}
 	if len(sockaddr) > sizeofSockaddr {
 		sockaddr = sockaddr[:sizeofSockaddr]
 	}
@@ -423,7 +485,12 @@ func (s *Socket) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr
 }
 
 // Accept implements socket.Socket.Accept.
+//
+// +checklocksexclude:s.persistentEventMu
 func (s *Socket) Accept(t *kernel.Task, peerRequested bool, flags int, blocking bool) (int32, linux.SockAddr, uint32, *syserr.Error) {
+	if s.fd < 0 {
+		return 0, nil, 0, syserr.ErrConnectionAborted
+	}
 	var peerAddr linux.SockAddr
 	var peerAddrBuf []byte
 	var peerAddrlen uint32
@@ -484,24 +551,36 @@ func (s *Socket) Accept(t *kernel.Task, peerRequested bool, flags int, blocking 
 
 // Bind implements socket.Socket.Bind.
 func (s *Socket) Bind(_ *kernel.Task, sockaddr []byte) *syserr.Error {
+	if s.fd < 0 {
+		return syserr.ErrConnectionAborted
+	}
 	if len(sockaddr) > sizeofSockaddr {
 		sockaddr = sockaddr[:sizeofSockaddr]
 	}
 
-	_, _, errno := unix.Syscall(unix.SYS_BIND, uintptr(s.fd), uintptr(firstBytePtr(sockaddr)), uintptr(len(sockaddr)))
-	if errno != 0 {
-		return syserr.FromError(errno)
+	if err := bind(s.fd, sockaddr); err != nil {
+		return syserr.FromError(err)
 	}
 	return nil
 }
 
 // Listen implements socket.Socket.Listen.
 func (s *Socket) Listen(_ *kernel.Task, backlog int) *syserr.Error {
-	return syserr.FromError(unix.Listen(s.fd, backlog))
+	if s.fd < 0 {
+		return syserr.ErrConnectionAborted
+	}
+	if err := unix.Listen(s.fd, backlog); err != nil {
+		return syserr.FromError(err)
+	}
+	s.listenBacklog.Store(int32(backlog))
+	return nil
 }
 
 // Shutdown implements socket.Socket.Shutdown.
 func (s *Socket) Shutdown(_ *kernel.Task, how int) *syserr.Error {
+	if s.fd < 0 {
+		return syserr.ErrConnectionAborted
+	}
 	switch how {
 	case unix.SHUT_RD, unix.SHUT_RDWR:
 		// Mark the socket as closed for reading.
@@ -548,16 +627,22 @@ func (s *Socket) recvMsgFromHost(iovs []unix.Iovec, flags int, senderRequested b
 const allowedRecvMsgFlags = unix.MSG_CTRUNC |
 	unix.MSG_DONTWAIT |
 	unix.MSG_ERRQUEUE |
+	unix.MSG_NOSIGNAL |
 	unix.MSG_OOB |
 	unix.MSG_PEEK |
 	unix.MSG_TRUNC |
 	unix.MSG_WAITALL
 
 // RecvMsg implements socket.Socket.RecvMsg.
+//
+// +checklocksexclude:s.persistentEventMu
 func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, haveDeadline bool, deadline ktime.Time, senderRequested bool, controlLen uint64) (int, int, linux.SockAddr, uint32, socket.ControlMessages, *syserr.Error) {
 	// Only allow known and safe flags.
 	if flags&^allowedRecvMsgFlags != 0 {
 		return 0, 0, nil, 0, socket.ControlMessages{}, syserr.ErrInvalidArgument
+	}
+	if s.fd < 0 {
+		return 0, 0, nil, 0, socket.ControlMessages{}, syserr.ErrConnectionReset
 	}
 
 	var senderAddrBuf []byte
@@ -582,7 +667,13 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 				return 0, nil
 			}
 
-			n, msgFlags, senderAddrBuf, controlBuf, err = s.recvMsgFromHost(safemem.IovecsFromBlockSeq(dsts), flags, senderRequested, controlLen)
+			numIovs := dsts.NumBlocks()
+			if s.stype == linux.SOCK_STREAM {
+				// The host rejects more than UIO_MAXIOV iovecs; a short read is fine.
+				numIovs = min(numIovs, hostfd.MaxSendRecvMsgIov)
+			}
+			iovs := safemem.IovecsFromBlockSeqN(dsts, numIovs)
+			n, msgFlags, senderAddrBuf, controlBuf, err = s.recvMsgFromHost(iovs, flags, senderRequested, controlLen)
 			return n, err
 		})
 		return dst.CopyOutFrom(t, recvmsgToBlocks)
@@ -734,6 +825,8 @@ const allowedSendMsgFlags = unix.MSG_DONTWAIT |
 	unix.MSG_OOB
 
 // SendMsg implements socket.Socket.SendMsg.
+//
+// +checklocksexclude:s.persistentEventMu
 func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flags int, haveDeadline bool, deadline ktime.Time, controlMessages socket.ControlMessages) (int, *syserr.Error) {
 	if s.family == linux.AF_PACKET {
 		// Don't allow SendMesg for AF_PACKET.
@@ -743,6 +836,18 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 	// Only allow known and safe flags.
 	if flags&^allowedSendMsgFlags != 0 {
 		return 0, syserr.ErrInvalidArgument
+	}
+
+	if s.fd < 0 {
+		if s.stype == linux.SOCK_STREAM || s.stype == linux.SOCK_SEQPACKET {
+			t.SendSignal(kernel.SignalInfoNoInfo(linux.SIGPIPE, t, t))
+			return 0, syserr.ErrBrokenPipe
+		}
+		return 0, syserr.ErrConnectionReset
+	}
+
+	if s.isOversizedPing(src.NumBytes()) {
+		return 0, syserr.ErrMessageTooLong
 	}
 
 	// If the src is zero-length, call SENDTO directly with a null buffer in
@@ -786,7 +891,12 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 			return uint64(n), nil
 		}
 
-		iovs := safemem.IovecsFromBlockSeq(srcs)
+		numIovs := srcs.NumBlocks()
+		if s.stype == linux.SOCK_STREAM {
+			// The host rejects more than UIO_MAXIOV iovecs; a short write is fine.
+			numIovs = min(numIovs, hostfd.MaxSendRecvMsgIov)
+		}
+		iovs := safemem.IovecsFromBlockSeqN(srcs, numIovs)
 		msg := unix.Msghdr{
 			Iov:    &iovs[0],
 			Iovlen: uint64(len(iovs)),
@@ -840,6 +950,12 @@ func translateIOSyscallError(err error) error {
 
 // State implements socket.Socket.State.
 func (s *Socket) State() uint32 {
+	if s.fd < 0 {
+		if s.stype == linux.SOCK_STREAM {
+			return linux.TCP_CLOSE
+		}
+		return 0
+	}
 	info := linux.TCPInfo{}
 	buf := make([]byte, linux.SizeOfTCPInfo)
 	var err error

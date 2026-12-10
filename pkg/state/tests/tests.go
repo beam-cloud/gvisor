@@ -50,19 +50,44 @@ func checkEqual(root, loadedValue any) bool {
 		return true
 	}
 
-	// Same real for complex numbers.
+	// Apply the same rule to both components of complex numbers.
 	rc64, ok1 := root.(complex64)
-	lc64, ok2 := root.(complex64)
+	lc64, ok2 := loadedValue.(complex64)
 	if ok1 && ok2 {
 		return checkEqual(real(rc64), real(lc64)) && checkEqual(imag(rc64), imag(lc64))
 	}
 	rc128, ok1 := root.(complex128)
-	lc128, ok2 := root.(complex128)
+	lc128, ok2 := loadedValue.(complex128)
 	if ok1 && ok2 {
 		return checkEqual(real(rc128), real(lc128)) && checkEqual(imag(rc128), imag(lc128))
 	}
 
 	return false
+}
+
+// isomorphicCheck, if set, returns an error if the object graphs rooted at
+// the two given pointers are not isomorphic. It is set by the tests.
+var isomorphicCheck func(a, b any) error
+
+// runWithBothEngines runs fn in two subtests, one with the legacy wire engine
+// and one with the graph engine, restoring the previous engine setting after
+// both subtests have run.
+func runWithBothEngines(t *testing.T, fn func(t *testing.T)) {
+	t.Helper()
+	prev := state.GraphEngineEnabled()
+	defer state.EnableGraphEngine(prev)
+	for _, tc := range []struct {
+		name  string
+		graph bool
+	}{
+		{name: "wire", graph: false},
+		{name: "graph", graph: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state.EnableGraphEngine(tc.graph)
+			fn(t)
+		})
+	}
 }
 
 // runTestCases runs a test for each object in objects.
@@ -126,6 +151,13 @@ func runTestCases(t *testing.T, shouldFail bool, prefix string, objects []any) {
 			// Everything went okay. Is that good?
 			if shouldFail {
 				t.Fatalf("This test was expected to fail, but didn't.")
+			}
+
+			// Check that aliasing was preserved as well.
+			if isomorphicCheck != nil {
+				if err := isomorphicCheck(saveObjectPtr.Interface(), loadObjectPtr.Interface()); err != nil {
+					t.Fatalf("Graphs are not isomorphic: %v\n\toriginal: %#v\n\tloaded:   %#v", err, root, loadedValue)
+				}
 			}
 			t.Logf("Load stats:\n%s", loadStats.String())
 
