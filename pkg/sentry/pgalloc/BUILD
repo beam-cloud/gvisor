@@ -184,6 +184,7 @@ go_library(
         "memory_file_mutex.go",
         "pgalloc.go",
         "pgalloc_unsafe.go",
+        "save_background.go",
         "save_restore.go",
         "temp_ref_set.go",
         "unfree_set.go",
@@ -229,6 +230,7 @@ go_test(
         "pagesize_arm64_test.go",
         "pgalloc_64k_test.go",
         "pgalloc_test.go",
+        "save_background_test.go",
         "save_restore_test.go",
     ],
     embed = [":pgalloc"],
@@ -238,6 +240,7 @@ go_test(
         "//pkg/memutil",
         "//pkg/sentry/memmap",
         "//pkg/sentry/state/stateio",
+        "//pkg/sync",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
