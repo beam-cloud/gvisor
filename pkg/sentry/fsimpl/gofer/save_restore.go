@@ -132,10 +132,7 @@ func (d *dentry) prepareSaveDead(ctx context.Context) error {
 		}
 	}
 	if d.inode.isReadHandleOk() || d.inode.isWriteHandleOk() {
-		d.inode.fs.savedDentryRW[d] = savedDentryRW{
-			read:  d.inode.isReadHandleOk(),
-			write: d.inode.isWriteHandleOk(),
-		}
+		d.inode.fs.savedDentryRW[d] = d.inode.handleRequestsForSave()
 	}
 	if d.inode.fs.savedDeletedOpenDentries == nil {
 		d.inode.fs.savedDeletedOpenDentries = make(map[*dentry]struct{})
@@ -185,10 +182,7 @@ func (d *dentry) prepareSaveRecursive(ctx context.Context, opts vfs.PrepareSaveO
 		}
 	}
 	if d.inode.isReadHandleOk() || d.inode.isWriteHandleOk() {
-		d.inode.fs.savedDentryRW[d] = savedDentryRW{
-			read:  d.inode.isReadHandleOk(),
-			write: d.inode.isWriteHandleOk(),
-		}
+		d.inode.fs.savedDentryRW[d] = d.inode.handleRequestsForSave()
 	}
 	d.childrenMu.Lock()
 	defer d.childrenMu.Unlock()

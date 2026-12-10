@@ -1415,7 +1415,16 @@ func (d *dentry) createAndOpenChildLocked(ctx context.Context, rp *vfs.Resolving
 		kgid = auth.KGID(d.inode.gid.Load())
 	}
 
-	child, h, err := d.openCreate(ctx, name, opts.Flags&linux.O_ACCMODE, opts.Mode, creds.FilesystemKUID, kgid, true /* createDentry */)
+	// A file that is created for writing only is opened for reading too if
+	// its handle is shared: see inode.openForReadingToo. The host does not
+	// check the access mode against the permissions of a file that the open
+	// creates.
+	accessFlags := opts.Flags & linux.O_ACCMODE
+	unrequestedRead := accessFlags == linux.O_WRONLY && !d.inode.fs.opts.regularFilesUseSpecialFileFD
+	if unrequestedRead {
+		accessFlags = linux.O_RDWR
+	}
+	child, h, err := d.openCreate(ctx, name, accessFlags, opts.Mode, creds.FilesystemKUID, kgid, true /* createDentry */)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1425,7 +1434,8 @@ func (d *dentry) createAndOpenChildLocked(ctx context.Context, rp *vfs.Resolving
 	if useRegularFileFD {
 		var readable, writable bool
 		child.inode.handleMu.Lock()
-		if vfs.MayReadFileWithOpenFlags(opts.Flags) {
+		child.inode.readHandleUnrequested.Store(unrequestedRead)
+		if vfs.MayReadFileWithOpenFlags(opts.Flags) || unrequestedRead {
 			readable = true
 			if h.fd != -1 {
 				child.inode.readFD = atomicbitops.FromInt32(h.fd)

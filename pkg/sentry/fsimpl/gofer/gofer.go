@@ -1033,6 +1033,15 @@ type inode struct {
 	writeFD  atomicbitops.Int32 `state:"nosave"`
 	mmapFD   atomicbitops.Int32 `state:"nosave"`
 
+	// If this inode represents a regular file, readHandleUnrequested is true
+	// if its handle is readable only because the file was opened for reading
+	// too when it was created or first opened for writing (see
+	// openForReadingToo): nothing has asked for a readable handle and got
+	// one yet, so the file need not be readable when it is restored.
+	// readHandleUnrequested is set with handleMu locked, and cleared with
+	// handleMu locked or read-locked.
+	readHandleUnrequested atomicbitops.Bool `state:"nosave"`
+
 	dataMu sync.RWMutex `state:"nosave"`
 
 	// If this inode represents a regular file that is client-cached, cache
@@ -2402,6 +2411,9 @@ func (d *dentry) ensureSharedHandle(ctx context.Context, read, write, trunc bool
 		// would serialize concurrent opens and block I/O on the file.
 		d.inode.handleMu.RLock()
 		canReuseCurHandle := (!read || d.inode.isReadHandleOk()) && (!write || d.inode.isWriteHandleOk())
+		if canReuseCurHandle && read && d.inode.readHandleUnrequested.Load() {
+			d.inode.readHandleUnrequested.Store(false)
+		}
 		d.inode.handleMu.RUnlock()
 		if canReuseCurHandle {
 			return nil
@@ -2411,6 +2423,9 @@ func (d *dentry) ensureSharedHandle(ctx context.Context, read, write, trunc bool
 	d.inode.handleMu.Lock()
 	needNewHandle := (read && !d.inode.isReadHandleOk()) || (write && !d.inode.isWriteHandleOk()) || trunc
 	if !needNewHandle {
+		if read {
+			d.inode.readHandleUnrequested.Store(false)
+		}
 		d.inode.handleMu.Unlock()
 		// Current handles are sufficient.
 		return nil
@@ -2428,7 +2443,21 @@ func (d *dentry) ensureSharedHandle(ctx context.Context, read, write, trunc bool
 	//		between multiple handles for the same file.
 	openReadable := d.inode.isReadHandleOk() || read
 	openWritable := d.inode.isWriteHandleOk() || write
+	// A file that is written is often read afterwards, as soon as it has
+	// been closed. Open its first handle for reading too, so that this
+	// doesn't take another open.
+	unrequestedRead := write && !openReadable && !d.inode.isWriteHandleOk() && d.inode.openForReadingToo()
+	if unrequestedRead {
+		openReadable = true
+	}
 	h, err := d.openHandle(ctx, openReadable, openWritable, trunc)
+	if err != nil && unrequestedRead {
+		// Nobody has asked for a readable handle, so the open must not
+		// fail for the lack of one, whatever the reason.
+		unrequestedRead = false
+		openReadable = false
+		h, err = d.openHandle(ctx, openReadable, openWritable, trunc)
+	}
 	if linuxerr.Equals(linuxerr.EACCES, err) && (openReadable != read || openWritable != write) {
 		// It may not be possible to use a single handle for both
 		// reading and writing, since permissions on the file may have
@@ -2548,6 +2577,11 @@ func (d *dentry) ensureSharedHandle(ctx context.Context, read, write, trunc bool
 		d.inode.mmapFD.Store(-1)
 	}
 
+	if read {
+		d.inode.readHandleUnrequested.Store(false)
+	} else if unrequestedRead {
+		d.inode.readHandleUnrequested.Store(true)
+	}
 	d.inode.updateHandles(ctx, h, openReadable, openWritable)
 	d.inode.handleMu.Unlock()
 
@@ -2565,6 +2599,31 @@ func (d *dentry) ensureSharedHandle(ctx context.Context, read, write, trunc bool
 	}
 
 	return nil
+}
+
+// openForReadingToo returns true if the first handle of i should be opened
+// for reading as well when it is opened for writing only.
+//
+// Such a handle saves the open that the first reader of the file would
+// otherwise need, which costs more than the first open did: the host has to
+// resolve the control FD's magic link, which it does not cache until it is
+// used. Nothing else changes: writes went to the host file before, and still
+// do.
+func (i *inode) openForReadingToo() bool {
+	// With regularFilesUseSpecialFileFD, each open file description has a
+	// handle of its own, opened as the application asked.
+	return i.isRegularFile() && !i.fs.opts.regularFilesUseSpecialFileFD
+}
+
+// handleRequestsForSave returns which accesses i's handles have to be
+// reopened with after a restore.
+//
+// Precondition: i.handleMu must be locked, or the kernel is paused.
+func (i *inode) handleRequestsForSave() savedDentryRW {
+	return savedDentryRW{
+		read:  i.isReadHandleOk() && !i.readHandleUnrequested.Load(),
+		write: i.isWriteHandleOk(),
+	}
 }
 
 func (d *dentry) syncRemoteFile(ctx context.Context, dataOnly bool) error {

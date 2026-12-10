@@ -17,6 +17,7 @@ package gofer
 import (
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -1002,6 +1003,392 @@ func TestDirectfsOpenHandle(t *testing.T) {
 					t.Errorf("handle shares the control FD's file description: %t, want %t", got, test.shared)
 				}
 			}
+		})
+	}
+}
+
+// directfsTestConnImpl is the gofer of a directfs mount of the host directory
+// dir. All that it does is to hand that directory to the client.
+type directfsTestConnImpl struct {
+	recycledInoConnImpl
+	dir string
+}
+
+// +checklocksread:c.server.renameMu
+// +checklocksexclude:c.fdsMu
+func (s *directfsTestConnImpl) Mount(c *lisafs.Connection, mountNode *lisafs.Node) (*lisafs.ControlFD, lisafs.Statx, int, error) {
+	hostFD, err := unix.Open(s.dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, lisafs.Statx{}, -1, err
+	}
+	controlFD, stat, _, err := s.recycledInoConnImpl.Mount(c, mountNode)
+	return controlFD, stat, hostFD, err
+}
+
+// mountTestDirectfs mounts the host directory dir with directfs and the mount
+// options opts. The credentials that it returns are those of the test
+// process, which can own the files that it creates.
+func mountTestDirectfs(t *testing.T, dir, opts string) (context.Context, *auth.Credentials, *vfs.VirtualFilesystem, vfs.VirtualDentry) {
+	t.Helper()
+	ctx := contexttest.Context(t)
+	rootCreds := auth.CredentialsFromContext(ctx)
+	creds := auth.NewUserCredentials(auth.KUID(unix.Getuid()), auth.KGID(unix.Getgid()), nil, nil, rootCreds.UserNamespace)
+
+	hostProcSelfFD, err := unix.Open("/proc/self/fd", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("opening /proc/self/fd: %v", err)
+	}
+	prev := procSelfFD
+	procSelfFD = hostProcSelfFD
+	t.Cleanup(func() {
+		procSelfFD = prev
+		unix.Close(hostProcSelfFD)
+	})
+
+	serverSock, clientSock, err := unet.SocketPair(false)
+	if err != nil {
+		t.Fatalf("unet.SocketPair: %v", err)
+	}
+	srv := lisafs.NewServer()
+	t.Cleanup(func() { srv.Destroy() })
+	connImpl := &directfsTestConnImpl{dir: dir}
+	connImpl.rootStat = lisafs.Statx{
+		Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO,
+		Mode:     linux.S_IFDIR | 0755,
+		DevMinor: 1,
+		Ino:      1,
+	}
+	conn, err := srv.CreateConnection(serverSock, "/", lisafs.ConnectionOpts{WalkStatSupported: true}, connImpl)
+	if err != nil {
+		clientSock.Close()
+		serverSock.Close()
+		t.Fatalf("srv.CreateConnection: %v", err)
+	}
+	srv.StartConnection(conn)
+	t.Cleanup(func() { srv.Wait() })
+
+	vfsObj := &vfs.VirtualFilesystem{}
+	if err := vfsObj.Init(ctx); err != nil {
+		clientSock.Close()
+		t.Fatalf("vfsObj.Init: %v", err)
+	}
+	t.Cleanup(func() { vfsObj.Release(ctx) })
+	vfsObj.MustRegisterFilesystemType(Name, FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{
+		AllowUserMount: true,
+	})
+
+	sockFD, err := clientSock.Release()
+	if err != nil {
+		t.Fatalf("clientSock.Release: %v", err)
+	}
+	data := fmt.Sprintf("trans=fd,rfdno=%d,wfdno=%d,%s,%s", sockFD, sockFD, moptDirectfs, opts)
+	mntns, err := vfsObj.NewMountNamespace(ctx, rootCreds, "", Name, &vfs.MountOptions{
+		GetFilesystemOptions: vfs.GetFilesystemOptions{
+			Data: data,
+		},
+	}, nil)
+	if err != nil {
+		_ = unix.Close(sockFD)
+		t.Fatalf("NewMountNamespace(%q): %v", data, err)
+	}
+	t.Cleanup(func() { mntns.DecRef(ctx) })
+
+	root := mntns.Root(ctx)
+	t.Cleanup(func() { root.DecRef(ctx) })
+	return ctx, creds, vfsObj, root
+}
+
+// TestHandleOfWrittenFile checks that the handle that the open file
+// descriptions of a regular file share is readable from when the file is
+// created or first opened for writing, so that reading the file afterwards
+// takes no other open, and that the file is not expected to be readable when
+// it is restored unless it was opened for reading.
+func TestHandleOfWrittenFile(t *testing.T) {
+	const contents = "0123456789"
+	for _, mount := range []struct {
+		name string
+		opts string
+		// If perFDHandles is true, each open file description has a handle of
+		// its own.
+		perFDHandles bool
+	}{
+		{name: "exclusive", opts: moptCache + "=" + cacheFSCache},
+		{name: "shared", opts: moptCache + "=" + cacheRemoteRevalidating},
+		{name: "handle per FD", opts: moptCache + "=" + cacheRemoteRevalidating + "," + moptDisableFileHandleSharing, perFDHandles: true},
+	} {
+		t.Run(mount.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx, creds, vfsObj, root := mountTestDirectfs(t, dir, mount.opts)
+			hostProcSelfFD := procSelfFD
+			defer func() { procSelfFD = hostProcSelfFD }()
+
+			open := func(t *testing.T, name string, flags uint32, mode linux.FileMode) *vfs.FileDescription {
+				t.Helper()
+				pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(name)}
+				fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: flags, Mode: mode})
+				if err != nil {
+					t.Fatalf("OpenAt(%q, %#o): %v", name, flags, err)
+				}
+				return fd
+			}
+			write := func(t *testing.T, fd *vfs.FileDescription, name string) {
+				t.Helper()
+				if n, err := fd.Write(ctx, usermem.BytesIOSequence([]byte(contents)), vfs.WriteOptions{}); err != nil || n != int64(len(contents)) {
+					t.Errorf("Write() = (%d, %v), want (%d, nil)", n, err, len(contents))
+				}
+				// What is written goes to the host file, not to a cache.
+				if got, err := os.ReadFile(dir + "/" + name); err != nil || string(got) != contents {
+					t.Errorf("host file contains %q, %v; want %q", got, err, contents)
+				}
+			}
+			createOnHost := func(t *testing.T, name string, mode os.FileMode) {
+				t.Helper()
+				if err := os.WriteFile(dir+"/"+name, []byte(contents), 0644); err != nil {
+					t.Fatalf("creating %q: %v", name, err)
+				}
+				if err := os.Chmod(dir+"/"+name, mode); err != nil {
+					t.Fatalf("chmod(%q): %v", name, err)
+				}
+			}
+			// mayReadAnyFile is true if the host lets the test read files
+			// whose mode forbids it, as it lets the sandbox of a container.
+			createOnHost(t, "probe", 0200)
+			mayReadAnyFile := false
+			if hostFD, err := unix.Open(dir+"/probe", unix.O_RDONLY|unix.O_CLOEXEC, 0); err == nil {
+				unix.Close(hostFD)
+				mayReadAnyFile = true
+			}
+			// These checks don't end the test: a file description that is
+			// left open keeps the mount, for which the test would wait.
+			accessMode := func(t *testing.T, hostFD int32) int {
+				t.Helper()
+				flags, err := unix.FcntlInt(uintptr(hostFD), unix.F_GETFL, 0)
+				if err != nil {
+					t.Errorf("fcntl(%d, F_GETFL): %v", hostFD, err)
+					return -1
+				}
+				return flags & unix.O_ACCMODE
+			}
+			// checkHandles checks the handles of fd's file, which open file
+			// descriptions with the accesses in requested have asked for.
+			checkHandles := func(t *testing.T, fd *vfs.FileDescription, wantAccessMode int, requested savedDentryRW) {
+				t.Helper()
+				i := fd.Dentry().Impl().(*dentry).inode
+				i.handleMu.RLock()
+				defer i.handleMu.RUnlock()
+				readFD, writeFD, mmapFD := i.readFD.RacyLoad(), i.writeFD.RacyLoad(), i.mmapFD.RacyLoad()
+				switch wantAccessMode {
+				case unix.O_RDWR:
+					if readFD < 0 || writeFD != readFD || mmapFD != readFD {
+						t.Errorf("handles: readFD = %d, writeFD = %d, mmapFD = %d; want one FD", readFD, writeFD, mmapFD)
+					} else if got := accessMode(t, readFD); got != unix.O_RDWR {
+						t.Errorf("handle has access mode %#o, want O_RDWR", got)
+					}
+				case unix.O_WRONLY:
+					if readFD >= 0 || writeFD < 0 || mmapFD >= 0 {
+						t.Errorf("handles: readFD = %d, writeFD = %d, mmapFD = %d; want only writeFD", readFD, writeFD, mmapFD)
+					} else if got := accessMode(t, writeFD); got != unix.O_WRONLY {
+						t.Errorf("handle has access mode %#o, want O_WRONLY", got)
+					}
+				case unix.O_RDONLY:
+					if readFD < 0 || writeFD >= 0 || mmapFD != readFD {
+						t.Errorf("handles: readFD = %d, writeFD = %d, mmapFD = %d; want only readFD", readFD, writeFD, mmapFD)
+					} else if got := accessMode(t, readFD); got != unix.O_RDONLY {
+						t.Errorf("handle has access mode %#o, want O_RDONLY", got)
+					}
+				}
+				if got := i.handleRequestsForSave(); got != requested {
+					t.Errorf("handles to reopen after a restore: %+v, want %+v", got, requested)
+				}
+				if i.readHandleUnrequested.Load() && readFD < 0 {
+					t.Errorf("a handle that is not readable is marked as readable without a request")
+				}
+			}
+			// readWithoutOpening reads the file through a new open file
+			// description, for which the host must not open anything: without
+			// procfs, it cannot. It returns the host FD of the file's handle,
+			// which the file description has now asked for.
+			readWithoutOpening := func(t *testing.T, name, want string) int32 {
+				t.Helper()
+				procSelfFD = -1
+				defer func() { procSelfFD = hostProcSelfFD }()
+				fd := open(t, name, linux.O_RDONLY, 0)
+				defer fd.DecRef(ctx)
+				buf := make([]byte, len(contents)+1)
+				n, err := fd.Read(ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{})
+				if got := string(buf[:n]); got != want {
+					t.Errorf("Read() = (%q, %v), want %q", got, err, want)
+				}
+				checkHandles(t, fd, unix.O_RDWR, savedDentryRW{read: true, write: true})
+				return fd.Dentry().Impl().(*dentry).inode.readFD.Load()
+			}
+
+			if mount.perFDHandles {
+				// Each handle is opened as the application asked.
+				for _, test := range []struct {
+					name  string
+					flags uint32
+				}{
+					{name: "created", flags: linux.O_CREAT | linux.O_EXCL | linux.O_WRONLY},
+					{name: "existing", flags: linux.O_WRONLY},
+				} {
+					if test.flags&linux.O_CREAT == 0 {
+						createOnHost(t, test.name, 0644)
+					}
+					fd := open(t, test.name, test.flags, 0644)
+					defer fd.DecRef(ctx)
+					if got := accessMode(t, fd.Impl().(*specialFileFD).handle.fd); got != unix.O_WRONLY {
+						t.Errorf("%s: handle has access mode %#o, want O_WRONLY", test.name, got)
+					}
+					i := fd.Dentry().Impl().(*dentry).inode
+					if readFD, writeFD := i.readFD.Load(), i.writeFD.Load(); readFD >= 0 || writeFD >= 0 {
+						t.Errorf("%s: the file has shared handles: readFD = %d, writeFD = %d", test.name, readFD, writeFD)
+					}
+				}
+				return
+			}
+
+			t.Run("created for writing", func(t *testing.T) {
+				fd := open(t, "created", linux.O_CREAT|linux.O_EXCL|linux.O_WRONLY, 0644)
+				write(t, fd, "created")
+				checkHandles(t, fd, unix.O_RDWR, savedDentryRW{write: true})
+				handleFD := fd.Dentry().Impl().(*dentry).inode.readFD.Load()
+				fd.DecRef(ctx)
+
+				if got := readWithoutOpening(t, "created", contents); got != handleFD {
+					t.Errorf("the handle changed from FD %d to FD %d", handleFD, got)
+				}
+			})
+			t.Run("created for writing, not readable", func(t *testing.T) {
+				// The host does not hold the mode of a file against the open
+				// that creates it.
+				fd := open(t, "created-unreadable", linux.O_CREAT|linux.O_EXCL|linux.O_WRONLY, 0200)
+				defer fd.DecRef(ctx)
+				if n, err := fd.Write(ctx, usermem.BytesIOSequence([]byte(contents)), vfs.WriteOptions{}); err != nil || n != int64(len(contents)) {
+					t.Errorf("Write() = (%d, %v), want (%d, nil)", n, err, len(contents))
+				}
+				checkHandles(t, fd, unix.O_RDWR, savedDentryRW{write: true})
+				buf := make([]byte, len(contents))
+				d := fd.Dentry().Impl().(*dentry)
+				handleFD := d.inode.readFD.Load()
+				if n, err := unix.Pread(int(handleFD), buf, 0); err != nil || string(buf[:n]) != contents {
+					t.Errorf("pread(handle) = %q, %v; want %q", buf[:n], err, contents)
+				}
+				if mayReadAnyFile {
+					return
+				}
+				// A reader that the host turns away changes nothing: the
+				// handle is still one that nothing has asked to read from.
+				if err := d.ensureSharedHandle(ctx, true /* read */, false /* write */, true /* trunc */); !errors.Is(err, unix.EACCES) {
+					t.Errorf("ensureSharedHandle(): %v, want EACCES", err)
+				}
+				checkHandles(t, fd, unix.O_RDWR, savedDentryRW{write: true})
+				if got := d.inode.readFD.Load(); got != handleFD {
+					t.Errorf("the handle changed from FD %d to FD %d", handleFD, got)
+				}
+				if n, err := unix.Pread(int(handleFD), buf, 0); err != nil || string(buf[:n]) != contents {
+					t.Errorf("pread(handle) = %q, %v; want %q", buf[:n], err, contents)
+				}
+			})
+			t.Run("created for reading and writing", func(t *testing.T) {
+				fd := open(t, "created-rw", linux.O_CREAT|linux.O_EXCL|linux.O_RDWR, 0644)
+				defer fd.DecRef(ctx)
+				write(t, fd, "created-rw")
+				checkHandles(t, fd, unix.O_RDWR, savedDentryRW{read: true, write: true})
+			})
+			t.Run("created for reading", func(t *testing.T) {
+				fd := open(t, "created-ro", linux.O_CREAT|linux.O_EXCL|linux.O_RDONLY, 0644)
+				defer fd.DecRef(ctx)
+				checkHandles(t, fd, unix.O_RDONLY, savedDentryRW{read: true})
+			})
+			t.Run("opened for writing", func(t *testing.T) {
+				createOnHost(t, "existing", 0644)
+				fd := open(t, "existing", linux.O_WRONLY, 0)
+				checkHandles(t, fd, unix.O_RDWR, savedDentryRW{write: true})
+				fd.DecRef(ctx)
+				readWithoutOpening(t, "existing", contents)
+			})
+			t.Run("opened for writing and truncated", func(t *testing.T) {
+				createOnHost(t, "truncated", 0644)
+				fd := open(t, "truncated", linux.O_WRONLY|linux.O_TRUNC, 0)
+				checkHandles(t, fd, unix.O_RDWR, savedDentryRW{write: true})
+				fd.DecRef(ctx)
+				if got, err := os.ReadFile(dir + "/truncated"); err != nil || len(got) != 0 {
+					t.Errorf("host file contains %q, %v; want nothing", got, err)
+				}
+				// Truncating the file again opens it again, as before.
+				fd = open(t, "truncated", linux.O_WRONLY|linux.O_TRUNC, 0)
+				checkHandles(t, fd, unix.O_RDWR, savedDentryRW{write: true})
+				fd.DecRef(ctx)
+				// So does a reader that truncates the file, which makes the
+				// handle one that has been asked for.
+				fd = open(t, "truncated", linux.O_RDONLY|linux.O_TRUNC, 0)
+				defer fd.DecRef(ctx)
+				checkHandles(t, fd, unix.O_RDWR, savedDentryRW{read: true, write: true})
+			})
+			t.Run("opened for nothing", func(t *testing.T) {
+				createOnHost(t, "unopened", 0644)
+				fd := open(t, "unopened", linux.O_PATH, 0)
+				defer fd.DecRef(ctx)
+				d := fd.Dentry().Impl().(*dentry)
+				// Only a truncation makes ensureSharedHandle open the file
+				// then, which leaves no handle.
+				if err := d.ensureSharedHandle(ctx, false /* read */, false /* write */, true /* trunc */); err != nil {
+					t.Errorf("ensureSharedHandle(): %v", err)
+				}
+				if got, err := os.ReadFile(dir + "/unopened"); err != nil || len(got) != 0 {
+					t.Errorf("host file contains %q, %v; want nothing", got, err)
+				}
+				if readFD, writeFD := d.inode.readFD.Load(), d.inode.writeFD.Load(); readFD >= 0 || writeFD >= 0 {
+					t.Errorf("handles: readFD = %d, writeFD = %d; want none", readFD, writeFD)
+				}
+				if got := d.inode.handleRequestsForSave(); got != (savedDentryRW{}) {
+					t.Errorf("handles to reopen after a restore: %+v, want none", got)
+				}
+			})
+			t.Run("opened for reading, then for writing", func(t *testing.T) {
+				createOnHost(t, "read-first", 0644)
+				rfd := open(t, "read-first", linux.O_RDONLY, 0)
+				defer rfd.DecRef(ctx)
+				checkHandles(t, rfd, unix.O_RDONLY, savedDentryRW{read: true})
+				wfd := open(t, "read-first", linux.O_WRONLY, 0)
+				defer wfd.DecRef(ctx)
+				checkHandles(t, wfd, unix.O_RDWR, savedDentryRW{read: true, write: true})
+			})
+			t.Run("opened for writing, not readable", func(t *testing.T) {
+				if mayReadAnyFile {
+					t.Skip("the test may read any file")
+				}
+				createOnHost(t, "unreadable", 0200)
+				// As when the file is restored where it can't be read.
+				fd := open(t, "unreadable", linux.O_WRONLY, 0)
+				defer fd.DecRef(ctx)
+				checkHandles(t, fd, unix.O_WRONLY, savedDentryRW{write: true})
+				if _, err := fd.PWrite(ctx, usermem.BytesIOSequence([]byte("abc")), 0, vfs.WriteOptions{}); err != nil {
+					t.Errorf("PWrite(): %v", err)
+				}
+				if got, err := os.ReadFile(dir + "/unreadable"); err == nil {
+					t.Errorf("host file is readable: %q", got)
+				}
+				// Only the first handle of a file is opened for reading too:
+				// a truncation opens the file as before, even once it could
+				// be read.
+				if err := os.Chmod(dir+"/unreadable", 0600); err != nil {
+					t.Fatalf("chmod: %v", err)
+				}
+				tfd := open(t, "unreadable", linux.O_WRONLY|linux.O_TRUNC, 0)
+				defer tfd.DecRef(ctx)
+				checkHandles(t, tfd, unix.O_WRONLY, savedDentryRW{write: true})
+				if got, err := os.ReadFile(dir + "/unreadable"); err != nil || len(got) != 0 {
+					t.Errorf("host file contains %q, %v; want nothing", got, err)
+				}
+				// A reader then gets a handle for both, as before.
+				d := fd.Dentry().Impl().(*dentry)
+				if err := d.ensureSharedHandle(ctx, true /* read */, false /* write */, false /* trunc */); err != nil {
+					t.Errorf("ensureSharedHandle(): %v", err)
+				}
+				checkHandles(t, fd, unix.O_RDWR, savedDentryRW{read: true, write: true})
+			})
 		})
 	}
 }
