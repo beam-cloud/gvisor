@@ -46,6 +46,10 @@ type Checkpoint struct {
 	splitFSCheckpointPaths    pathVar
 	stateEngine               optionalStateEnginePolicy
 
+	// waitForExit indicates that the command should not return until the
+	// sandbox has exited, if the container is not left running.
+	waitForExit bool
+
 	// direct indicates whether O_DIRECT should be used for writing the
 	// checkpoint pages file. It bypasses the kernel page cache. It is beneficial
 	// if the checkpoint files are not expected to be read again on this host.
@@ -73,6 +77,7 @@ func (*Checkpoint) Usage() string {
 func (c *Checkpoint) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.imagePath, "image-path", "", "directory path to saved container image")
 	f.BoolVar(&c.leaveRunning, "leave-running", false, "restart the container after checkpointing")
+	f.BoolVar(&c.waitForExit, "wait-for-exit", false, "without -leave-running, return only once the sandbox has exited. By default the command returns as soon as the image is complete, while the sandbox is still releasing its memory, which takes time in proportion to it.")
 	f.Var(newCheckpointCompressionValue(statefile.CompressionLevelDefault, &c.compression), "compression", "compress checkpoint image on disk. Values: none|flate-best-speed.")
 	f.BoolVar(&c.excludeCommittedZeroPages, "exclude-committed-zero-pages", true, "exclude committed zero-filled pages from checkpoint")
 	f.BoolVar(&c.direct, "direct", false, "use O_DIRECT for writing checkpoint pages file. Needs a sandbox that started with the runsc flag --checkpointable=directio.")
@@ -133,6 +138,7 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 		SaveRestoreExecContainerID: cont.ID,
 		SplitFSCheckpointPaths:     c.splitFSCheckpointPaths.targets,
 		StateEngine:                c.stateEngine.ptr(),
+		SkipWaitForExit:            !c.waitForExit,
 	}
 
 	if err := cont.Checkpoint(conf, c.imagePath, opts); err != nil {
