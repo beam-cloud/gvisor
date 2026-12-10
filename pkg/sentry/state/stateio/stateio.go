@@ -259,6 +259,33 @@ type AsyncWriter interface {
 	Finalize() error
 }
 
+// AsyncOffsetWriter is implemented by AsyncWriters that can also write at
+// explicit offsets, rather than only appending. An AsyncOffsetWriter for which
+// NeedRegisterSourceFD() returns false is required for background page saving
+// (see pgalloc.NewBackgroundPagesFileSave), which writes pages in a different
+// order from that in which they are stored.
+//
+// AddWriteAt and AddWritevAt are subject to the same rules as AddWrite and
+// AddWritev. Callers must not use both kinds of write on one AsyncWriter, must
+// not write any byte more than once, and must have written every byte up to
+// the end of the file before calling Finalize.
+type AsyncOffsetWriter interface {
+	AsyncWriter
+
+	// AddWriteAt enqueues a write of src to the file at the given offset.
+	//
+	// Preconditions: As for AsyncWriter.AddWrite.
+	AddWriteAt(id int, off int64, src []byte)
+
+	// AddWritevAt enqueues a write of size total from srcs to the file at the
+	// given offset. The AsyncOffsetWriter may retain srcs until the
+	// corresponding completion is returned by Wait; neither the caller nor the
+	// AsyncOffsetWriter may mutate srcs during this time.
+	//
+	// Preconditions: As for AsyncWriter.AddWritev.
+	AddWritevAt(id int, off int64, total uint64, srcs []unix.Iovec)
+}
+
 // DestinationFile represents a file that has been registered for reads from an
 // AsyncReader.
 type DestinationFile any
