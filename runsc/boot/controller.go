@@ -344,10 +344,82 @@ func (cm *containerManager) ExecuteAsync(args *control.ExecArgs, pid *int32) err
 // Checkpoint pauses a sandbox and saves its state.
 func (cm *containerManager) Checkpoint(o *controlapi.SaveOpts, _ *struct{}) error {
 	log.Debugf("containerManager.Checkpoint")
+	if o.BackgroundPages {
+		return fmt.Errorf("%s must be used to save pages in the background", sentryapi.ContMgrCheckpointBackground)
+	}
 	o.RunscVersion = version.Version()
 	cm.l.lifecycleCPUs.hold()
 	defer cm.l.lifecycleCPUs.release()
 	return cm.l.save(o)
+}
+
+// CheckpointBackground pauses a sandbox and saves its state, except for most
+// of the pages file, which is written after the sandbox has resumed and
+// CheckpointBackground has returned. The checkpoint is not complete until
+// WaitBackgroundSave has returned nil for o.BackgroundPagesToken.
+func (cm *containerManager) CheckpointBackground(o *controlapi.SaveOpts, _ *struct{}) error {
+	log.Debugf("containerManager.CheckpointBackground")
+	if !o.BackgroundPages || o.BackgroundPagesToken == "" {
+		return fmt.Errorf("%s requires BackgroundPages and BackgroundPagesToken", sentryapi.ContMgrCheckpointBackground)
+	}
+	o.RunscVersion = version.Version()
+	cm.l.lifecycleCPUs.hold()
+	defer cm.l.lifecycleCPUs.release()
+	bg, err := cm.l.saveBackground(o)
+	if err != nil {
+		return err
+	}
+	if bg == nil {
+		// Unreachable: saving succeeded with o.BackgroundPages set.
+		return fmt.Errorf("checkpoint was saved, but not in the background")
+	}
+	log.Infof("Checkpoint is being completed by background page save %d", bg.ID)
+	return nil
+}
+
+// errBackgroundSaveCanceledByRequest is the error with which a background
+// page save fails when sentryapi.WaitBackgroundSaveArgs.Cancel is set.
+var errBackgroundSaveCanceledByRequest = errors.New("background page save canceled by request")
+
+// WaitBackgroundSave waits for the save that was started by
+// CheckpointBackground with the given token to end. The checkpoint is
+// complete if and only if it returns nil and res.Failure is empty.
+func (cm *containerManager) WaitBackgroundSave(args *sentryapi.WaitBackgroundSaveArgs, res *sentryapi.BackgroundSaveResult) error {
+	log.Debugf("containerManager.WaitBackgroundSave, cancel: %t", args.Cancel)
+	bg := cm.l.k.BackgroundPageSave()
+	if bg == nil || args.Token == "" || bg.Token != args.Token {
+		// Only the most recent background save can still succeed: starting
+		// a save cancels the one before it.
+		return fmt.Errorf("checkpoint is not being completed by this sandbox; it has been superseded by a later checkpoint, or was started by a different sandbox")
+	}
+	if args.Cancel {
+		bg.Cancel(errBackgroundSaveCanceledByRequest)
+	}
+	<-bg.Done()
+	stats := bg.Stats()
+	*res = sentryapi.BackgroundSaveResult{
+		StoppedBytes:     stats.StoppedBytes,
+		BackgroundBytes:  stats.BackgroundBytes,
+		ReplacedBytes:    stats.OrphanedBytes,
+		PeakHeldBytes:    stats.PeakOrphanBytes,
+		StoppedMillis:    stats.StoppedDuration.Milliseconds(),
+		BackgroundMillis: stats.BackgroundDuration.Milliseconds(),
+	}
+	if err := bg.Err(); err != nil {
+		res.Error = err.Error()
+		switch {
+		case errors.Is(err, pgalloc.ErrBackgroundSaveOverBudget):
+			res.Failure = sentryapi.BackgroundSaveFailureMemory
+		case errors.Is(err, errBackgroundSaveCanceledByRequest):
+			res.Failure = sentryapi.BackgroundSaveFailureCanceled
+		case errors.Is(err, kernel.ErrBackgroundPageSaveSuperseded):
+			res.Failure = sentryapi.BackgroundSaveFailureSuperseded
+		default:
+			res.Failure = sentryapi.BackgroundSaveFailureError
+		}
+	}
+	log.Debugf("containerManager.WaitBackgroundSave done, save %d: %+v", bg.ID, *res)
+	return nil
 }
 
 // PortForward initiates a port forward to the container.

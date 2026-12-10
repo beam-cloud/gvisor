@@ -290,6 +290,11 @@ type Loader struct {
 	// Lock order: saveMu is taken before mu.
 	saveMu sync.Mutex
 
+	// postResumeWg tracks the post-resume work of the most recent save that
+	// resumed the sandbox, which runs after that save has returned; see
+	// Loader.postResume. It is added to and waited for with saveMu held.
+	postResumeWg sync.WaitGroup
+
 	// mu guards the fields below.
 	mu sync.Mutex
 

@@ -17,6 +17,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"time"
 
@@ -56,6 +57,12 @@ type Checkpoint struct {
 	// For example, if the checkpoint files will be stored on a network block
 	// device, which will be detached after the checkpoint is done.
 	direct bool
+
+	// backgroundPages indicates that the container should resume before most
+	// of the pages file has been written. backgroundPagesMemoryMB bounds the
+	// extra memory that this may use.
+	backgroundPages         bool
+	backgroundPagesMemoryMB int64
 }
 
 // Name implements subcommands.Command.Name.
@@ -89,6 +96,8 @@ func (c *Checkpoint) SetFlags(f *flag.FlagSet) {
 	c.splitFSCheckpointPaths.defaultPrefix = checkpointfiles.FSCheckpointDir
 	f.Var(&c.splitFSCheckpointPaths, "fs-checkpoint-paths", `[<prefix>=][<container>:]<path> target to include in the filesystem checkpoint (can be repeated). <prefix> defaults to "fs". The files are written to --image-path as <prefix>_*, or into a <prefix>/ subdirectory if <prefix> ends with "/". Paths containing "=" require an explicit prefix. For capturing all of tmpfs, the path should be "all-tmpfs".`)
 	f.Var(&c.stateEngine, "state-engine", "override the sandbox's boot-time state serialization engine for this checkpoint. Values: wire|graph.")
+	f.BoolVar(&c.backgroundPages, "background-pages", false, "resume the container before most of its memory has been written to the image, and write it while the container runs. The image can't be restored until 'runsc wait -background-save <image-path>' has succeeded. Requires -leave-running and -compression=none.")
+	f.Int64Var(&c.backgroundPagesMemoryMB, "background-pages-memory-mb", -1, "with -background-pages, how much more memory (in MiB) the sandbox may use for the save than its memory limit or, if it has none, than the application is using when the save begins. The memory is used to keep pages that the application replaces or frees before they have been written. The save fails, and the application is not affected, when more would be needed. Negative means 0 if the sandbox has a memory limit, and unlimited otherwise.")
 
 	// Unimplemented flags necessary for compatibility with docker.
 	var wp string
@@ -139,6 +148,14 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 		SplitFSCheckpointPaths:     c.splitFSCheckpointPaths.targets,
 		StateEngine:                c.stateEngine.ptr(),
 		SkipWaitForExit:            !c.waitForExit,
+		BackgroundPages:            c.backgroundPages,
+		BackgroundPagesMemory:      -1,
+	}
+	if c.backgroundPagesMemoryMB >= 0 {
+		if c.backgroundPagesMemoryMB > math.MaxInt64>>20 {
+			util.Fatalf("background-pages-memory-mb is too large")
+		}
+		opts.BackgroundPagesMemory = c.backgroundPagesMemoryMB << 20
 	}
 
 	if err := cont.Checkpoint(conf, c.imagePath, opts); err != nil {

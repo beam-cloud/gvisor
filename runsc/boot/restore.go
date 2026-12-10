@@ -908,17 +908,27 @@ func tscOffsetFromSnapshot(baseCycle, baseFreq, baseRealtime, curCycle, curRealt
 }
 
 func (l *Loader) save(o *controlapi.SaveOpts) error {
+	_, err := l.saveBackground(o)
+	return err
+}
+
+// saveBackground is save, except that it also returns the save that is
+// completing the pages file in the background if o.BackgroundPages is true.
+func (l *Loader) saveBackground(o *controlapi.SaveOpts) (*kernel.BackgroundPageSave, error) {
 	saveOpts, err := control.ConvertToStateSaveOpts(o)
 	if err != nil {
 		l.k.OnCheckpointAttempt(err)
 		if len(o.SplitFSCheckpointPaths) > 0 {
 			l.k.SignalAllFSSaveWaiters(err)
 		}
-		return err
+		return nil, err
 	}
 	defer saveOpts.Close()
 
-	return l.saveWithOpts(saveOpts, &o.ExecOpts)
+	if err := l.saveWithOpts(saveOpts, &o.ExecOpts); err != nil {
+		return nil, err
+	}
+	return saveOpts.BackgroundSave, nil
 }
 
 // saveWithOpts saves the kernel with the given options.
@@ -928,11 +938,24 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	l.saveMu.Lock()
 	defer l.saveMu.Unlock()
 
+	// The post-resume work of the previous save undoes what control.Save did
+	// to the application before saving it, such as checkpointing its CUDA
+	// state. Let it finish before doing that again.
+	l.postResumeWg.Wait()
+
 	hasFSSave := saveOpts.FSSaveOpts != nil
+	// saveStarted is true once control.Save may have changed the application
+	// in ways that post-resume work undoes.
+	saveStarted := false
 	defer func() {
 		// This closure is required to capture the final value of err.
-		if err == nil && saveOpts.Resume {
-			go l.postResume()
+		if saveOpts.Resume && (err == nil || saveStarted) {
+			// Do this even if saving failed: the application is running
+			// again, and what control.Save did to it must be undone, or it
+			// remains unusable (CUDA processes stay checkpointed, for
+			// example).
+			l.postResumeWg.Add(1)
+			go l.postResume(err)
 		} else {
 			l.k.OnCheckpointAttempt(err)
 		}
@@ -981,13 +1004,24 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	}
 
 	defer l.stopIfKilled()
+	saveStarted = true
 	return control.Save(l.k, l.watchdog, saveOpts, execOpts)
 }
 
 // postResume runs post-resume work and then completes the checkpoint attempt.
-func (l *Loader) postResume() {
+// saveErr is the error with which saving failed, if it did.
+func (l *Loader) postResume(saveErr error) {
+	defer l.postResumeWg.Done()
 	err := control.PostResume(l.k, nil)
-	l.k.OnCheckpointAttempt(err)
+	if saveErr != nil {
+		if err != nil {
+			l.k.OnCheckpointAttempt(fmt.Errorf("%w; resuming after the failed save also failed: %v", saveErr, err))
+		} else {
+			l.k.OnCheckpointAttempt(saveErr)
+		}
+	} else {
+		l.k.OnCheckpointAttempt(err)
+	}
 	if err != nil {
 		log.Warningf("Killing the sandbox after post resume work failed: %v", err)
 		l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))

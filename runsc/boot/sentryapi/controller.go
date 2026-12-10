@@ -91,6 +91,13 @@ const ContMgrExecuteAsync = "containerManager.ExecuteAsync"
 // ContMgrCheckpoint checkpoints a container.
 const ContMgrCheckpoint = "containerManager.Checkpoint"
 
+// ContMgrCheckpointBackground checkpoints a container, completing the
+// checkpoint's pages file after the sandbox has resumed. It is a separate
+// method from ContMgrCheckpoint so that sandboxes that can't do this fail the
+// request, rather than keeping the sandbox stopped until the whole pages file
+// has been written.
+const ContMgrCheckpointBackground = "containerManager.CheckpointBackground"
+
 // ContMgrPortForward starts port forwarding with the sandbox.
 const ContMgrPortForward = "containerManager.PortForward"
 
@@ -169,6 +176,70 @@ type WaitPIDArgs struct {
 
 // ContMgrWaitCheckpoint waits for the next Kernel checkpoint to complete.
 const ContMgrWaitCheckpoint = "containerManager.WaitCheckpoint"
+
+// ContMgrWaitBackgroundSave waits for a checkpoint that was started by
+// ContMgrCheckpointBackground to be complete.
+const ContMgrWaitBackgroundSave = "containerManager.WaitBackgroundSave"
+
+// WaitBackgroundSaveArgs holds arguments to ContMgrWaitBackgroundSave.
+type WaitBackgroundSaveArgs struct {
+	// Token is the controlapi.SaveOpts.BackgroundPagesToken of the checkpoint
+	// to wait for.
+	Token string `json:"token"`
+
+	// If Cancel is true, make the save fail unless it has already ended,
+	// rather than waiting for it to complete.
+	Cancel bool `json:"cancel"`
+}
+
+// Values of BackgroundSaveResult.Failure.
+const (
+	// BackgroundSaveFailureMemory means that the save was canceled because
+	// the application needed the memory that was being kept for it: the
+	// application replaced or freed more memory, before it had been written,
+	// than controlapi.SaveOpts.BackgroundPagesMemory allowed for.
+	BackgroundSaveFailureMemory = "memory"
+
+	// BackgroundSaveFailureCanceled means that the save was canceled by
+	// WaitBackgroundSaveArgs.Cancel.
+	BackgroundSaveFailureCanceled = "canceled"
+
+	// BackgroundSaveFailureSuperseded means that the save was canceled
+	// because another save was started.
+	BackgroundSaveFailureSuperseded = "superseded"
+
+	// BackgroundSaveFailureError means that the save failed for another
+	// reason, such as an error writing the pages file.
+	BackgroundSaveFailureError = "error"
+)
+
+// BackgroundSaveResult describes a background page save that has ended.
+type BackgroundSaveResult struct {
+	// Failure is empty if the checkpoint is complete. Otherwise the
+	// checkpoint is not complete and never will be, Failure is one of the
+	// BackgroundSaveFailure constants, and Error says what happened.
+	Failure string `json:"failure,omitempty"`
+	Error   string `json:"error,omitempty"`
+
+	// StoppedBytes and BackgroundBytes are the number of bytes of pages that
+	// were to be written while the sandbox was stopped, and after it had
+	// resumed.
+	StoppedBytes    uint64 `json:"stoppedBytes"`
+	BackgroundBytes uint64 `json:"backgroundBytes"`
+
+	// ReplacedBytes is the number of bytes of pages that the application
+	// replaced or freed before they were written, which were then kept
+	// allocated only for the save. PeakHeldBytes is the largest amount of
+	// memory that was kept so at a time.
+	ReplacedBytes uint64 `json:"replacedBytes"`
+	PeakHeldBytes uint64 `json:"peakHeldBytes"`
+
+	// StoppedMillis is the time for which the sandbox was stopped to write
+	// pages. BackgroundMillis is the time for which the save continued after
+	// that.
+	StoppedMillis    int64 `json:"stoppedMillis"`
+	BackgroundMillis int64 `json:"backgroundMillis"`
+}
 
 // ContMgrWaitRestore waits for the Kernel restore to complete.
 const ContMgrWaitRestore = "containerManager.WaitRestore"
