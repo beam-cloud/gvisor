@@ -63,6 +63,14 @@ go_test(
     deps = ["//pkg/test/testutil"],
 )
 
+go_test(
+    name = "prewarmer_fdtable_size_test",
+    size = "small",
+    srcs = ["prewarmer_fdtable_size_test.go"],
+    data = [":prewarmer_binary"],
+    deps = ["//pkg/test/testutil"],
+)
+
 go_binary(
     name = "fdtable_expander",
     srcs = ["fdtable_expander.go"],

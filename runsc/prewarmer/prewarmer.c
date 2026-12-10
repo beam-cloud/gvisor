@@ -91,6 +91,19 @@
 // previous value of this constant was committing this exact wastefulness).
 #define PREWARM_MIN_FD (STARTING_STDIO_FD + 2)
 
+// The FD number that the prewarmed fdtable accommodates when the limit on
+// open files allows it, which makes the host kernel FD table one of 65536
+// slots. That is for the files of the application rather than for the Sentry
+// itself: with directfs, the Sentry holds one or two host FDs for each file
+// that the application has open or that is in a dentry cache. An application
+// that reads thousands of files when it starts (say, an interpreter that
+// imports its libraries) would otherwise have the Sentry grow the table each
+// time the number of FDs passes a power of 2, and wait for an RCU grace
+// period in the middle of the application's open() or stat() every time.
+// A table of this size takes about 0.5MiB of host kernel memory (8 bytes and
+// 3 bits per slot).
+#define PREWARM_APP_FD 65535
+
 // The flag that enables core tagging, as serialized by `config.Config.ToFlags`
 // in `runsc/config/flags.go`.
 #define CORE_TAGS_FLAG "--enable-core-tags=true"
@@ -160,28 +173,41 @@ static void write_stderr(const char* s) {
 }
 
 // Forces the host kernel to grow the FD table to allow the FD with index
-// `PREWARM_MIN_FD` to exist without needing later FD table expansion.
-static void prewarm_fdtable(void) {
-  // F_DUPFD_CLOEXEC atomically picks a free FD >= PREWARM_MIN_FD, so this
+// `min_fd` to exist without needing later FD table expansion.
+// Returns 0 if it did.
+static int prewarm_fdtable_for(long min_fd) {
+  // F_DUPFD_CLOEXEC atomically picks a free FD >= min_fd, so this
   // cannot clobber any inherited (donated) FD.
-  long fd = sys3(__NR_fcntl, 0, F_DUPFD_CLOEXEC, PREWARM_MIN_FD);
+  long fd = sys3(__NR_fcntl, 0, F_DUPFD_CLOEXEC, min_fd);
   if (fd < 0) {
     // FD 0 may not be open. Fall back to duplicating an FD we open ourselves.
     long base = sys3(__NR_openat, AT_FDCWD, (long)"/", O_RDONLY | O_CLOEXEC);
     if (base >= 0) {
-      fd = sys3(__NR_fcntl, base, F_DUPFD_CLOEXEC, PREWARM_MIN_FD);
+      fd = sys3(__NR_fcntl, base, F_DUPFD_CLOEXEC, min_fd);
       sys3(__NR_close, base, 0, 0);
     }
   }
   if (fd < 0) {
-    // OK, whatever is going on is weird. We will hit the RCU stall, but not
-    // worth failing on.
-    write_stderr(
-        "gvisor-sentry-prewarmer: PERF: failed to prewarm the FD table. This "
-        "slows down gVisor startup.\n");
-    return;
+    return -1;
   }
   sys3(__NR_close, fd, 0, 0);
+  return 0;
+}
+
+// Forces the host kernel to grow the FD table to allow the FD with index
+// `PREWARM_APP_FD` to exist without needing later FD table expansion or, if
+// the limit on open files (RLIMIT_NOFILE) is too low for that FD, the one
+// with index `PREWARM_MIN_FD`.
+static void prewarm_fdtable(void) {
+  if (prewarm_fdtable_for(PREWARM_APP_FD) == 0 ||
+      prewarm_fdtable_for(PREWARM_MIN_FD) == 0) {
+    return;
+  }
+  // OK, whatever is going on is weird. We will hit the RCU stall, but not
+  // worth failing on.
+  write_stderr(
+      "gvisor-sentry-prewarmer: PERF: failed to prewarm the FD table. This "
+      "slows down gVisor startup.\n");
 }
 
 static int streq(const char* a, const char* b) {
