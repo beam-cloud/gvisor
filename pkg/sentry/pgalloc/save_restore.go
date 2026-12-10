@@ -104,6 +104,11 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 	// Wait for memory release.
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.saveHolds != nil {
+		// The reference counts that we are about to save would include the
+		// holds.
+		return fmt.Errorf("a background page save still holds pages")
+	}
 	for f.haveWaste {
 		f.mu.Unlock()
 		runtime.Gosched()
@@ -165,6 +170,7 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 			amfs.pf.unsaved.PushBack(apsRange{
 				amfs:      amfs,
 				FileRange: fr,
+				off:       amfs.pf.saveOff,
 			})
 			amfs.pf.saveOff += amount
 			amfs.pf.mu.Unlock()
@@ -451,6 +457,10 @@ type AsyncPagesFileSave struct {
 	// the goroutine.
 	stStatus syncevent.Waiter
 
+	// If bg is not nil, pages are saved in the background; see
+	// save_background.go. bg is immutable.
+	bg *apsBackground
+
 	// Padding before fields used mostly by the async page saver goroutine:
 	_ [hostarch.CacheLineSize]byte
 
@@ -529,6 +539,12 @@ type asyncMemoryFileSave struct {
 type apsRange struct {
 	amfs *asyncMemoryFileSave
 	memmap.FileRange
+
+	// off is the offset in the pages file at which the range is saved.
+	off uint64
+
+	// held is true if a background page save holds the pages in the range.
+	held bool
 }
 
 // apsOp tracks async page save state corresponding to a single AIO write
@@ -545,11 +561,29 @@ type apsOp struct {
 
 	// iovecs contains mappings of frs.
 	iovecs []unix.Iovec
+
+	// off is the offset in the pages file at which the operation writes.
+	off uint64
+
+	// holds are the ranges in frs on which a background page save has holds,
+	// which are to be dropped when the operation completes.
+	holds []memmap.FileRange
 }
 
 // StartAsyncPagesFileSave constructs asynchronous saving state for the pages
 // file aw. It takes ownership of aw, even if it returns a non-nil error.
 func StartAsyncPagesFileSave(aw stateio.AsyncWriter, doneCallback func(error)) (*AsyncPagesFileSave, error) {
+	apfs, err := newAsyncPagesFileSave(aw, doneCallback)
+	if err != nil {
+		return nil, err
+	}
+	go apfs.main()
+	return apfs, nil
+}
+
+// newAsyncPagesFileSave implements StartAsyncPagesFileSave, except that it
+// does not start the async page saver goroutine.
+func newAsyncPagesFileSave(aw stateio.AsyncWriter, doneCallback func(error)) (*AsyncPagesFileSave, error) {
 	maxWriteBytes := hostarch.PageRoundDown(aw.MaxWriteBytes())
 	if maxWriteBytes <= 0 {
 		aw.Close()
@@ -578,7 +612,6 @@ func StartAsyncPagesFileSave(aw stateio.AsyncWriter, doneCallback func(error)) (
 		op.iovecs = make([]unix.Iovec, 0, maxRanges)
 	}
 	apfs.stStatus.Init()
-	go apfs.main()
 	return apfs, nil
 }
 
@@ -614,6 +647,15 @@ func (apfs *AsyncPagesFileSave) enqueueCurOp() {
 
 	apfs.qavail--
 	apfs.curOp = nil
+	if bg := apfs.bg; bg != nil {
+		// Background saving doesn't write pages in pages file order.
+		if len(op.iovecs) == 1 {
+			bg.aw.AddWriteAt(int(apfs.curOpID), int64(op.off), stateio.SliceFromIovec(op.iovecs[0]))
+		} else {
+			bg.aw.AddWritevAt(int(apfs.curOpID), int64(op.off), op.total, op.iovecs)
+		}
+		return
+	}
 	if len(op.frs) == 1 && len(op.iovecs) == 1 {
 		// Perform a non-vectorized write to save an indirection (and possible
 		// userspace-to-kernelspace copy) in the AsyncWriter implementation.
@@ -639,6 +681,7 @@ func (apfs *AsyncPagesFileSave) enqueueRange(mfr apsRange) uint64 {
 			op.total = 0
 			op.frs = op.frs[:0]
 			op.iovecs = op.iovecs[:0]
+			op.holds = op.holds[:0]
 			apfs.curOp = op
 			apfs.curOpID = id
 		}
@@ -670,6 +713,11 @@ func (apfs *AsyncPagesFileSave) combine(mfr apsRange) uint64 {
 		if len(op.frs) == cap(op.frs) && op.frs[len(op.frs)-1].End != mfr.Start {
 			// Non-contiguous in the MemoryFile, and we're out of space for
 			// FileRanges.
+			return 0
+		}
+		if op.off+op.total != mfr.off {
+			// Non-contiguous in the pages file. This is only possible during
+			// background saving.
 			return 0
 		}
 	}
@@ -711,12 +759,20 @@ func (apfs *AsyncPagesFileSave) combine(mfr apsRange) uint64 {
 	// With the length decided, finish updating op.
 	if op.total == 0 {
 		op.amfs = mfr.amfs
+		op.off = mfr.off
 	}
 	op.total += n
 	if len(op.frs) > 0 && op.frs[len(op.frs)-1].End == mfr.Start {
 		op.frs[len(op.frs)-1].End = mfr.End
 	} else {
 		op.frs = append(op.frs, mfr.FileRange)
+	}
+	if mfr.held {
+		if len(op.holds) > 0 && op.holds[len(op.holds)-1].End == mfr.Start {
+			op.holds[len(op.holds)-1].End = mfr.End
+		} else {
+			op.holds = append(op.holds, mfr.FileRange)
+		}
 	}
 	return n
 }
@@ -731,6 +787,11 @@ func (apfs *AsyncPagesFileSave) main() {
 			// propagating it.
 			log.Warningf("Async page saving: stateio.AsyncWriter.Close failed: %v", err)
 		}
+		if apfs.bg != nil {
+			// This must follow apfs.aw.Close(), after which no writes can be
+			// reading held pages.
+			apfs.bgEnd()
+		}
 		if apfs.doneCallback != nil {
 			apfs.doneCallback(apfs.err)
 		}
@@ -738,7 +799,10 @@ func (apfs *AsyncPagesFileSave) main() {
 
 	maxParallel := apfs.aw.MaxParallel()
 	// Storage reused between main loop iterations:
-	var completions []stateio.Completion
+	var (
+		completions []stateio.Completion
+		dropHolds   []memmap.FileRange
+	)
 
 	// Don't start timing until we have pages to save.
 	apfs.stStatus.Wait()
@@ -798,14 +862,20 @@ func (apfs *AsyncPagesFileSave) main() {
 			panic("main loop invariant failed")
 		}
 		apfs.mu.Lock()
+		if bg := apfs.bg; bg != nil && bg.cancelErr != nil {
+			apfs.err = bg.cancelErr
+			apfs.mu.Unlock()
+			return
+		}
 		apfs.aw.Reserve(apfs.saveOff)
-		for !apfs.unsaved.Empty() {
+		for !apfs.unsaved.Empty() || (apfs.bg != nil && apfs.bgRefillLocked()) {
 			mfr := apfs.unsaved.PeekFrontPtr()
 			n := apfs.enqueueRange(*mfr)
 			if n == mfr.Length() {
 				apfs.unsaved.RemoveFront()
 			} else if n != 0 {
 				mfr.Start += n
+				mfr.off += n
 			} else {
 				break
 			}
@@ -842,6 +912,11 @@ func (apfs *AsyncPagesFileSave) main() {
 			if ev&apsSTDone != 0 {
 				if apfs.curOp != nil {
 					// Enqueue and complete the final write before finalizing.
+					continue
+				}
+				if apfs.bg != nil && apfs.bgNextPhase() {
+					// All pages that are not held have been written; go on
+					// to write those that are. Or saving was canceled.
 					continue
 				}
 				if err := apfs.aw.Finalize(); err != nil {
@@ -897,8 +972,15 @@ func (apfs *AsyncPagesFileSave) main() {
 			if full {
 				apfs.bytesFull += op.total
 			}
+			dropHolds = append(dropHolds, op.holds...)
 		}
 		apfs.mu.Unlock()
+		if len(dropHolds) != 0 {
+			// The pages have been written, so the application may have them
+			// back.
+			apfs.bgDropHolds(dropHolds)
+			dropHolds = dropHolds[:0]
+		}
 	}
 }
 
