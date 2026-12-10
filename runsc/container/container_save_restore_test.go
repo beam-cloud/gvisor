@@ -1509,6 +1509,111 @@ func TestCheckpointRestoreInodeNumbers(t *testing.T) {
 	}
 }
 
+// TestCheckpointRestoreInodeNumbersOfCopiedFile checks which inode number a
+// file that the application has open reports after a restore over a copy of
+// the file, as when a checkpoint is restored on another host: the number that
+// it had with sandbox-private inode numbers, which is why they are the
+// default here, and the copy's with host inode numbers.
+func TestCheckpointRestoreInodeNumbersOfCopiedFile(t *testing.T) {
+	if _, conf := sleepSpecConf(t); conf.InodeNumbers != config.InodeNumbersVirtual {
+		t.Errorf("--inode-numbers is %v by default, want %v", conf.InodeNumbers, config.InodeNumbersVirtual)
+	}
+	for _, mode := range []config.InodeNumbers{config.InodeNumbersVirtual, config.InodeNumbersPassthrough} {
+		t.Run(mode.String(), func(t *testing.T) {
+			dir := makeTempDir(t, "checkpoint-copied-file")
+			src := filepath.Join(dir, "src")
+			if err := os.Mkdir(src, 0777); err != nil {
+				t.Fatalf("os.Mkdir() failed: %v", err)
+			}
+			hostFile := filepath.Join(src, "file")
+			if err := os.WriteFile(hostFile, []byte("contents\n"), 0666); err != nil {
+				t.Fatalf("os.WriteFile() failed: %v", err)
+			}
+			dst := filepath.Join(dir, "mnt")
+			file := filepath.Join(dst, "file")
+			ready := filepath.Join(testutil.TmpDir(), "copied-file-ready-"+mode.String())
+
+			spec, conf := sleepSpecConf(t)
+			conf.InodeNumbers = mode
+			// Keep the file open so that its dentry is checkpointed.
+			spec.Process.Args = []string{"/bin/sh", "-c", fmt.Sprintf("exec 3<%q; echo ok > %q; exec sleep 1000", file, ready)}
+			spec.Mounts = append(spec.Mounts, specs.Mount{Destination: dst, Source: src, Type: "bind"})
+
+			bundleDir := setupBundle(t, conf, spec)
+			cont := startContainer(t, conf, spec, bundleDir, nil)
+			waitForGuestFiles(t, conf, cont, ready)
+			// The numbers of the file as the application sees them, by its
+			// path and by its open file descriptor.
+			stat := func(c *Container) string {
+				t.Helper()
+				out, err := executeCombinedOutput(conf, c, nil, "/usr/bin/stat", "-L", "-c", "%d %i", file, "/proc/1/fd/3")
+				if err != nil {
+					t.Fatalf("stat failed: %v (out=%q)", err, out)
+				}
+				lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+				if len(lines) != 2 || lines[0] != lines[1] {
+					t.Fatalf("the path and the open file descriptor report different files: %q", out)
+				}
+				return lines[0]
+			}
+			before := stat(cont)
+
+			if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelDefault}); err != nil {
+				t.Fatalf("error checkpointing container: %v", err)
+			}
+			cont.Destroy()
+
+			// Replace the file by a copy of it. The original stays, so that
+			// the copy can't have its inode number.
+			var orig unix.Stat_t
+			if err := unix.Stat(hostFile, &orig); err != nil {
+				t.Fatalf("unix.Stat(%q) failed: %v", hostFile, err)
+			}
+			data, err := os.ReadFile(hostFile)
+			if err != nil {
+				t.Fatalf("os.ReadFile() failed: %v", err)
+			}
+			if err := os.Rename(hostFile, filepath.Join(dir, "original")); err != nil {
+				t.Fatalf("os.Rename() failed: %v", err)
+			}
+			if err := os.WriteFile(hostFile, data, 0666); err != nil {
+				t.Fatalf("os.WriteFile() failed: %v", err)
+			}
+			if err := unix.UtimesNanoAt(unix.AT_FDCWD, hostFile, []unix.Timespec{orig.Atim, orig.Mtim}, 0); err != nil {
+				t.Fatalf("unix.UtimesNanoAt() failed: %v", err)
+			}
+			var copied unix.Stat_t
+			if err := unix.Stat(hostFile, &copied); err != nil {
+				t.Fatalf("unix.Stat(%q) failed: %v", hostFile, err)
+			}
+			if copied.Ino == orig.Ino {
+				t.Fatalf("the copy has the original's inode number %d", orig.Ino)
+			}
+
+			cont2, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: bundleDir})
+			if err != nil {
+				t.Fatalf("error creating container: %v", err)
+			}
+			defer cont2.Destroy()
+			if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+				t.Fatalf("error restoring container: %v", err)
+			}
+			after := stat(cont2)
+			t.Logf("device and inode numbers before %q, after %q; host inode numbers: original %d, copy %d", before, after, orig.Ino, copied.Ino)
+			switch mode {
+			case config.InodeNumbersVirtual:
+				if after != before {
+					t.Errorf("device and inode numbers changed across restore: before %q, after %q", before, after)
+				}
+			case config.InodeNumbersPassthrough:
+				if want := fmt.Sprint(copied.Ino); !strings.HasSuffix(after, " "+want) || after == before {
+					t.Errorf("device and inode numbers after restore: %q, want inode number %s; before: %q", after, want, before)
+				}
+			}
+		})
+	}
+}
+
 // TestCheckpointRestoreOverlayInodeNumbers checks that restored overlay
 // dentries refresh cached layer identities and re-key dirInoCache when host
 // file and directory inodes shift between checkpoint and restore.

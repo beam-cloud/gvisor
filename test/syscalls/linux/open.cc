@@ -480,6 +480,9 @@ TEST_F(OpenTest, SymlinkDirectoryTrailingSlashNoFollow) {
   auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
   std::string link = NewTempAbsPath();
   ASSERT_THAT(symlink(dir.path().c_str(), link.c_str()), SyscallSucceeds());
+  // With --inode-numbers=virtual, the inode number of a file that is not in
+  // use may change across save and restore.
+  const DisableSave ds;
   struct stat dir_stat;
   ASSERT_THAT(stat(dir.path().c_str(), &dir_stat), SyscallSucceeds());
   const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(

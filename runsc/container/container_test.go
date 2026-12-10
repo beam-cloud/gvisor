@@ -2610,7 +2610,7 @@ func TestMountNewDir(t *testing.T) {
 }
 
 // TestInodeNumbers checks that files on bind mounts report their host inode
-// numbers.
+// numbers with --inode-numbers=passthrough.
 func TestInodeNumbers(t *testing.T) {
 	dir, err := os.MkdirTemp(testutil.TmpDir(), "ino-test")
 	if err != nil {
@@ -2634,6 +2634,7 @@ func TestInodeNumbers(t *testing.T) {
 		for _, directfs := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/directfs=%t", name, directfs), func(t *testing.T) {
 				conf.DirectFS = directfs
+				conf.InodeNumbers = config.InodeNumbersPassthrough
 				spec, _ := sleepSpecConf(t)
 				spec.Mounts = append(spec.Mounts, specs.Mount{Destination: dst, Source: src, Type: "bind"})
 				_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
