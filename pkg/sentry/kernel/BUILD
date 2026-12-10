@@ -270,6 +270,7 @@ go_library(
         "kcov.go",
         "kcov_unsafe.go",
         "kernel.go",
+        "kernel_background_save.go",
         "kernel_opts.go",
         "kernel_restore.go",
         "kernel_state.go",

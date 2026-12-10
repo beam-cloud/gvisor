@@ -34,6 +34,14 @@ const (
 	// StateFileName is the file in an image-path directory which contains the
 	// sentry object graph.
 	StateFileName = "checkpoint.img"
+
+	// IncompleteStateFilePrefix is the prefix of the name that the state file
+	// has instead of StateFileName while the pages file is still being
+	// written after the sandbox has resumed. The rest of the name identifies
+	// the save that is writing it. The state file is renamed to
+	// StateFileName when the pages file is complete, so that the checkpoint
+	// can't be restored before then, or if that never happens.
+	IncompleteStateFilePrefix = StateFileName + ".incomplete."
 )
 
 // Files specific to filesystem checkpoints (see fscheckpoint package for

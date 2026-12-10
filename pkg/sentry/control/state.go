@@ -72,6 +72,17 @@ func ConvertToStateSaveOpts(o *controlapi.SaveOpts) (*state.SaveOpts, error) {
 		ValidateMetadata:               o.ValidateMetadata,
 		GraphEngine:                    o.GraphEngine,
 	}
+	if o.BackgroundPages {
+		if !o.Resume || !o.HavePagesFile || o.UseCheckpointGofer || len(o.SplitFSCheckpointPaths) > 0 {
+			// The caller is responsible for the files in o, as for other
+			// errors below.
+			return nil, fmt.Errorf("pages can only be saved in the background to a local pages file, without a split filesystem checkpoint, by a sandbox that resumes after saving")
+		}
+		saveOpts.BackgroundPages = &kernel.BackgroundPageSaveOpts{
+			Memory: o.BackgroundPagesMemory,
+			Token:  o.BackgroundPagesToken,
+		}
+	}
 	if err := setSaveOpts(o, saveOpts); err != nil {
 		saveOpts.Close()
 		return nil, err

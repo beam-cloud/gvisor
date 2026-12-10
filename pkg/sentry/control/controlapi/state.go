@@ -86,6 +86,21 @@ type SaveOpts struct {
 	// for this checkpoint operation. When nil, the sandbox's configured state
 	// engine is used.
 	GraphEngine *bool `json:"graph_engine,omitempty"`
+
+	// BackgroundPages indicates that the sandbox should resume before most
+	// pages have been written to the pages file, and write them while the
+	// application runs; see kernel.Kernel.SaveTo. It requires Resume and
+	// HavePagesFile, and is not supported with UseCheckpointGofer or
+	// SplitFSCheckpointPaths.
+	BackgroundPages bool `json:"background_pages"`
+
+	// BackgroundPagesMemory is kernel.BackgroundPageSaveOpts.Memory. It is
+	// only used if BackgroundPages is true.
+	BackgroundPagesMemory int64 `json:"background_pages_memory"`
+
+	// BackgroundPagesToken is kernel.BackgroundPageSaveOpts.Token. It is only
+	// used if BackgroundPages is true.
+	BackgroundPagesToken string `json:"background_pages_token"`
 }
 
 // SaveRestoreExecOpts contains options for executing a binary
