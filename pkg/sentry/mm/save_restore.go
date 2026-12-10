@@ -19,7 +19,9 @@ import (
 	"fmt"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 )
@@ -39,6 +41,126 @@ func (mm *MemoryManager) InvalidateUnsavable(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// WriteProtectPrivatePages makes private memory mapped by mm copy-on-write, as
+// Fork does, and calls hold with each range of pages in mm's MemoryFile that
+// mm can consequently no longer modify in place. Background page saving (see
+// pgalloc.NewBackgroundPagesFileSave) uses it to write those pages after the
+// application has resumed: hold takes a reference on the pages, after which a
+// write to one of them is redirected to a copy for as long as the reference is
+// held, and takes ownership of the page again once it has been dropped.
+//
+// Two kinds of pages are left writable, and are not passed to hold:
+//
+//   - Pages that may be pinned (see Pin), since their contents can be changed
+//     by whoever pinned them.
+//
+//   - Pages in mappings created with memmap.MMapOpts.EagerForkCopy, which
+//     must never become copy-on-write.
+//
+// Preconditions: The kernel must be paused.
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) WriteProtectPrivatePages(hold func(fr memmap.FileRange)) {
+	mm.mappingMu.RLock()
+	defer mm.mappingMu.RUnlock()
+	mm.activeMu.Lock()
+	defer mm.activeMu.Unlock()
+
+	var eagerForkARs []hostarch.AddrRange
+	for vseg := mm.vmas.FirstSegment(); vseg.Ok(); vseg = vseg.NextSegment() {
+		if vseg.ValuePtr().eagerForkCopy {
+			eagerForkARs = append(eagerForkARs, vseg.Range())
+		}
+	}
+
+	var unmapAR hostarch.AddrRange
+	changed := false
+	for pseg := mm.pmas.FirstSegment(); pseg.Ok(); pseg = pseg.NextSegment() {
+		pma := pseg.ValuePtr()
+		if !pma.private {
+			// The pages belong to something else, such as a file, which can
+			// still modify them.
+			continue
+		}
+
+		// Skip eager fork ranges that end before pseg. Since pmas are visited
+		// in increasing order, they can't overlap any later pmas.
+		for len(eagerForkARs) != 0 && eagerForkARs[0].End <= pseg.Start() {
+			eagerForkARs = eagerForkARs[1:]
+		}
+		if len(eagerForkARs) != 0 && eagerForkARs[0].Overlaps(pseg.Range()) {
+			changed = true
+			if ear := eagerForkARs[0]; pseg.Start() < ear.Start {
+				// Isolate the pages preceding ear and fall through to protect
+				// only those; the remainder of the pma is revisited on the
+				// next iteration.
+				pseg = mm.pmas.Isolate(pseg, hostarch.AddrRange{pseg.Start(), ear.Start})
+				pma = pseg.ValuePtr()
+			} else {
+				// Skip the pages in ear.
+				pseg = mm.pmas.Isolate(pseg, pseg.Range().Intersect(ear))
+				continue
+			}
+		}
+
+		if !pma.needCOW {
+			// As in Fork, possibly-pinned pages are exactly those in private
+			// non-copy-on-write pmas with more than one reference. Unlike
+			// Fork, check for them even if mm.hasPinned is false: whatever
+			// holds the other reference can reach the pages without this
+			// MemoryManager knowing, and the check is cheap next to a save.
+			if sfr, ok := mm.mf.FirstSharedRange(pseg.fileRange()); ok {
+				sar := hostarch.AddrRange{
+					Start: pseg.Start() + hostarch.Addr(sfr.Start-pma.off),
+					End:   pseg.Start() + hostarch.Addr(sfr.End-pma.off),
+				}
+				changed = true
+				if sar.Start > pseg.Start() {
+					// Isolate the pages preceding sar and fall through to
+					// protect only those; the remainder of the pma is
+					// revisited on the next iteration.
+					pseg = mm.pmas.Isolate(pseg, hostarch.AddrRange{pseg.Start(), sar.Start})
+					pma = pseg.ValuePtr()
+				} else {
+					// Skip the possibly-pinned pages.
+					pseg = mm.pmas.Isolate(pseg, sar)
+					continue
+				}
+			}
+			changed = true
+			pma.needCOW = true
+			if pma.effectivePerms.Write {
+				// As in Fork, merge consecutive AddrRanges across pma
+				// boundaries, but don't unmap more than is necessary.
+				if unmapAR.End == pseg.Start() {
+					unmapAR.End = pseg.End()
+				} else {
+					mm.unmapASLocked(unmapAR)
+					unmapAR = pseg.Range()
+				}
+				pma.effectivePerms.Write = false
+			}
+			pma.maxPerms.Write = false
+		}
+		hold(pseg.fileRange())
+	}
+	mm.unmapASLocked(unmapAR)
+	if changed {
+		// Besides undoing the splits above, this merges the pmas that
+		// taking ownership of parts of a copy-on-write pma has split (see
+		// takePMAOwnershipLocked) once they are all copy-on-write again, so
+		// that repeated saves don't leave pmas ever more fragmented. Merge
+		// within each vma only: copy-on-write pmas don't record whether
+		// their vma allows writing, so pmas of vmas that differ in this
+		// could otherwise be merged, and would later take the permissions
+		// of whichever vma is written to first.
+		for vseg := mm.vmas.FirstSegment(); vseg.Ok(); vseg = vseg.NextSegment() {
+			mm.pmas.MergeInsideRange(vseg.Range())
+		}
+	}
 }
 
 // afterLoad is invoked by stateify.

@@ -182,7 +182,10 @@ go_library(
 go_test(
     name = "mm_test",
     size = "small",
-    srcs = ["mm_test.go"],
+    srcs = [
+        "mm_test.go",
+        "save_background_test.go",
+    ],
     embed = [":mm"],
     deps = [
         "//pkg/context",
@@ -199,6 +202,7 @@ go_test(
         "//pkg/sentry/platform",
         "//pkg/sentry/state/stateio",
         "//pkg/sentry/usage",
+        "//pkg/sync",
         "//pkg/usermem",
         "@org_golang_x_sys//unix:go_default_library",
     ],

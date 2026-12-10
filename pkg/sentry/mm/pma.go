@@ -475,6 +475,23 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						// reasons as for private anonymous allocations.
 						copyAR = pseg.Range().Intersect(hugeMaskAR)
 					}
+					// The pma as a whole is shared, but the pages to be
+					// copied may not be. This is the common case while
+					// pages are being saved in the background (see
+					// WriteProtectPrivatePages), which shares only the
+					// pages that haven't been written yet.
+					replacesSaveHeld := false
+					if oldpma.private {
+						switch mm.mf.Sharing(pseg.fileRangeOf(copyAR)) {
+						case pgalloc.NotShared:
+							pseg = mm.takePMAOwnershipLocked(vseg, pseg, copyAR.Intersect(vseg.Range()))
+							pstart = pmaIterator{} // iterators invalidated
+							pseg, pgap = pseg.NextNonEmpty()
+							continue
+						case pgalloc.SharedWithSave:
+							replacesSaveHeld = true
+						}
+					}
 					// Get internal mappings from the pma to copy from.
 					ims, err := pseg.getInternalMappingsLocked(copyAR)
 					if err != nil {
@@ -484,18 +501,31 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					huge := mm.mf.HugepagesEnabled() && copyAR.IsHugePageAligned()
 					reader := safemem.BlockSeqReader{Blocks: ims}
 					allocOpts := pgalloc.AllocOpts{
-						Kind:       usage.Anonymous,
-						MemCgID:    memCgID,
-						Mode:       pgalloc.AllocateAndWritePopulate,
-						Huge:       huge,
-						Dir:        allocDir,
-						ReaderFunc: reader.ReadToBlocks,
+						Kind:             usage.Anonymous,
+						MemCgID:          memCgID,
+						Mode:             pgalloc.AllocateAndWritePopulate,
+						Huge:             huge,
+						Dir:              allocDir,
+						ReaderFunc:       reader.ReadToBlocks,
+						ReplacesSaveHeld: replacesSaveHeld,
 					}
 					fr, err := mm.mf.Allocate(uint64(copyAR.Length()), allocOpts)
 					if err == linuxerr.ENOMEM && mm.mf.MemoryLimit() != 0 && copyAR != copyAR.Intersect(ar) {
 						// Near the guest memory limit, retry with only the
 						// pages actually needed.
 						neededAR := copyAR.Intersect(ar)
+						if oldpma.private {
+							// Fewer pages may be less shared.
+							switch mm.mf.Sharing(pseg.fileRangeOf(neededAR)) {
+							case pgalloc.NotShared:
+								pseg = mm.takePMAOwnershipLocked(vseg, pseg, neededAR.Intersect(vseg.Range()))
+								pstart = pmaIterator{} // iterators invalidated
+								pseg, pgap = pseg.NextNonEmpty()
+								continue
+							case pgalloc.SharedWithSave:
+								allocOpts.ReplacesSaveHeld = true
+							}
+						}
 						reader = safemem.BlockSeqReader{Blocks: ims.DropFirst64(uint64(neededAR.Start - copyAR.Start)).TakeFirst64(uint64(neededAR.Length()))}
 						copyAR = neededAR
 						huge, allocOpts.Huge = false, false
@@ -680,6 +710,48 @@ func (mm *MemoryManager) isPMACopyOnWriteLocked(vseg vmaIterator, pseg pmaIterat
 		return false
 	}
 	return true
+}
+
+// takePMAOwnershipLocked takes ownership of the memory mapped by the part of
+// the private copy-on-write pma represented by pseg that lies in ar, as
+// isPMACopyOnWriteLocked does for a whole pma, and returns an iterator to the
+// resulting pma, which may extend beyond ar if it could be merged with its
+// neighbors. All other iterators into mm.pmas are invalidated.
+//
+// Preconditions:
+//   - vseg.Range().IsSupersetOf(ar).
+//   - pseg.Range().IsSupersetOf(ar).
+//   - ar.Length() != 0.
+//   - pseg.ValuePtr().private == true.
+//   - mm holds the only reference on the memory mapped by pseg in ar.
+//
+// +checklocksread:mm.mappingMu
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) takePMAOwnershipLocked(vseg vmaIterator, pseg pmaIterator, ar hostarch.AddrRange) pmaIterator {
+	pseg = mm.pmas.Isolate(pseg, ar)
+	pma := pseg.ValuePtr()
+	pma.needCOW = false
+	// pma.private => pma.translatePerms == hostarch.AnyAccess
+	vma := vseg.ValuePtr()
+	pma.effectivePerms = vma.effectivePerms
+	pma.maxPerms = vma.maxPerms
+	// The pmas on either side may be parts of the same pma for which this
+	// has already been done. Don't merge with the pmas of other vmas.
+	if pseg.Start() > vseg.Start() {
+		if prev := pseg.PrevSegment(); prev.Ok() {
+			if merged := mm.pmas.Merge(prev, pseg); merged.Ok() {
+				pseg = merged
+			}
+		}
+	}
+	if pseg.End() < vseg.End() {
+		if next := pseg.NextSegment(); next.Ok() {
+			if merged := mm.pmas.Merge(pseg, next); merged.Ok() {
+				pseg = merged
+			}
+		}
+	}
+	return pseg
 }
 
 // Invalidate implements memmap.MappingSpace.Invalidate.
