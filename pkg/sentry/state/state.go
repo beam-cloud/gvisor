@@ -131,6 +131,30 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 	// save supersedes it.
 	k.CancelBackgroundPageSave(kernel.ErrBackgroundPageSaveSuperseded)
 
+	if opts.BackgroundPages != nil && !opts.AppMFExcludeCommittedZeroPages {
+		// The save then reads only the pages that aren't known to be
+		// committed, to leave out those that are zero, and reading a page
+		// for the first time costs a page fault. Finding out which pages
+		// are committed doesn't read them, so do that while the
+		// application still runs: a save whose pages are written in the
+		// background otherwise stops the application for little else.
+		// UpdateUsage may decline to scan again shortly after a scan, and
+		// pages are committed after it; the save reads those, as it would
+		// have read all of them.
+		//
+		// An application that was paused before the save is stopped for
+		// this too. Whoever pauses it can update usage before that
+		// instead, as "runsc usage -full" does.
+		//
+		// Other saves are left as they were: they stop the application
+		// until all of its pages are written in any case.
+		start := time.Now()
+		if err := k.MemoryFile().UpdateUsage(nil); err != nil {
+			log.Warningf("Finding committed pages before save failed: %v", err)
+		}
+		log.Infof("Finding committed pages before save took [%s].", time.Since(start))
+	}
+
 	log.Infof("Sandbox save started, pausing all tasks.")
 	k.Pause()
 	k.ReceiveTaskStates()
