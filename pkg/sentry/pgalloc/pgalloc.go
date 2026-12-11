@@ -110,6 +110,8 @@ type MemoryFile struct {
 	mu memoryFileMutex
 
 	// allocatedBytes counts live allocations once, including shared pages.
+	// It does not include pages that are allocated only because a
+	// background page save holds them. allocatedBytes is protected by mu.
 	allocatedBytes uint64
 
 	// unwasteSmall and unwasteHuge track waste ranges backed by small/huge pages
@@ -179,6 +181,12 @@ type MemoryFile struct {
 	commitSeq           uint64
 	nextCommitScan      time.Time
 	isSaving            bool
+
+	// saveHolds is non-nil while a background page save holds references on
+	// pages in this MemoryFile; see save_background.go.
+	//
+	// saveHolds is protected by mu.
+	saveHolds *saveHolds
 
 	// evictable maps EvictableMemoryUsers to eviction state.
 	//
@@ -279,6 +287,14 @@ type unfreeInfo struct {
 	// and zero for void, waste, releasing, and sub-released pages, as well as
 	// pages backed by a different page size.
 	refs uint64
+
+	// If held is true, one of the references counted by refs belongs to a
+	// background page save (see MemoryFile.saveHolds) rather than to a user
+	// of the pages.
+	//
+	// held is not saved: holds are taken after MemoryFile metadata has been
+	// saved, and released before the next save begins.
+	held bool `state:"nosave"`
 }
 
 // memAcctInfo is the value type of MemoryFile.memAcct.
@@ -591,6 +607,16 @@ type AllocOpts struct {
 	// page. If this is shorter than length bytes due to an error returned by
 	// ReaderFunc, it returns the partially filled fr and error.
 	ReaderFunc safemem.ReaderFunc
+
+	// If ReplacesSaveHeld is true, the allocation is a copy of pages of the
+	// same length for which MemoryFile.Sharing returned SharedWithSave, and
+	// the caller will drop its references on those pages once the copy
+	// exists. The copy is not checked against MemoryFileOpts.MemoryLimit:
+	// the application is replacing pages that it already has, and the pages
+	// it gives up stop counting against the limit when the caller drops its
+	// references. Failing the copy would make a background page save visible
+	// to the application as memory exhaustion.
+	ReplacesSaveHeld bool
 }
 
 // Direction is the type of AllocOpts.Dir.
@@ -792,11 +818,19 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if limit := f.opts.MemoryLimit; limit != 0 && (alloc.length > limit || f.allocatedBytes > limit-alloc.length) {
-		return memmap.FileRange{}, linuxerr.ENOMEM
+	if !alloc.opts.ReplacesSaveHeld {
+		if limit := f.opts.MemoryLimit; limit != 0 && (alloc.length > limit || f.allocatedBytes > limit-alloc.length) {
+			return memmap.FileRange{}, linuxerr.ENOMEM
+		}
+		// A background page save may only keep memory that the application
+		// isn't using. Cancel it before allocating, so that the pages it
+		// kept can be recycled by this allocation.
+		if f.saveHoldsOverLimitLocked(alloc.length) && f.cancelSaveHoldsOverBudgetLocked() {
+			f.wakeReleaserLocked()
+		}
 	}
 	defer func() {
-		if err == nil && f.opts.MemoryLimit != 0 {
+		if err == nil {
 			f.allocatedBytes += fr.Length()
 		}
 	}()
@@ -1188,6 +1222,45 @@ func (f *MemoryFile) HasUniqueRef(fr memmap.FileRange) bool {
 	return hasUniqueRef
 }
 
+// FirstSharedRange returns the first subrange of fr on which more than one
+// reference is held, and true if such a subrange exists. As for HasUniqueRef,
+// if the caller holds a reference on the given range and is preventing other
+// goroutines from copying it, then subranges reported as unshared (i.e. not
+// contained in the returned range) are not racy.
+//
+// Preconditions: At least one reference must be held on all pages in fr.
+func (f *MemoryFile) FirstSharedRange(fr memmap.FileRange) (memmap.FileRange, bool) {
+	var sr memmap.FileRange
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+		unfree := &f.unfreeSmall
+		if chunk.huge {
+			unfree = &f.unfreeHuge
+		}
+		cont := true
+		unfree.VisitFullRange(chunkFR, func(ufseg unfreeIterator) bool {
+			if ufseg.ValuePtr().refs > 1 {
+				r := ufseg.Range().Intersect(chunkFR)
+				if sr.Length() == 0 {
+					sr = r
+				} else if sr.End == r.Start {
+					sr.End = r.End
+				} else {
+					cont = false
+				}
+			} else if sr.Length() != 0 {
+				cont = false
+			}
+			return cont
+		})
+		// Continue to the next chunk only if no shared range has been found,
+		// or if the one found may extend into the next chunk.
+		return cont && (sr.Length() == 0 || sr.End == chunkFR.End)
+	})
+	return sr, sr.Length() != 0
+}
+
 // IncRef implements memmap.File.IncRef.
 func (f *MemoryFile) IncRef(fr memmap.FileRange, memCgID uint32) {
 	if !fr.WellFormed() || fr.Length() == 0 || !hostarch.IsPageAligned(fr.Start) || !hostarch.IsPageAligned(fr.End) {
@@ -1228,6 +1301,7 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
 	defer f.mu.Unlock()
 
 	haveWaste := false
+	saveHoldsOverBudget := false
 	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
 		unwaste := &f.unwasteSmall
 		unfree := &f.unfreeSmall
@@ -1237,42 +1311,72 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
 		}
 		unfree.MutateFullRange(chunkFR, func(ufseg unfreeIterator) bool {
 			uf := ufseg.ValuePtr()
-			if uf.refs <= 0 {
-				panic(fmt.Sprintf("DecRef(%v) called with %d references on pages %v", fr, uf.refs, ufseg.Range()))
+			if uf.refs <= 0 || (uf.held && uf.refs == 1) {
+				panic(fmt.Sprintf("DecRef(%v) called with %d references on pages %v (held by save: %t)", fr, uf.refs, ufseg.Range(), uf.held))
 			}
 			uf.refs--
 			if uf.refs == 0 {
 				// Mark these pages as waste.
 				wasteFR := ufseg.Range()
-				if f.opts.MemoryLimit != 0 {
-					f.allocatedBytes -= wasteFR.Length()
-				}
-				unwaste.RemoveFullRange(wasteFR)
+				f.allocatedBytes -= wasteFR.Length()
+				f.wasteLocked(unwaste, wasteFR)
 				haveWaste = true
-				// Reclassify waste memory as System until it's recycled or
-				// released.
-				f.memAcct.MutateFullRange(wasteFR, func(maseg memAcctIterator) bool {
-					ma := maseg.ValuePtr()
-					if !f.opts.DisableMemoryAccounting && ma.knownCommitted {
-						usage.MemoryAccounting.Move(maseg.Range().Length(), usage.System, ma.kind, ma.memCgID)
-					}
-					ma.kind = usage.System
-					ma.wasteOrReleasing = true
-					return true
-				})
-				// Cancel any pending async load on waste pages.
-				if apl := f.asyncPageLoad.Load(); apl != nil {
-					apl.cancelWasteLoad(wasteFR)
+			} else if uf.held && uf.refs == 1 {
+				// The only remaining reference is held by a background page
+				// save.
+				if f.orphanSaveHeldLocked(ufseg.Range()) {
+					saveHoldsOverBudget = true
 				}
 			}
 			return true
 		})
 		return true
 	})
+	if saveHoldsOverBudget {
+		// This must happen after the loop above, since it mutates unfreeSmall
+		// and unfreeHuge.
+		if f.cancelSaveHoldsOverBudgetLocked() {
+			haveWaste = true
+		}
+	}
 
 	// Wake the releaser if we marked any pages as waste. Leave this until just
 	// before unlocking f.mu.
-	if haveWaste && !f.haveWaste {
+	if haveWaste {
+		f.wakeReleaserLocked()
+	}
+}
+
+// wasteLocked marks pages in wasteFR, whose reference count has just become
+// zero, as waste. unwaste must be the unwasteSet that tracks wasteFR. The
+// caller is responsible for updating f.allocatedBytes and for calling
+// f.wakeReleaserLocked().
+//
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) wasteLocked(unwaste *unwasteSet, wasteFR memmap.FileRange) {
+	unwaste.RemoveFullRange(wasteFR)
+	// Reclassify waste memory as System until it's recycled or released.
+	f.memAcct.MutateFullRange(wasteFR, func(maseg memAcctIterator) bool {
+		ma := maseg.ValuePtr()
+		if !f.opts.DisableMemoryAccounting && ma.knownCommitted {
+			usage.MemoryAccounting.Move(maseg.Range().Length(), usage.System, ma.kind, ma.memCgID)
+		}
+		ma.kind = usage.System
+		ma.wasteOrReleasing = true
+		return true
+	})
+	// Cancel any pending async load on waste pages.
+	if apl := f.asyncPageLoad.Load(); apl != nil {
+		apl.cancelWasteLoad(wasteFR)
+	}
+}
+
+// wakeReleaserLocked wakes the releaser goroutine after pages have been marked
+// as waste.
+//
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) wakeReleaserLocked() {
+	if !f.haveWaste {
 		f.haveWaste = true
 		f.releaseCond.Signal()
 	}
@@ -1743,10 +1847,11 @@ func (f *MemoryFile) UpdateUsage(memCgIDs map[uint32]struct{}) error {
 // Precondition: f.mu must be held; it may be unlocked and reacquired.
 // +checklocks:f.mu
 func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}) error {
-	// Track if anything changed to elide the merge.
+	// Track if anything changed to elide the merge. f.SaveTo() holds an
+	// iterator into f.memAcct across f.mu unlocks, so don't merge while saving.
 	changedAny := false
 	defer func() {
-		if changedAny {
+		if changedAny && !f.isSaving {
 			f.memAcct.MergeAll()
 		}
 	}()

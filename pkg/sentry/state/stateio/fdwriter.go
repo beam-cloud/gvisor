@@ -184,6 +184,30 @@ func (w *FDWriter) AddWritev(id int, total uint64, _ SourceFile, _ []memmap.File
 	w.off += int64(total)
 }
 
+// AddWriteAt implements AsyncOffsetWriter.AddWriteAt.
+func (w *FDWriter) AddWriteAt(id int, off int64, src []byte) {
+	aio.Write(w.q, uint64(id), w.fd.Load(), off, src)
+	w.inflight[id] = fdWrite{
+		off:   off,
+		total: uint64(len(src)),
+		src:   LocalClientMapping(src),
+	}
+	// w.off is the size that the file must have for enqueued writes not to
+	// extend it.
+	w.off = max(w.off, off+int64(len(src)))
+}
+
+// AddWritevAt implements AsyncOffsetWriter.AddWritevAt.
+func (w *FDWriter) AddWritevAt(id int, off int64, total uint64, srcs []unix.Iovec) {
+	aio.Writev(w.q, uint64(id), w.fd.Load(), off, srcs)
+	w.inflight[id] = fdWrite{
+		off:   off,
+		total: total,
+		src:   LocalClientMappings(srcs),
+	}
+	w.off = max(w.off, off+int64(total))
+}
+
 // Wait implements AsyncWriter.Wait.
 func (w *FDWriter) Wait(cs []Completion, minCompletions int) ([]Completion, error) {
 	// If pre-extension is enabled, and enqueued writes will extend the file,

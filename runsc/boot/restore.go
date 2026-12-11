@@ -650,18 +650,33 @@ func (r *restorer) calculateWallTimeSavings(s *Savings) error {
 	return nil
 }
 
-func (l *Loader) save(o *control.SaveOpts) (err error) {
+func (l *Loader) save(o *control.SaveOpts) error {
+	_, err := l.saveBackground(o)
+	return err
+}
+
+// saveBackground is save, except that it also returns the save that is
+// completing the pages file in the background if o.BackgroundPages is true.
+func (l *Loader) saveBackground(o *control.SaveOpts) (*kernel.BackgroundPageSave, error) {
 	saveOpts, err := control.ConvertToStateSaveOpts(o)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer saveOpts.Close()
 
-	return l.saveWithOpts(saveOpts, &o.ExecOpts)
+	if err := l.saveWithOpts(saveOpts, &o.ExecOpts); err != nil {
+		return nil, err
+	}
+	return saveOpts.BackgroundSave, nil
 }
 
 // saveWithOpts saves the kernel with the given options.
 func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *control.SaveRestoreExecOpts) (err error) {
+	// Fully serialize save operations, including post-save cleanup. See
+	// Loader.saveMu.
+	l.saveMu.Lock()
+	defer l.saveMu.Unlock()
+
 	defer func() {
 		// This closure is required to capture the final value of err.
 		l.k.OnCheckpointAttempt(err)

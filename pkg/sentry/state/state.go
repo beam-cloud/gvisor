@@ -80,6 +80,17 @@ type SaveOpts struct {
 	// CudaCheckpointSequential indicates whether cuda-checkpoint should be run
 	// sequentially (rather than in parallel).
 	CudaCheckpointSequential bool
+
+	// If BackgroundPages is not nil, most pages are written to PagesFile
+	// after Save returns, while the application runs; see
+	// kernel.Kernel.SaveTo. This requires Resume, PagesMetadata and
+	// PagesFile.
+	BackgroundPages *kernel.BackgroundPageSaveOpts
+
+	// BackgroundSave is set by Save, if it succeeds and BackgroundPages is not
+	// nil, to the save that is completing PagesFile. The statefile must not
+	// be used unless and until that has succeeded.
+	BackgroundSave *kernel.BackgroundPageSave
 }
 
 // Close releases resources owned by opts.
@@ -113,6 +124,35 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 	} else {
 		wt = curTime.Sub(opts.StartTime)
 		log.Infof("Before save wall time: %s", wt.String())
+	}
+
+	// Pages that are still being saved in the background can't be saved
+	// again until that has ended. Don't wait for it to complete, since this
+	// save supersedes it.
+	k.CancelBackgroundPageSave(kernel.ErrBackgroundPageSaveSuperseded)
+
+	if opts.BackgroundPages != nil && !opts.AppMFExcludeCommittedZeroPages {
+		// The save then reads only the pages that aren't known to be
+		// committed, to leave out those that are zero, and reading a page
+		// for the first time costs a page fault. Finding out which pages
+		// are committed doesn't read them, so do that while the
+		// application still runs: a save whose pages are written in the
+		// background otherwise stops the application for little else.
+		// UpdateUsage may decline to scan again shortly after a scan, and
+		// pages are committed after it; the save reads those, as it would
+		// have read all of them.
+		//
+		// An application that was paused before the save is stopped for
+		// this too. Whoever pauses it can update usage before that
+		// instead, as "runsc usage -full" does.
+		//
+		// Other saves are left as they were: they stop the application
+		// until all of its pages are written in any case.
+		start := time.Now()
+		if err := k.MemoryFile().UpdateUsage(nil); err != nil {
+			log.Warningf("Finding committed pages before save failed: %v", err)
+		}
+		log.Infof("Finding committed pages before save took [%s].", time.Since(start))
 	}
 
 	log.Infof("Sandbox save started, pausing all tasks.")
@@ -157,7 +197,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 	} else {
 		opts.Destination = nil
 		// Save the kernel.
-		err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, opts.AppMFExcludeCommittedZeroPages, opts.Resume) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile
+		opts.BackgroundSave, err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, opts.AppMFExcludeCommittedZeroPages, opts.Resume, opts.BackgroundPages) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile
 		opts.PagesMetadata = nil
 		opts.PagesFile = nil
 	}

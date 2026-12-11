@@ -152,7 +152,7 @@ var trapTableAddrRange = hostarch.AddrRange{Start: 0x60000, End: 0x70000}
 const (
 	trapTableSize = hostarch.Addr(trapNR * trapSize)
 
-	tableVMAName = "[usertrap]"
+	tableVMAName = memmap.UsertrapTableName
 )
 
 // LoadUsertrap maps the usertrap table into the address space.

@@ -24,6 +24,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/runsc/boot"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/container"
@@ -43,6 +44,12 @@ type Wait struct {
 	restore      bool
 	fsCheckpoint bool
 	fsRestore    bool
+
+	// backgroundSave is the image path of a checkpoint whose pages are being
+	// saved in the background, to wait for. If cancelBackgroundSave is true,
+	// make that checkpoint fail instead.
+	backgroundSave       string
+	cancelBackgroundSave bool
 }
 
 // Name implements subcommands.Command.Name.
@@ -68,6 +75,8 @@ func (wt *Wait) SetFlags(f *flag.FlagSet) {
 	f.BoolVar(&wt.restore, "restore", false, "wait for the restore to complete")
 	f.BoolVar(&wt.fsCheckpoint, "fscheckpoint", false, "wait for the next filesystem checkpoint to complete")
 	f.BoolVar(&wt.fsRestore, "fsrestore", false, "wait for the filesystem restore to complete")
+	f.StringVar(&wt.backgroundSave, "background-save", "", "wait for the checkpoint in the given image path, which was started by 'runsc checkpoint -background-pages', to be complete. The image can be restored if and only if this succeeds. A description of the save is written to stdout as JSON; if the save failed, its \"failure\" is one of memory, canceled, superseded and error.")
+	f.BoolVar(&wt.cancelBackgroundSave, "cancel", false, "with -background-save, make the checkpoint fail now instead of waiting for it, unless all that is left of the save is to wait for writes that are under way, in which case it completes")
 }
 
 // FetchSpec implements util.SubCommand.FetchSpec.
@@ -90,8 +99,11 @@ func (wt *Wait) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	if wt.rootPID != unsetPID && wt.pid != unsetPID {
 		util.Fatalf("only one of -pid and -rootPid can be set")
 	}
-	if b2i(wt.checkpoint)+b2i(wt.restore)+b2i(wt.fsCheckpoint)+b2i(wt.fsRestore) > 1 {
-		util.Fatalf("at most one of -checkpoint, -restore, -fscheckpoint, -fsrestore may be set")
+	if b2i(wt.checkpoint)+b2i(wt.restore)+b2i(wt.fsCheckpoint)+b2i(wt.fsRestore)+b2i(wt.backgroundSave != "") > 1 {
+		util.Fatalf("at most one of -checkpoint, -restore, -fscheckpoint, -fsrestore, -background-save may be set")
+	}
+	if wt.cancelBackgroundSave && wt.backgroundSave == "" {
+		util.Fatalf("-cancel requires -background-save")
 	}
 
 	conf := args[0].(*config.Config)
@@ -107,6 +119,27 @@ func (wt *Wait) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		}
 		if err := c.WaitCheckpoint(); err != nil {
 			util.Fatalf("waiting for checkpoint to complete: %v", err)
+		}
+		return subcommands.ExitSuccess
+	}
+
+	if wt.backgroundSave != "" {
+		if wt.rootPID != unsetPID || wt.pid != unsetPID {
+			log.Warningf("waiting for background save to complete, ignoring -pid and -rootpid")
+		}
+		res, err := c.WaitBackgroundSave(wt.backgroundSave, wt.cancelBackgroundSave)
+		if res != nil || err == nil {
+			// Write the json-encoded result directly to stdout. A save that
+			// failed is described too, so that the caller can tell why.
+			if err := json.NewEncoder(os.Stdout).Encode(backgroundSaveWaitResult{
+				ID:             c.ID,
+				BackgroundSave: res,
+			}); err != nil {
+				util.Fatalf("marshaling background save result: %v", err)
+			}
+		}
+		if err != nil {
+			util.Fatalf("waiting for background save to complete: %v", err)
 		}
 		return subcommands.ExitSuccess
 	}
@@ -179,6 +212,11 @@ func (wt *Wait) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 type waitResult struct {
 	ID         string `json:"id"`
 	ExitStatus int    `json:"exitStatus"`
+}
+
+type backgroundSaveWaitResult struct {
+	ID             string                     `json:"id"`
+	BackgroundSave *boot.BackgroundSaveResult `json:"backgroundSave"`
 }
 
 // exitStatus returns the correct exit status for a process based on if it

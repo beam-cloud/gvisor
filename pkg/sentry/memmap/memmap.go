@@ -399,6 +399,19 @@ type MMapOpts struct {
 	SentryOwnedContent bool
 }
 
+// UsertrapTableName is MMapOpts.Name for the table of trampolines to which
+// the systrap platform redirects patched syscall instructions (see
+// pkg/sentry/platform/systrap/usertrap). No other mapping has this name: the
+// names that an application gives to mappings have a different form, and the
+// table's name can't be changed (NameMutDisallowed).
+//
+// A thread may be executing a trampoline while the sentry adds another one
+// to the table, so a write to the table must not replace its pages, which
+// would unmap them under that thread. Code that makes private pages
+// copy-on-write other than for fork() uses the name to leave the table's
+// pages alone.
+const UsertrapTableName = "[usertrap]"
+
 // NameMut is the type of MMapOpts.NameMut.
 type NameMut uint8
 

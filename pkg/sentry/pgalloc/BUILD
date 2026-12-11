@@ -110,6 +110,23 @@ go_template_instance(
 )
 
 go_template_instance(
+    name = "save_early_set",
+    out = "save_early_set.go",
+    imports = {
+        "memmap": "gvisor.dev/gvisor/pkg/sentry/memmap",
+    },
+    package = "pgalloc",
+    prefix = "saveEarly",
+    template = "//pkg/segment:generic_set",
+    types = {
+        "Key": "uint64",
+        "Range": "memmap.FileRange",
+        "Value": "saveEarlyInfo",
+        "Functions": "saveEarlySetFunctions",
+    },
+)
+
+go_template_instance(
     name = "unfree_set",
     out = "unfree_set.go",
     consts = {
@@ -167,6 +184,8 @@ go_library(
         "memory_file_mutex.go",
         "pgalloc.go",
         "pgalloc_unsafe.go",
+        "save_background.go",
+        "save_early_set.go",
         "save_restore.go",
         "unfree_set.go",
         "unwaste_set.go",
@@ -207,11 +226,16 @@ go_test(
     srcs = [
         "pgalloc_64k_test.go",
         "pgalloc_test.go",
+        "save_background_test.go",
     ],
     library = ":pgalloc",
     deps = [
         "//pkg/errors/linuxerr",
         "//pkg/hostarch",
+        "//pkg/memutil",
         "//pkg/sentry/memmap",
+        "//pkg/sentry/state/stateio",
+        "//pkg/sync",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )
