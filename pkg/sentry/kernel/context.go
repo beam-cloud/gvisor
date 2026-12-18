@@ -38,6 +38,11 @@ const (
 
 	// CtxUTSNamespace is a Context.Value key for a UTSNamespace.
 	CtxUTSNamespace
+
+	// CtxRestoreContinuousMonotonic is a Context.Value key for a bool that,
+	// if true, makes Kernel.LoadFrom resume the monotonic clock from its
+	// value at save instead of advancing it by the real time elapsed since.
+	CtxRestoreContinuousMonotonic
 )
 
 // ContextCanTrace returns true if ctx is permitted to trace t, in the same sense

@@ -125,6 +125,35 @@ func TestTimekeeperMonotonicForward(t *testing.T) {
 	}
 }
 
+// TestTimekeeperMonotonicContinuous tests that monotonic time resumes where it
+// was at save after restore with continuousMonotonic.
+func TestTimekeeperMonotonicContinuous(t *testing.T) {
+	c := &mockClocks{
+		monotonic: 900000,
+		realtime:  600000,
+	}
+
+	tk, params := stateTestClocklessTimekeeper(t)
+	tk.restored = make(chan struct{})
+	tk.saveMonotonic = 100000
+	tk.saveRealtime = 400000
+	tk.continuousMonotonic = true
+	tk.SetClocks(c, params)
+	defer tk.Destroy()
+
+	// The 200000 of real time that passed since save does not count.
+	now, err := tk.GetTime(sentrytime.Monotonic)
+	if err != nil {
+		t.Errorf("GetTime err got %v want nil", err)
+	}
+	if now != 100000 {
+		t.Errorf("GetTime got %d want 100000", now)
+	}
+	if now, err := tk.GetTime(sentrytime.Realtime); err != nil || now != 600000 {
+		t.Errorf("GetTime(Realtime) got (%d, %v) want (600000, nil)", now, err)
+	}
+}
+
 // TestTimekeeperMonotonicJumpBackwards tests that monotonic time does not jump
 // backwards when realtime goes backwards.
 func TestTimekeeperMonotonicJumpBackwards(t *testing.T) {

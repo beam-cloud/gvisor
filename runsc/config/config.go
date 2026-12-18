@@ -413,6 +413,13 @@ type Config struct {
 	// performed during restore.
 	RestoreSpecValidation RestoreSpecValidationPolicy `flag:"restore-spec-validation"`
 
+	// RestoreContinuousMonotonic makes a restored sandbox's monotonic clock
+	// resume from its value at checkpoint, as CLOCK_MONOTONIC behaves across
+	// a system suspend, instead of advancing by the real time elapsed since.
+	// Timeouts measured on the monotonic clock then exclude the time the
+	// sandbox spent checkpointed.
+	RestoreContinuousMonotonic bool `flag:"restore-continuous-monotonic"`
+
 	// GVisorMarkerFile enables the /proc/gvisor/kernel_is_gvisor marker file.
 	GVisorMarkerFile bool `flag:"gvisor-marker-file"`
 

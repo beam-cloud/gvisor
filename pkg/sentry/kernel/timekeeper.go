@@ -93,6 +93,12 @@ type Timekeeper struct {
 	// monotonicOffset.
 	saveRealtime int64
 
+	// continuousMonotonic, if true, makes SetClocks after restore resume
+	// monotonic time from saveMonotonic, as CLOCK_MONOTONIC behaves across a
+	// system suspend, instead of advancing it by the real time elapsed since
+	// save.
+	continuousMonotonic bool `state:"nosave"`
+
 	// mu protects destruction with stop and wg.
 	mu sync.Mutex `state:"nosave"`
 
@@ -166,7 +172,8 @@ func (t *Timekeeper) SetClocks(c sentrytime.Clocks, params *VDSOParamPage) {
 	// the same amount as real time. There are no guarantees here, we are
 	// just making a best-effort attempt to make it appear that the app
 	// was simply not scheduled for a long period, rather than that the
-	// real time clock was changed.
+	// real time clock was changed. With continuousMonotonic, it resumes
+	// where it was at save instead.
 	//
 	// If real time went backwards, it remains the same.
 	wantMonotonic := int64(0)
@@ -184,7 +191,7 @@ func (t *Timekeeper) SetClocks(c sentrytime.Clocks, params *VDSOParamPage) {
 	if t.restored != nil {
 		wantMonotonic = t.saveMonotonic
 		elapsed := nowRealtime - t.saveRealtime
-		if elapsed > 0 {
+		if elapsed > 0 && !t.continuousMonotonic {
 			wantMonotonic += elapsed
 		}
 	}

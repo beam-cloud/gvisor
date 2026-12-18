@@ -1072,6 +1072,7 @@ func (k *Kernel) LoadFrom(ctx context.Context, r io.Reader, asyncMFLoader *Async
 		timeline.Reached("Main MemoryFile loading started")
 	}
 
+	k.Timekeeper().continuousMonotonic = ctx.Value(CtxRestoreContinuousMonotonic) == true
 	k.Timekeeper().SetClocks(clocks, k.vdsoParams)
 
 	if timeReady != nil {

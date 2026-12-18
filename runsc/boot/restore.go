@@ -442,6 +442,9 @@ func (r *restorer) restore(l *Loader) error {
 	if err != nil {
 		return err
 	}
+	if l.root.conf.RestoreContinuousMonotonic {
+		ctx = context.WithValue(ctx, kernel.CtxRestoreContinuousMonotonic, true)
+	}
 
 	// Load the state.
 	r.timer.Reached("loading kernel")
