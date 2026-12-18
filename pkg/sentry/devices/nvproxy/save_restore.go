@@ -15,9 +15,11 @@
 package nvproxy
 
 import (
+	"cmp"
 	goContext "context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -179,6 +181,17 @@ func MakeDeviceRemapping(oldIDs, newIDs []DeviceRemapID) (*DeviceRemapping, erro
 	if err := CheckDevicesRemappable(newIDs); err != nil {
 		return nil, err
 	}
+	// Pair devices in order of device instance. A restored application keeps
+	// the device instances it saw before the checkpoint and passes them back
+	// to the driver, for example to import memory exported by another
+	// process, and nvproxy does not translate them. The driver can assign
+	// minor numbers in a different order after a reboot, so pairing by minor
+	// can give every device a different instance even on the same GPUs.
+	byDeviceInstance := func(a, b DeviceRemapID) int {
+		return cmp.Or(cmp.Compare(a.DeviceInstance, b.DeviceInstance), cmp.Compare(a.Minor, b.Minor))
+	}
+	slices.SortFunc(oldIDs, byDeviceInstance)
+	slices.SortFunc(newIDs, byDeviceInstance)
 	dr := &DeviceRemapping{
 		NewDeviceByOld:            make(map[*DeviceRemapID]*DeviceRemapID),
 		OldDeviceByMinor:          make(map[uint32]*DeviceRemapID),

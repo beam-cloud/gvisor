@@ -15,6 +15,7 @@
 package nvproxy
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -44,6 +45,33 @@ func TestCUDADeviceMap(t *testing.T) {
 	}
 	if want := "GPU-old-a=GPU-new-a,GPU-old-b=GPU-new-b"; got != want {
 		t.Fatalf("CUDADeviceMap() = %q, want %q", got, want)
+	}
+}
+
+func TestMakeDeviceRemappingPairsByDeviceInstance(t *testing.T) {
+	const n = 8
+	// After a reboot, the same GPUs can come back with minor numbers in a
+	// different order while device instances still follow PCI bus order.
+	var oldIDs, newIDs []DeviceRemapID
+	for i := uint32(0); i < n; i++ {
+		oldIDs = append(oldIDs, DeviceRemapID{Minor: i, DeviceInstance: i, UUID: fmt.Sprintf("GPU-%d", i)})
+		instance := (i + n/2) % n
+		newIDs = append(newIDs, DeviceRemapID{Minor: i, DeviceInstance: instance, UUID: fmt.Sprintf("GPU-%d", instance)})
+	}
+	dr, err := MakeDeviceRemapping(oldIDs, newIDs)
+	if err != nil {
+		t.Fatalf("MakeDeviceRemapping() failed: %v", err)
+	}
+	if len(dr.NewDeviceByOld) != n {
+		t.Fatalf("MakeDeviceRemapping() paired %d devices, want %d", len(dr.NewDeviceByOld), n)
+	}
+	for oldID, newID := range dr.NewDeviceByOld {
+		if newID.DeviceInstance != oldID.DeviceInstance || newID.UUID != oldID.UUID {
+			t.Errorf("device %v paired with %v, want the same device instance and UUID", oldID, newID)
+		}
+		if dr.OldDeviceByMinor[oldID.Minor] != oldID || dr.OldDeviceByDeviceInstance[oldID.DeviceInstance] != oldID {
+			t.Errorf("device %v is not indexed by its minor and device instance", oldID)
+		}
 	}
 }
 

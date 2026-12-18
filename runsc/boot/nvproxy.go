@@ -132,8 +132,9 @@ func getNvproxyDeviceRemapIDs(ctx context.Context, k *kernel.Kernel, specs map[s
 	// intuitively desirable.
 	//
 	// - cuda-checkpoint and nvproxy must use the same old-to-new association.
-	// Sorting both device sets by minor number makes that association stable;
-	// the CUDA restore path passes its UUID form through --device-map.
+	// Both take it from nvproxy.MakeDeviceRemapping, which pairs devices by
+	// device instance; the CUDA restore path passes its UUID form through
+	// --device-map.
 	slices.SortFunc(ids, func(a, b nvproxy.DeviceRemapID) int {
 		return cmp.Compare(a.Minor, b.Minor)
 	})
