@@ -141,16 +141,56 @@ func TestTimekeeperMonotonicContinuous(t *testing.T) {
 	tk.SetClocks(c, params)
 	defer tk.Destroy()
 
-	// The 200000 of real time that passed since save does not count.
-	now, err := tk.GetTime(sentrytime.Monotonic)
-	if err != nil {
-		t.Errorf("GetTime err got %v want nil", err)
+	// The 200000 of real time that passed since save does not count, nor
+	// does the time until tasks start.
+	for _, elapsed := range []int64{0, 50000} {
+		c.monotonic += elapsed
+		c.realtime += elapsed
+		now, err := tk.GetTime(sentrytime.Monotonic)
+		if err != nil {
+			t.Errorf("GetTime err got %v want nil", err)
+		}
+		if now != 100000 {
+			t.Errorf("GetTime before start got %d want 100000", now)
+		}
 	}
-	if now != 100000 {
-		t.Errorf("GetTime got %d want 100000", now)
+	if now, err := tk.GetTime(sentrytime.Realtime); err != nil || now != 650000 {
+		t.Errorf("GetTime(Realtime) got (%d, %v) want (650000, nil)", now, err)
 	}
-	if now, err := tk.GetTime(sentrytime.Realtime); err != nil || now != 600000 {
-		t.Errorf("GetTime(Realtime) got (%d, %v) want (600000, nil)", now, err)
+
+	tk.StartMonotonic()
+	if now, err := tk.GetTime(sentrytime.Monotonic); err != nil || now != 100000 {
+		t.Errorf("GetTime at start got (%d, %v) want (100000, nil)", now, err)
+	}
+	c.monotonic += 10
+	if now, err := tk.GetTime(sentrytime.Monotonic); err != nil || now != 100010 {
+		t.Errorf("GetTime after start got (%d, %v) want (100010, nil)", now, err)
+	}
+	tk.StartMonotonic()
+	if now, err := tk.GetTime(sentrytime.Monotonic); err != nil || now != 100010 {
+		t.Errorf("GetTime after a second start got (%d, %v) want (100010, nil)", now, err)
+	}
+}
+
+// TestTimekeeperStartMonotonic tests that StartMonotonic leaves monotonic time
+// alone when it is not held.
+func TestTimekeeperStartMonotonic(t *testing.T) {
+	c := &mockClocks{
+		monotonic: 900000,
+		realtime:  600000,
+	}
+
+	tk, params := stateTestClocklessTimekeeper(t)
+	tk.restored = make(chan struct{})
+	tk.saveMonotonic = 100000
+	tk.saveRealtime = 400000
+	tk.SetClocks(c, params)
+	defer tk.Destroy()
+
+	c.monotonic += 50000
+	tk.StartMonotonic()
+	if now, err := tk.GetTime(sentrytime.Monotonic); err != nil || now != 350000 {
+		t.Errorf("GetTime got (%d, %v) want (350000, nil)", now, err)
 	}
 }
 

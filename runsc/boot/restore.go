@@ -555,9 +555,15 @@ func (r *restorer) restore(l *Loader) error {
 	// Release `l.mu` before calling into callbacks.
 	cu.Clean()
 
-	r.timer.Reached("Starting sandbox")
-	if err := r.cm.onStart(); err != nil {
-		return fmt.Errorf("restorer.readyToStart callback failed: %w", err)
+	// With continuous monotonic time, the sandbox starts once restored CUDA
+	// memory is loaded, so that loading it does not count as time its tasks
+	// ran. Restore completion still waits for both.
+	startLater := l.root.conf.RestoreContinuousMonotonic
+	if !startLater {
+		r.timer.Reached("Starting sandbox")
+		if err := r.cm.onStart(); err != nil {
+			return fmt.Errorf("restorer.readyToStart callback failed: %w", err)
+		}
 	}
 
 	r.stateFile.Close()
@@ -567,17 +573,28 @@ func (r *restorer) restore(l *Loader) error {
 	// but some restore tasks may still run in the background, and we don't
 	// want to block this function until they finish.
 	postRestoreTimeline := r.timer.Fork("postRestore")
-	go r.postRestore(l.k, postRestoreTimeline, r.timer)
+	go r.postRestore(l.k, startLater, postRestoreTimeline, r.timer)
 	r.timer = nil
 
 	return nil
 }
 
-func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, timer *timing.Timer) {
+func (r *restorer) postRestore(k *kernel.Kernel, startLater bool, timeline *timing.Timeline, timer *timing.Timer) {
 	defer timer.Log()
 	defer timeline.End()
 
 	timeline.Reached("scheduled")
+	if startLater {
+		err := control.LoadCudaMemory(k, timeline)
+		if err == nil {
+			timeline.Reached("starting sandbox")
+			err = r.cm.onStart()
+		}
+		if err != nil {
+			r.cm.onRestoreFailed(fmt.Errorf("starting the restored sandbox failed: %w", err))
+			return
+		}
+	}
 	if err := control.PostRestore(k, timeline); err != nil {
 		r.cm.onRestoreFailed(fmt.Errorf("post restore work failed: %w", err))
 		log.Warningf("Killing the sandbox after post restore work failed: %v", err)

@@ -1534,6 +1534,7 @@ func (k *Kernel) Start() error {
 	// If k was created by LoadKernelFrom, timers were stopped during
 	// Kernel.SaveTo and need to be resumed. If k was created by NewKernel,
 	// this is a no-op.
+	k.timekeeper.StartMonotonic()
 	k.resumeTimeLocked(k.SupervisorContext())
 	k.tasks.mu.RLock()
 	ts := make([]*Task, 0, len(k.tasks.Root.tids))

@@ -66,8 +66,8 @@ type Timekeeper struct {
 	// monotonicOffset is the offset to apply to the monotonic clock output
 	// from clocks.
 	//
-	// It is set only once, by SetClocks.
-	monotonicOffset int64 `state:"nosave"`
+	// It is set by SetClocks, and again by StartMonotonic.
+	monotonicOffset atomicbitops.Int64 `state:"nosave"`
 
 	// monotonicLowerBound is the lowerBound for monotonic time.
 	monotonicLowerBound atomicbitops.Int64 `state:"nosave"`
@@ -98,6 +98,11 @@ type Timekeeper struct {
 	// system suspend, instead of advancing it by the real time elapsed since
 	// save.
 	continuousMonotonic bool `state:"nosave"`
+
+	// holdMonotonic, set with continuousMonotonic, keeps monotonic time at
+	// saveMonotonic until StartMonotonic: the time a restore takes before
+	// tasks run, loading their memory, is not time they ran.
+	holdMonotonic atomicbitops.Bool `state:"nosave"`
 
 	// mu protects destruction with stop and wg.
 	mu sync.Mutex `state:"nosave"`
@@ -196,7 +201,8 @@ func (t *Timekeeper) SetClocks(c sentrytime.Clocks, params *VDSOParamPage) {
 		}
 	}
 
-	t.monotonicOffset = wantMonotonic - nowMonotonic
+	t.monotonicOffset.Store(wantMonotonic - nowMonotonic)
+	t.holdMonotonic.Store(t.restored != nil && t.continuousMonotonic)
 
 	if t.restored == nil {
 		// Hold on to the initial "boot" time.
@@ -226,7 +232,7 @@ func (t *Timekeeper) update(parked bool) {
 		if monotonicOk {
 			p.monotonicReady = 1
 			p.monotonicBaseCycles = int64(monotonicParams.BaseCycles)
-			p.monotonicBaseRef = int64(monotonicParams.BaseRef) + t.monotonicOffset
+			p.monotonicBaseRef = int64(monotonicParams.BaseRef) + t.monotonicOffset.Load()
 			p.monotonicFrequency = monotonicParams.Frequency
 		}
 		if realtimeOk {
@@ -396,6 +402,29 @@ func (t *Timekeeper) ResumeUpdates(params *VDSOParamPage) {
 	t.startUpdater(params)
 }
 
+// StartMonotonic lets monotonic time held at saveMonotonic run from there.
+// It must be called before tasks run.
+func (t *Timekeeper) StartMonotonic() {
+	if !t.holdMonotonic.Load() {
+		return
+	}
+	nowMonotonic, err := t.clocks.GetTime(sentrytime.Monotonic)
+	if err != nil {
+		panic("Unable to get current monotonic time: " + err.Error())
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.updateMu.Lock()
+	defer t.updateMu.Unlock()
+	t.monotonicOffset.Store(t.saveMonotonic - nowMonotonic)
+	t.monotonicLowerBound.Store(t.saveMonotonic)
+	t.holdMonotonic.Store(false)
+	if t.params != nil {
+		// Tasks read the offset from the vDSO parameters.
+		t.update(t.updaterState.Load() == updaterParked)
+	}
+}
+
 // GetTime returns the current time in nanoseconds.
 func (t *Timekeeper) GetTime(c sentrytime.ClockID) (int64, error) {
 	if t.clocks == nil {
@@ -412,7 +441,10 @@ func (t *Timekeeper) GetTime(c sentrytime.ClockID) (int64, error) {
 
 	now, err := t.clocks.GetTime(c)
 	if err == nil && c == sentrytime.Monotonic {
-		now += t.monotonicOffset
+		if t.holdMonotonic.Load() {
+			return t.saveMonotonic, nil
+		}
+		now += t.monotonicOffset.Load()
 		for {
 			// It's possible that the clock is shaky. This may be due to
 			// platform issues, e.g. the KVM platform relies on the guest

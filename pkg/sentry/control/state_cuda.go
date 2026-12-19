@@ -51,7 +51,27 @@ const (
 	// old-to-new physical GPU mapping. It is deliberately ephemeral: it belongs
 	// to this restore attempt, not to the next checkpoint.
 	cudaRestoreDeviceMapKey = "cuda-restore-device-map"
+
+	// cudaMemoryLoadedKey is populated once LoadCudaMemory has loaded and
+	// prefaulted the restored CUDA processes' memory.
+	cudaMemoryLoadedKey = "cuda-memory-loaded"
 )
+
+// LoadCudaMemory loads and prefaults the memory restored CUDA processes
+// resume from, if there are any, before the kernel starts: their tasks then
+// do not wait on it while running.
+func LoadCudaMemory(k *kernel.Kernel, timeline *timing.Timeline) error {
+	cudaProcs, ok := k.PopCheckpointState(cudaProcsKey).([]*kernel.ThreadGroup)
+	if !ok {
+		return nil
+	}
+	k.AddStateToCheckpoint(cudaProcsKey, cudaProcs)
+	if err := prefaultCudaMemory(k, cudaProcs, timeline); err != nil {
+		return err
+	}
+	k.AddStateToCheckpoint(cudaMemoryLoadedKey, true)
+	return nil
+}
 
 // SetCudaRestoreDeviceMap configures the physical GPU UUID remapping for the
 // CUDA resume phase of a restored kernel.
@@ -163,6 +183,7 @@ func postResumeCuda(k *kernel.Kernel, timeline *timing.Timeline) error {
 }
 
 func resumeCuda(k *kernel.Kernel, timeline *timing.Timeline, restored bool) error {
+	loaded := k.PopCheckpointState(cudaMemoryLoadedKey) != nil
 	restoreDeviceMap := ""
 	if restored {
 		if value := k.PopCheckpointState(cudaRestoreDeviceMapKey); value != nil {
@@ -176,7 +197,7 @@ func resumeCuda(k *kernel.Kernel, timeline *timing.Timeline, restored bool) erro
 	cudaCheckpointPath := cudaCheckpointPathVal.(string)
 	cudaCheckpointSequential := k.PopCheckpointState(cudaCheckpointSequentialKey).(bool)
 	cudaProcs := k.PopCheckpointState(cudaProcsKey).([]*kernel.ThreadGroup)
-	if restored {
+	if restored && !loaded {
 		if err := prefaultCudaMemory(k, cudaProcs, timeline); err != nil {
 			return err
 		}
