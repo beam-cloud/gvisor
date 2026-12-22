@@ -871,6 +871,9 @@ func ctrlHasFrontendFD[Params any, PtrParams hasFrontendFDPtr[Params]](fi *front
 	if err != nil {
 		return n, err
 	}
+	if p, ok := any(ctrlParams).(nvgpu.HasDeviceInstance); ok {
+		p.SetDeviceInstance(fi.knownDeviceInstance(p.GetDeviceInstance()))
+	}
 	if _, err := ctrlParams.CopyOut(fi.t, addrFromP64(ioctlParams.Params)); err != nil {
 		return n, err
 	}

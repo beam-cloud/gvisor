@@ -206,6 +206,16 @@ func (p *NV0000_CTRL_OS_UNIX_GET_EXPORT_OBJECT_INFO_PARAMS) SetFrontendFD(fd int
 	p.FD = fd
 }
 
+// GetDeviceInstance implements HasDeviceInstance.GetDeviceInstance.
+func (p *NV0000_CTRL_OS_UNIX_GET_EXPORT_OBJECT_INFO_PARAMS) GetDeviceInstance() uint32 {
+	return p.DeviceInstance
+}
+
+// SetDeviceInstance implements HasDeviceInstance.SetDeviceInstance.
+func (p *NV0000_CTRL_OS_UNIX_GET_EXPORT_OBJECT_INFO_PARAMS) SetDeviceInstance(instance uint32) {
+	p.DeviceInstance = instance
+}
+
 // +marshal
 type NV0000_CTRL_OS_UNIX_GET_EXPORT_OBJECT_INFO_PARAMS_V545 struct {
 	_              structs.HostLayout
@@ -225,6 +235,16 @@ func (p *NV0000_CTRL_OS_UNIX_GET_EXPORT_OBJECT_INFO_PARAMS_V545) GetFrontendFD()
 // SetFrontendFD implements HasFrontendFD.SetFrontendFD.
 func (p *NV0000_CTRL_OS_UNIX_GET_EXPORT_OBJECT_INFO_PARAMS_V545) SetFrontendFD(fd int32) {
 	p.FD = fd
+}
+
+// GetDeviceInstance implements HasDeviceInstance.GetDeviceInstance.
+func (p *NV0000_CTRL_OS_UNIX_GET_EXPORT_OBJECT_INFO_PARAMS_V545) GetDeviceInstance() uint32 {
+	return p.DeviceInstance
+}
+
+// SetDeviceInstance implements HasDeviceInstance.SetDeviceInstance.
+func (p *NV0000_CTRL_OS_UNIX_GET_EXPORT_OBJECT_INFO_PARAMS_V545) SetDeviceInstance(instance uint32) {
+	p.DeviceInstance = instance
 }
 
 // +marshal

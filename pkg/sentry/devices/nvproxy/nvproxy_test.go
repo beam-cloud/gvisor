@@ -16,6 +16,7 @@ package nvproxy
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 
@@ -48,15 +49,15 @@ func TestCUDADeviceMap(t *testing.T) {
 	}
 }
 
-func TestMakeDeviceRemappingPairsByDeviceInstance(t *testing.T) {
+func TestMakeDeviceRemappingPairsInPCIOrder(t *testing.T) {
 	const n = 8
-	// After a reboot, the same GPUs can come back with minor numbers in a
-	// different order while device instances still follow PCI bus order.
+	// After a reboot, the same GPUs can come back with minor numbers and
+	// device instances in a different order.
 	var oldIDs, newIDs []DeviceRemapID
 	for i := uint32(0); i < n; i++ {
-		oldIDs = append(oldIDs, DeviceRemapID{Minor: i, DeviceInstance: i, UUID: fmt.Sprintf("GPU-%d", i)})
-		instance := (i + n/2) % n
-		newIDs = append(newIDs, DeviceRemapID{Minor: i, DeviceInstance: instance, UUID: fmt.Sprintf("GPU-%d", instance)})
+		oldIDs = append(oldIDs, DeviceRemapID{Minor: i, DeviceInstance: n - 1 - i, GPUID: (i + 1) << 8, UUID: fmt.Sprintf("GPU-%d", i)})
+		gpu := (i + n/2) % n
+		newIDs = append(newIDs, DeviceRemapID{Minor: i, DeviceInstance: (i + 3) % n, GPUID: (gpu + 1) << 8, UUID: fmt.Sprintf("GPU-%d", gpu)})
 	}
 	dr, err := MakeDeviceRemapping(oldIDs, newIDs)
 	if err != nil {
@@ -66,12 +67,67 @@ func TestMakeDeviceRemappingPairsByDeviceInstance(t *testing.T) {
 		t.Fatalf("MakeDeviceRemapping() paired %d devices, want %d", len(dr.NewDeviceByOld), n)
 	}
 	for oldID, newID := range dr.NewDeviceByOld {
-		if newID.DeviceInstance != oldID.DeviceInstance || newID.UUID != oldID.UUID {
-			t.Errorf("device %v paired with %v, want the same device instance and UUID", oldID, newID)
+		if newID.UUID != oldID.UUID {
+			t.Errorf("device %v paired with %v, want the same GPU", oldID, newID)
 		}
 		if dr.OldDeviceByMinor[oldID.Minor] != oldID || dr.OldDeviceByDeviceInstance[oldID.DeviceInstance] != oldID {
 			t.Errorf("device %v is not indexed by its minor and device instance", oldID)
 		}
+	}
+}
+
+func TestRestoredDeviceInstanceView(t *testing.T) {
+	remap := func(oldInstances, newInstances []uint32) *DeviceRemapping {
+		var oldIDs, newIDs []DeviceRemapID
+		for i := range oldInstances {
+			oldIDs = append(oldIDs, DeviceRemapID{GPUID: uint32(i), DeviceInstance: oldInstances[i]})
+			newIDs = append(newIDs, DeviceRemapID{GPUID: uint32(i), DeviceInstance: newInstances[i]})
+		}
+		dr, err := MakeDeviceRemapping(oldIDs, newIDs)
+		if err != nil {
+			t.Fatalf("MakeDeviceRemapping() failed: %v", err)
+		}
+		return dr
+	}
+	for _, test := range []struct {
+		name  string
+		dr    *DeviceRemapping
+		saved map[uint32]uint32
+		want  map[uint32]uint32
+	}{
+		{
+			name: "same GPUs",
+			dr:   remap([]uint32{0, 1}, []uint32{0, 1}),
+			want: map[uint32]uint32{},
+		},
+		{
+			name: "moved",
+			dr:   remap([]uint32{0, 1}, []uint32{5, 3}),
+			want: map[uint32]uint32{5: 0, 3: 1},
+		},
+		{
+			name:  "moved again",
+			dr:    remap([]uint32{3, 5}, []uint32{6, 7}),
+			saved: map[uint32]uint32{3: 0, 5: 1},
+			want:  map[uint32]uint32{6: 0, 7: 1},
+		},
+		{
+			name:  "moved back",
+			dr:    remap([]uint32{3, 5}, []uint32{0, 1}),
+			saved: map[uint32]uint32{3: 0, 5: 1},
+			want:  map[uint32]uint32{},
+		},
+		{
+			name: "started after the last restore",
+			dr:   remap([]uint32{3, 5}, []uint32{6, 7}),
+			want: map[uint32]uint32{6: 3, 7: 5},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := restoredDeviceInstanceView(test.dr, test.saved); !maps.Equal(got, test.want) {
+				t.Errorf("restoredDeviceInstanceView() = %v, want %v", got, test.want)
+			}
+		})
 	}
 }
 

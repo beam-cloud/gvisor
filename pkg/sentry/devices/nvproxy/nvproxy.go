@@ -38,6 +38,7 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/marshal"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 )
@@ -219,6 +220,13 @@ type nvproxy struct {
 
 	clientsMu sync.RWMutex `state:"nosave"`
 	clients   map[nvgpu.Handle]*rootClient
+
+	// deviceInstanceViews maps each CUDA process, by its memory manager, that
+	// was restored onto other GPUs than it was saved on to the device
+	// instances by which it knows them, keyed by their host device instances.
+	// It is set by RestoreDeviceInstanceViews before any task runs, and
+	// immutable then. DeviceInstanceViews returns it for a checkpoint.
+	deviceInstanceViews map[*mm.MemoryManager]map[uint32]uint32 `state:"nosave"`
 }
 
 func nvproxyFromVFS(vfsObj *vfs.VirtualFilesystem) *nvproxy {

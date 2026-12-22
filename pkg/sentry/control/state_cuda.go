@@ -52,6 +52,10 @@ const (
 	// to this restore attempt, not to the next checkpoint.
 	cudaRestoreDeviceMapKey = "cuda-restore-device-map"
 
+	// cudaDeviceInstanceViewsKey is the checkpoint state key for what
+	// nvproxy.DeviceInstanceViews returned for the processes in cudaProcsKey.
+	cudaDeviceInstanceViewsKey = "cuda-device-instance-views"
+
 	// cudaMemoryLoadedKey is populated once LoadCudaMemory has loaded and
 	// prefaulted the restored CUDA processes' memory.
 	cudaMemoryLoadedKey = "cuda-memory-loaded"
@@ -61,11 +65,10 @@ const (
 // resume from, if there are any, before the kernel starts: their tasks then
 // do not wait on it while running.
 func LoadCudaMemory(k *kernel.Kernel, timeline *timing.Timeline) error {
-	cudaProcs, ok := k.PopCheckpointState(cudaProcsKey).([]*kernel.ThreadGroup)
-	if !ok {
+	cudaProcs := savedCudaProcs(k)
+	if cudaProcs == nil {
 		return nil
 	}
-	k.AddStateToCheckpoint(cudaProcsKey, cudaProcs)
 	if err := prefaultCudaMemory(k, cudaProcs, timeline); err != nil {
 		return err
 	}
@@ -73,12 +76,29 @@ func LoadCudaMemory(k *kernel.Kernel, timeline *timing.Timeline) error {
 	return nil
 }
 
-// SetCudaRestoreDeviceMap configures the physical GPU UUID remapping for the
-// CUDA resume phase of a restored kernel.
-func SetCudaRestoreDeviceMap(k *kernel.Kernel, deviceMap string) {
+// savedCudaProcs returns the CUDA processes of a kernel that was just loaded.
+func savedCudaProcs(k *kernel.Kernel) []*kernel.ThreadGroup {
+	cudaProcs, ok := k.PopCheckpointState(cudaProcsKey).([]*kernel.ThreadGroup)
+	if ok {
+		k.AddStateToCheckpoint(cudaProcsKey, cudaProcs)
+	}
+	return cudaProcs
+}
+
+// RemapCudaDevices configures the physical GPU UUID remapping for the CUDA
+// resume phase of a restored kernel, and the device instances by which its
+// CUDA processes know their GPUs. It must be called before the kernel starts.
+func RemapCudaDevices(k *kernel.Kernel, dr *nvproxy.DeviceRemapping) error {
+	deviceMap, err := nvproxy.CUDADeviceMap(dr)
+	if err != nil {
+		return err
+	}
 	if deviceMap != "" {
 		k.AddStateToCheckpoint(cudaRestoreDeviceMapKey, deviceMap)
 	}
+	views, _ := k.PopCheckpointState(cudaDeviceInstanceViewsKey).([]map[uint32]uint32)
+	nvproxy.RestoreDeviceInstanceViews(k, dr, savedCudaProcs(k), views)
+	return nil
 }
 
 func preSaveCuda(k *kernel.Kernel, o *state.SaveOpts) error {
@@ -120,6 +140,7 @@ func preSaveCuda(k *kernel.Kernel, o *state.SaveOpts) error {
 	k.AddStateToCheckpoint(cudaCheckpointPathKey, o.CudaCheckpointPath)
 	k.AddStateToCheckpoint(cudaCheckpointSequentialKey, o.CudaCheckpointSequential)
 	k.AddStateToCheckpoint(cudaProcsKey, cudaProcs)
+	k.AddStateToCheckpoint(cudaDeviceInstanceViewsKey, nvproxy.DeviceInstanceViews(k, cudaProcs))
 	return nil
 }
 
@@ -184,6 +205,7 @@ func postResumeCuda(k *kernel.Kernel, timeline *timing.Timeline) error {
 
 func resumeCuda(k *kernel.Kernel, timeline *timing.Timeline, restored bool) error {
 	loaded := k.PopCheckpointState(cudaMemoryLoadedKey) != nil
+	k.PopCheckpointState(cudaDeviceInstanceViewsKey)
 	restoreDeviceMap := ""
 	if restored {
 		if value := k.PopCheckpointState(cudaRestoreDeviceMapKey); value != nil {

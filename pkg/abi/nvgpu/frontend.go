@@ -844,6 +844,13 @@ type HasFrontendFD interface {
 	SetFrontendFD(int32)
 }
 
+// HasDeviceInstance is implemented by parameter structs that report a device
+// instance.
+type HasDeviceInstance interface {
+	GetDeviceInstance() uint32
+	SetDeviceInstance(uint32)
+}
+
 // Frontend ioctl parameter struct sizes.
 var (
 	SizeofIoctlRegisterFD             = uint32((*IoctlRegisterFD)(nil).SizeBytes())

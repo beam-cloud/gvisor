@@ -29,6 +29,8 @@ import (
 	"gvisor.dev/gvisor/pkg/devutil"
 	"gvisor.dev/gvisor/pkg/fdnotifier"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
@@ -181,17 +183,16 @@ func MakeDeviceRemapping(oldIDs, newIDs []DeviceRemapID) (*DeviceRemapping, erro
 	if err := CheckDevicesRemappable(newIDs); err != nil {
 		return nil, err
 	}
-	// Pair devices in order of device instance. A restored application keeps
-	// the device instances it saw before the checkpoint and passes them back
-	// to the driver, for example to import memory exported by another
-	// process, and nvproxy does not translate them. The driver can assign
-	// minor numbers in a different order after a reboot, so pairing by minor
-	// can give every device a different instance even on the same GPUs.
-	byDeviceInstance := func(a, b DeviceRemapID) int {
-		return cmp.Or(cmp.Compare(a.DeviceInstance, b.DeviceInstance), cmp.Compare(a.Minor, b.Minor))
+	// Pair devices in PCI order, as NVML and CUDA order identical GPUs, so
+	// that the application's nth GPU is still the nth of them. The driver can
+	// assign minor numbers and device instances in another order, and assign
+	// them again after a reboot. The GPU ID is made of the PCI domain, bus and
+	// slot, from the most to the least significant.
+	inPCIOrder := func(a, b DeviceRemapID) int {
+		return cmp.Or(cmp.Compare(a.GPUID, b.GPUID), cmp.Compare(a.DeviceInstance, b.DeviceInstance))
 	}
-	slices.SortFunc(oldIDs, byDeviceInstance)
-	slices.SortFunc(newIDs, byDeviceInstance)
+	slices.SortFunc(oldIDs, inPCIOrder)
+	slices.SortFunc(newIDs, inPCIOrder)
 	dr := &DeviceRemapping{
 		NewDeviceByOld:            make(map[*DeviceRemapID]*DeviceRemapID),
 		OldDeviceByMinor:          make(map[uint32]*DeviceRemapID),
@@ -205,6 +206,80 @@ func MakeDeviceRemapping(oldIDs, newIDs []DeviceRemapID) (*DeviceRemapping, erro
 		dr.OldDeviceByDeviceInstance[oldID.DeviceInstance] = oldID
 	}
 	return dr, nil
+}
+
+// DeviceInstanceViews returns, for each of the CUDA processes procs, the device
+// instances by which it knows the GPUs that a restore moved it onto, keyed by
+// their host device instances.
+//
+// CUDA keeps the device instance of each GPU it initialized, while
+// cuda-checkpoint restores its memory onto the GPU it is remapped to. The
+// driver reports the owner of memory exported by another process by host
+// device instance, which such a process cannot find among its GPUs.
+func DeviceInstanceViews(k *kernel.Kernel, procs []*kernel.ThreadGroup) []map[uint32]uint32 {
+	views := make([]map[uint32]uint32, len(procs))
+	if nvp := nvproxyFromVFS(k.VFS()); nvp != nil {
+		for i, tg := range procs {
+			views[i] = nvp.deviceInstanceViews[memoryManagerOf(tg)]
+		}
+	}
+	return views
+}
+
+// RestoreDeviceInstanceViews gives each of the CUDA processes procs, which
+// were just loaded with remapping dr, the device instances by which it knows
+// the GPUs it was restored onto. saved is what DeviceInstanceViews returned
+// for procs before they were saved, or nil.
+func RestoreDeviceInstanceViews(k *kernel.Kernel, dr *DeviceRemapping, procs []*kernel.ThreadGroup, saved []map[uint32]uint32) {
+	nvp := nvproxyFromVFS(k.VFS())
+	if nvp == nil || dr == nil {
+		return
+	}
+	nvp.deviceInstanceViews = make(map[*mm.MemoryManager]map[uint32]uint32)
+	for i, tg := range procs {
+		var view map[uint32]uint32
+		if i < len(saved) {
+			view = saved[i]
+		}
+		if view = restoredDeviceInstanceView(dr, view); len(view) != 0 {
+			log.Infof("Process %d knows its GPUs by device instances %v", k.TaskSet().Root.IDOfThreadGroup(tg), view)
+			nvp.deviceInstanceViews[memoryManagerOf(tg)] = view
+		}
+	}
+}
+
+// memoryManagerOf returns the memory manager of tg, which stands for the
+// program it runs: CUDA does not outlive an execve or carry over to a fork.
+func memoryManagerOf(tg *kernel.ThreadGroup) (m *mm.MemoryManager) {
+	tg.Leader().WithMuLocked(func(t *kernel.Task) {
+		m = t.MemoryManager()
+	})
+	return m
+}
+
+// restoredDeviceInstanceView returns the view, after restore with dr, of a
+// process that had view saved, omitting GPUs it knows by their own instance.
+func restoredDeviceInstanceView(dr *DeviceRemapping, saved map[uint32]uint32) map[uint32]uint32 {
+	view := make(map[uint32]uint32)
+	for oldID, newID := range dr.NewDeviceByOld {
+		known, ok := saved[oldID.DeviceInstance]
+		if !ok {
+			known = oldID.DeviceInstance
+		}
+		if known != newID.DeviceInstance {
+			view[newID.DeviceInstance] = known
+		}
+	}
+	return view
+}
+
+// knownDeviceInstance returns the device instance by which the calling process
+// knows the GPU with host device instance instance.
+func (fi *frontendIoctlState) knownDeviceInstance(instance uint32) uint32 {
+	if known, ok := fi.fd.dev.nvp.deviceInstanceViews[fi.t.MemoryManager()][instance]; ok {
+		return known
+	}
+	return instance
 }
 
 // beforeSave is invoked by stateify.
