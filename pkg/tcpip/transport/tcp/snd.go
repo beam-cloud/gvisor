@@ -1076,15 +1076,11 @@ func (s *sender) sendData() {
 	}
 	end := s.SndUna.Add(s.SndWnd)
 
-	// Reduce the congestion window to min(IW, cwnd) per RFC 5681, page 10.
-	// "A TCP SHOULD set cwnd to no more than RW before beginning
-	// transmission if the TCP has not sent data in the interval exceeding
-	// the retrasmission timeout."
-	if !s.FastRecovery.Active && s.state != tcpip.RTORecovery && s.ep.stack.Clock().NowMonotonic().Sub(s.LastSendTime) > s.RTO {
-		if s.SndCwnd > InitialCwnd {
-			s.SndCwnd = InitialCwnd
-		}
-	}
+	// The congestion window is kept after a pause, as Linux does with
+	// net.ipv4.tcp_slow_start_after_idle=0, instead of being reduced per
+	// RFC 5681, page 10. A connection that once lost packets would restart
+	// from InitialCwnd after every pause, and grow by one packet per round
+	// trip from there.
 
 	var dataSent bool
 	for seg := s.writeNext; seg != nil && s.Outstanding < s.SndCwnd; seg = seg.Next() {
